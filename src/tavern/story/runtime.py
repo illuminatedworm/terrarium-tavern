@@ -8,6 +8,7 @@ from tavern.conversation.regeneration import turn_start
 from tavern.conversation.update_review import finish_turn
 from tavern.core.cache_policy import fingerprint
 from tavern.core.errors import NotFound
+from tavern.core.model_view import STATE_METADATA
 from tavern.core.models import TurnRequest
 from tavern.core.provider import require_model_connection
 from tavern.core.story_segments import split_segments
@@ -78,15 +79,25 @@ class StoryRuntime:
         from tavern.scripting.opening import prepare_opening
 
         session = self.store.session(sid)
+        new_opening = session["revision"] == 0 and not session["snapshot"]["state"]
         card = self.store.session_card(sid)
         greeting = await prepare_opening(
             self.runtime, self.dependencies, session, card, session["messages"][-1]
         )
+        variables = greeting["snapshot"]["state"].get("stat_data")
+        has_variables = isinstance(variables, dict) and any(key not in STATE_METADATA for key in variables)
         with self.store.connection() as db:
             db.execute(
                 "UPDATE messages SET snapshot=?,model=?,display=? WHERE id=?",
                 (dump(greeting["snapshot"]), greeting["model"], greeting["display"], greeting["id"]),
             )
+            if new_opening and not has_variables:
+                # Publish the defaults with the initialized opening, preserving any newer user settings.
+                disabled_tools = sorted({*session["disabled_tools"], "read_state", "patch_state"})
+                db.execute(
+                    "UPDATE sessions SET disabled_tools=? WHERE id=? AND revision=0 AND head=? AND opening_locked=0",
+                    (dump(disabled_tools), sid, greeting["id"]),
+                )
         return self.store.session(sid)
 
     async def run(self, tid, story_format: StoryFormat):

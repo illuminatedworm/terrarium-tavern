@@ -134,6 +134,7 @@ async def test_new_story_uses_saved_worldbook_money_without_resetting_existing_s
         previous = store.new_session(SessionCreate(card_id=card["id"]))
         previous = await service.story.initialize_session(previous["id"])
         assert previous["snapshot"]["state"]["stat_data"]["Money"] == 0
+        assert not {"read_state", "patch_state"} & set(previous["disabled_tools"])
         doc["character_book"]["entries"][0]["content"] = "Money: 500000"
         store.edit_card(card["id"], doc, card["revision"])
         current = store.new_session(SessionCreate(card_id=card["id"]))

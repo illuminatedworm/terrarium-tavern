@@ -22,6 +22,7 @@ DOCUMENT_HANDLE = re.compile(r"@D[1-9]\d*")
 HANDLE = re.compile(DOCUMENT_HANDLE.pattern + r"\b")
 IDENTITY_FIELDS = {"id", "uid", "source", "message_id", "source_message_id", "anchor_id", "split_from"}
 STATE_BOOKKEEPING = {"initialized_lorebooks", "schema", "display_data", "delta_data"}
+STATE_METADATA = {"$internal", "$meta", "$arrayMeta"}
 
 
 def state_for_model(state):
@@ -34,7 +35,7 @@ def state_for_model(state):
 
     def values(value):
         if isinstance(value, dict):
-            return {k: values(v) for k, v in value.items() if k not in {"$internal", "$meta", "$arrayMeta"}}
+            return {k: values(v) for k, v in value.items() if k not in STATE_METADATA}
         if isinstance(value, list):
             return [values(v) for v in value if v != "$__META_EXTENSIBLE__$"]
         return copy.deepcopy(value)

@@ -72,6 +72,37 @@ def empty_patch():
     return ("patch_state", {"operations": [], "comment": "No changes in this turn"})
 
 
+async def test_new_story_without_mvu_defaults_to_disabled_variable_tools(tmp_path):
+    app = create_app(tmp_path)
+    card = app.state.store.import_card(b'{"name":"fixture","first_mes":"Opening"}')
+    variable_tools = {"read_state", "patch_state"}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            created = await client.post("/api/sessions", json={"card_id": card["id"]})
+            assert created.status_code == 200, created.text
+            session = created.json()
+            assert session["snapshot"]["state"]["stat_data"] == {}
+            assert set(session["disabled_tools"]) == {"present_ui", *variable_tools}
+
+            url = f"/api/sessions/{session['id']}"
+            preview = await client.post(f"{url}/preview", json={"text": "Continue"})
+            assert preview.status_code == 200, preview.text
+            names = {tool["function"]["name"] for tool in preview.json()["tools"]}
+            assert not names & variable_tools
+            assert "read_character" in names
+
+            saved = await client.put(
+                f"{url}/story/tools",
+                json={"expected_revision": session["revision"], "disabled_tools": ["present_ui"]},
+            )
+            assert saved.status_code == 200, saved.text
+            assert app.state.store.session(session["id"])["disabled_tools"] == ["present_ui"]
+    finally:
+        await app.state.editor.close()
+        await app.state.advisor.close()
+        await app.state.service.close()
+
+
 @pytest.mark.parametrize("object_entries", [False, True])
 def test_rules_are_complete_authorized_and_independent_of_lore_admission(object_entries):
     doc = document()
