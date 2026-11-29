@@ -986,6 +986,7 @@ const contextLabels: Record<string, string> = {
   turn_instruction: '补充要求',
   regenerate_instruction: '重生成要求',
   regenerate_reference: '待重写回复参考',
+  reply_correction: '回复纠正要求',
   'provider-fallback': '兼容提示',
   session_preference: '本轮偏好',
   chat_framing: '请求封装',
