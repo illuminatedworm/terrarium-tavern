@@ -40,6 +40,7 @@ const card = ref(clone(props.card)),
   document = ref(clone(props.card.document));
 const data = computed(() => document.value.data || document.value);
 const greetingsVersion = ref(0);
+const selectedGreetingIndex = ref(0);
 watch(document, () => greetingsVersion.value++);
 const greetingsError = computed(() => {
   const { first_mes, alternate_greetings } = data.value;
@@ -66,6 +67,9 @@ const tab = ref(props.session ? 'lore' : 'profile'),
   notice = ref(''),
   busy = ref(false),
   raw = ref(JSON.stringify(document.value, null, 2));
+const saveLabel = computed(() =>
+  props.draftMode ? '保存草稿' : props.session ? '保存对话世界书' : '保存角色卡',
+);
 const editorRoot = ref<HTMLElement>();
 const restoreButton = ref<HTMLButtonElement>();
 const restorePopover = ref<HTMLElement>();
@@ -224,6 +228,7 @@ async function restoreSaved() {
     const previousKey = draftKey();
     card.value = clone(saved);
     document.value = clone(saved.document);
+    selectedGreetingIndex.value = 0;
     raw.value = JSON.stringify(document.value, null, 2);
     // An Agent conversation keeps its own draft; this action only resets this form.
     workspace.value = null;
@@ -238,9 +243,13 @@ async function restoreSaved() {
         : '已放弃未保存修改，恢复已保存的角色卡。';
   });
 }
+function applyRawDocument() {
+  document.value = JSON.parse(raw.value);
+  selectedGreetingIndex.value = 0;
+}
 async function save() {
   await act(async () => {
-    if (tab.value === 'raw') document.value = JSON.parse(raw.value);
+    if (tab.value === 'raw') applyRawDocument();
     const previousKey = draftKey();
     if (props.draftMode) {
       // The parent clears the local draft only after its save request succeeds.
@@ -314,7 +323,7 @@ function rememberWorkspace() {
 async function openAgent() {
   if (busy.value) return;
   await act(async () => {
-    if (tab.value === 'raw') document.value = JSON.parse(raw.value);
+    if (tab.value === 'raw') applyRawDocument();
     if (!agentRunning.value) await syncWorkspace();
     emit('openAgent', workspace.value.id);
   });
@@ -327,7 +336,7 @@ async function changeTab(next: string) {
   if (agentRunning.value) return;
   if (tab.value === 'raw') {
     try {
-      document.value = JSON.parse(raw.value);
+      applyRawDocument();
     } catch {
       error.value = '原始 JSON 格式无效，请先修正。';
       return;
@@ -429,7 +438,7 @@ useTimedError(error);
           <Icon name="refresh" :size="15" />恢复原稿状态
         </button>
         <button class="primary" :disabled="busy || agentRunning || card._draftOnly" @click="save">
-          {{ props.draftMode ? '保存草稿' : props.session ? '保存对话世界书' : '保存角色' }}
+          {{ saveLabel }}
         </button>
       </div>
     </div>
@@ -499,6 +508,7 @@ useTimedError(error);
             v-if="tab === 'prompts' && !greetingsError"
             :key="greetingsVersion"
             v-model:greetings="greetings"
+            v-model:selected-index="selectedGreetingIndex"
             :disabled="busy"
             @notice="notice = $event"
           />
@@ -545,7 +555,7 @@ useTimedError(error);
             :filter="loreFilter"
             :library="!props.session"
             :sources="loreSources"
-            save-hint="保存角色后生效"
+            :save-hint="`${saveLabel}后生效`"
             @notice="notice = $event"
             @error="error = $event"
           />

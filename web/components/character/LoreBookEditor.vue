@@ -37,7 +37,7 @@ const props = defineProps<{
   /** Name given to a book this editor has to create. */
   bookName: string;
   filter: LoreFilterState;
-  /** Shown after each draft change, e.g. “保存角色后生效”. */
+  /** Shown after each draft change, e.g. “保存世界书后生效”. */
   saveHint: string;
   /** Offer importing from the worldbook library besides JSON files. */
   library?: boolean;

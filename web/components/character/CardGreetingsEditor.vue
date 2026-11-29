@@ -7,6 +7,7 @@ import CardPreviewProse from './CardPreviewProse.vue';
 
 const props = defineProps<{ greetings: string[]; disabled: boolean }>();
 const emit = defineEmits<{ 'update:greetings': [greetings: string[]]; notice: [message: string] }>();
+const selectedIndex = defineModel<number>('selectedIndex', { required: true });
 type DeletedGreeting = {
   id: number;
   index: number;
@@ -18,10 +19,8 @@ type DeletedGreeting = {
 // Keep row identity through reordering, even when two openings have identical text.
 let nextId = 0;
 const ids = ref(props.greetings.map(() => nextId++));
-const selected = ref(ids.value[0]);
 const deleted = ref<DeletedGreeting[]>([]);
 let defaultMoves = 0;
-const selectedIndex = computed(() => ids.value.indexOf(selected.value));
 const current = computed(() => props.greetings[selectedIndex.value] ?? '');
 const snippets = computed(() =>
   props.greetings.map((text) => openingSnippet(text) || (text.trimStart() ? '查看开头预览' : '暂无正文')),
@@ -48,8 +47,8 @@ watch([preview, previewBody], ([viewport, body], _, onCleanup) => {
   onCleanup(() => observer.disconnect());
 });
 
-async function select(id: number, fromList = false) {
-  selected.value = id;
+async function select(index: number, fromList = false) {
+  selectedIndex.value = index;
   const wasOpen = listOpen.value;
   listOpen.value = false;
   if (fromList && wasOpen) {
@@ -63,28 +62,28 @@ function editText(text: string) {
   emit('update:greetings', texts);
 }
 async function add() {
-  const id = nextId++;
-  ids.value.push(id);
+  ids.value.push(nextId++);
   emit('update:greetings', [...props.greetings, '']);
-  select(id);
+  select(ids.value.length - 1);
   await nextTick();
   editor.value?.openEditor();
 }
 function move(from: number, to: number) {
   if (from === to) return;
+  const selectedId = ids.value[selectedIndex.value];
   const texts = props.greetings.slice();
   texts.splice(to, 0, texts.splice(from, 1)[0]);
   ids.value.splice(to, 0, ids.value.splice(from, 1)[0]);
+  selectedIndex.value = ids.value.indexOf(selectedId);
   if (from === 0 || to === 0) defaultMoves++;
   emit('update:greetings', texts);
-  emit('notice', `已移到开场 ${to + 1}，保存角色后生效。`);
+  emit('notice', `已移到开场 ${to + 1}，保存后生效。`);
 }
 function removeSelected() {
   const index = selectedIndex.value;
-  const id = selected.value;
   const texts = props.greetings.slice();
   const [text] = texts.splice(index, 1);
-  ids.value.splice(index, 1);
+  const [id] = ids.value.splice(index, 1);
   const removed: DeletedGreeting = { id, index, text, defaultMoves };
   if (texts.length === 0) {
     removed.placeholder = nextId++;
@@ -92,9 +91,9 @@ function removeSelected() {
     texts.push('');
   }
   deleted.value.push(removed);
-  selected.value = ids.value[Math.min(index, ids.value.length - 1)];
+  selectedIndex.value = Math.min(index, ids.value.length - 1);
   emit('update:greetings', texts);
-  emit('notice', removed.placeholder === undefined ? '已删除开场白，保存角色后生效。' : '已清空开场白。');
+  emit('notice', removed.placeholder === undefined ? '已删除开场白，保存后生效。' : '已清空开场白。');
 }
 async function undoDelete() {
   const removed = deleted.value.pop();
@@ -113,7 +112,7 @@ async function undoDelete() {
   texts.splice(index, 0, removed.text);
   ids.value.splice(index, 0, removed.id);
   emit('update:greetings', texts);
-  select(removed.id);
+  select(index);
   emit('notice', '已撤销删除开场白。');
   if (!deleted.value.length) {
     await nextTick();
@@ -167,7 +166,7 @@ function drop(event: DragEvent, index: number) {
       <h2>
         开场白 <span class="greetings-count">{{ greetings.length }} 条</span>
       </h2>
-      <p>开场 1 为默认，顺序与开局一致。保存角色后生效。</p>
+      <p>开场 1 为默认，顺序与开局一致。保存后生效。</p>
       <button type="button" :disabled="disabled" @click="add"><Icon name="plus" :size="16" />新增开场</button>
     </header>
     <div class="greetings-layout">
@@ -195,7 +194,7 @@ function drop(event: DragEvent, index: number) {
             :key="id"
             class="greeting-row"
             :class="{
-              'is-selected': selected === id,
+              'is-selected': selectedIndex === index,
               'is-dragged': dragged === id,
               'drop-before': dropMarker?.id === id && !dropMarker.after && dragged !== id,
               'drop-after': dropMarker?.id === id && dropMarker.after && dragged !== id,
@@ -207,8 +206,8 @@ function drop(event: DragEvent, index: number) {
             <button
               type="button"
               class="greeting-row-text"
-              :aria-pressed="selected === id"
-              @click="select(id, true)"
+              :aria-pressed="selectedIndex === index"
+              @click="select(index, true)"
             >
               <span class="greeting-row-title">
                 <strong>开场 {{ index + 1 }}</strong>
