@@ -1,8 +1,14 @@
 <script setup lang="ts">
 import CardWorkspaceIcon from './CardWorkspaceIcon.vue';
-defineProps<{ name: string; kind: 'card' | 'worldbook' | 'persona' | 'file'; disabled: boolean }>();
+defineProps<{
+  name: string;
+  kind: 'card' | 'worldbook' | 'persona' | 'file';
+  disabled: boolean;
+  reference?: string;
+  insertDisabled?: boolean;
+}>();
 const labels = { card: '角色卡', worldbook: '世界书', persona: '用户角色', file: '文件' };
-defineEmits<{ inspect: []; remove: [] }>();
+defineEmits<{ inspect: []; insert: []; remove: [] }>();
 </script>
 
 <template>
@@ -19,6 +25,17 @@ defineEmits<{ inspect: []; remove: [] }>();
     <span v-else class="reference-content"
       ><CardWorkspaceIcon :name="kind === 'file' ? 'file' : 'person'" /><span>{{ name }}</span></span
     >
+    <button
+      v-if="reference"
+      class="reference-insert"
+      type="button"
+      :disabled="insertDisabled"
+      :title="`插入 ${name} 的编号 ${reference} 到正文`"
+      :aria-label="`插入 ${reference} 到正文`"
+      @click="$emit('insert')"
+    >
+      插入 {{ reference }}
+    </button>
     <button
       class="reference-remove"
       type="button"
@@ -65,6 +82,22 @@ defineEmits<{ inspect: []; remove: [] }>();
   color: var(--accent-hover);
   width: 14px;
   height: 14px;
+}
+.reference-insert {
+  flex: none;
+  height: calc(100% - 4px);
+  margin-inline-start: 6px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  font: var(--fs-xs) / 1.3 var(--font-ui);
+  white-space: nowrap;
+}
+.reference-insert:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--surface-hover);
 }
 .reference-remove {
   display: grid;

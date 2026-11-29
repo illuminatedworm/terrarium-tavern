@@ -22,22 +22,22 @@ export function useCardReferencePicker(config: {
 }) {
   const id = useId();
   const query = ref<CardMentionQuery | null>(null);
+  const search = ref<string | null>(null);
   const activeIndex = ref(0);
   const maxHeight = ref(300);
   const options = computed(() =>
     cardReferenceOptions(
       config.cards.value,
       config.library.value,
-      query.value?.query || '',
+      search.value ?? query.value?.query ?? '',
       config.personas.value,
       config.attachedPersonas.value,
       config.worldbooks.value,
     ),
   );
   const activeId = computed(() => (options.value.length ? `${id}-${activeIndex.value}` : undefined));
-  const open = computed(() => !!query.value);
+  const open = computed(() => search.value !== null || !!query.value);
   let observer: ResizeObserver | undefined;
-  let attachOnly = false;
 
   function position() {
     const frame = config.frame.value;
@@ -45,7 +45,7 @@ export function useCardReferencePicker(config: {
   }
   function close() {
     query.value = null;
-    attachOnly = false;
+    search.value = null;
   }
   function update() {
     const textarea = config.composer.value;
@@ -55,34 +55,25 @@ export function useCardReferencePicker(config: {
     query.value = next;
     position();
   }
-  async function show() {
-    if (config.disabled.value) return;
-    const textarea = config.composer.value;
-    if (!textarea) return;
-    const caret = textarea.selectionStart;
-    if (!cardMentionQuery(config.input.value, caret, textarea.selectionEnd)) {
-      const before = config.input.value.slice(0, caret);
-      const trigger = `${/\w$/.test(before) ? ' ' : ''}@`;
-      config.input.value = before + trigger + config.input.value.slice(caret);
-      await nextTick();
-      textarea.setSelectionRange(caret + trigger.length, caret + trigger.length);
-    }
-    textarea.focus({ preventScroll: true });
-    update();
-    attachOnly = true;
+  function show() {
+    if (config.disabled.value || search.value !== null) return;
+    query.value = null;
+    search.value = '';
+    activeIndex.value = 0;
+    position();
   }
-  async function complete(original: string, range: CardMentionQuery | null, mention: string) {
+  async function complete(original: string, range: CardMentionQuery | null) {
     // Only consume the trigger after the actual attachment succeeded. An error
     // leaves both the query and all unsent prose available for retry.
-    const inserted = attachOnly ? '' : mention;
-    if (range && config.input.value === original) {
-      config.input.value = original.slice(0, range.start) + inserted + original.slice(range.end);
+    const consumed = range && config.input.value === original ? range : null;
+    if (consumed) {
+      config.input.value = original.slice(0, consumed.start) + original.slice(consumed.end);
     }
     close();
     await nextTick();
     const textarea = config.composer.value;
     textarea?.focus({ preventScroll: true });
-    if (range) textarea?.setSelectionRange(range.start + inserted.length, range.start + inserted.length);
+    if (consumed) textarea?.setSelectionRange(consumed.start, consumed.start);
   }
   function keydown(event: KeyboardEvent): boolean {
     if (event.isComposing || event.keyCode === 229) return true;
@@ -90,7 +81,9 @@ export function useCardReferencePicker(config: {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      const fromButton = search.value !== null;
       close();
+      if (fromButton) config.composer.value?.focus({ preventScroll: true });
       return true;
     }
     if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
@@ -125,6 +118,9 @@ export function useCardReferencePicker(config: {
   function outside(event: PointerEvent) {
     if (!config.frame.value?.contains(event.target as Node)) close();
   }
+  watch(search, () => {
+    activeIndex.value = 0;
+  });
   watch(options, () => {
     activeIndex.value = Math.min(activeIndex.value, Math.max(0, options.value.length - 1));
   });
@@ -142,6 +138,7 @@ export function useCardReferencePicker(config: {
   return {
     id,
     query,
+    search,
     open,
     options,
     activeIndex,

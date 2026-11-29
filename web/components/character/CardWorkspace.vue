@@ -508,7 +508,6 @@ async function chooseReference(option: CardReferenceOption) {
   const original = input.value;
   const range = referencePicker.query;
   let attached = false;
-  let mention = '';
   await guard(async () => {
     if (option.persona) {
       if (!option.personaRef) {
@@ -521,10 +520,6 @@ async function chooseReference(option: CardReferenceOption) {
         workspace.value = value;
         emit('changed');
       }
-      const personaRef =
-        option.personaRef ||
-        Object.entries(personaAttachments.value).find(([, p]) => p.id === option.persona!.id)?.[0];
-      if (personaRef) mention = `「${option.name}」(${personaRef})`;
       attached = true;
       scheduleStats();
       return;
@@ -554,15 +549,22 @@ async function chooseReference(option: CardReferenceOption) {
     if (!alive) return;
     if (!item) throw new Error('引用未完成，请重试。');
     selected.value = item.ref;
-    mention = `「${cardName(item)}」(${item.ref})`;
     attached = true;
     scheduleStats();
   });
-  if (alive && attached) await referencePicker.complete(original, range, mention);
-  else if (alive) {
+  if (alive && attached) await referencePicker.complete(original, range);
+  else if (alive && range) {
     await nextTick();
     composer.value?.focus({ preventScroll: true });
   }
+}
+function insertReference(ref: string) {
+  const textarea = composer.value;
+  if (!textarea || textarea.disabled) return;
+  textarea.focus({ preventScroll: true });
+  // Native insertion replaces the selection, updates v-model through input and preserves undo.
+  document.execCommand('insertText', false, ref);
+  referencePicker.close();
 }
 function inspectReference(item: EditorCard) {
   referencePicker.close();
@@ -608,7 +610,7 @@ function composerKeydown(event: KeyboardEvent) {
 async function referenceFromSkills() {
   closeModal();
   await nextTick();
-  await referencePicker.show();
+  referencePicker.show();
 }
 function useSkill(preset: EditorSkillPreset) {
   if (!skillTarget.value || busy.value || active.value) return;
@@ -817,6 +819,7 @@ onBeforeUnmount(() => {
           <div ref="composerFrame" class="cw-composer-frame conversation-compose-frame">
             <CardReferencePicker
               v-if="referencePicker.open"
+              v-model:search="referencePicker.search"
               :id="referencePicker.id"
               :options="referencePicker.options"
               :active-index="referencePicker.activeIndex"
@@ -824,6 +827,8 @@ onBeforeUnmount(() => {
               :busy="busy"
               @highlight="referencePicker.activeIndex = $event"
               @choose="chooseReference"
+              @search-keydown="referencePicker.keydown"
+              @search-blur="!busy && referencePicker.close()"
             />
             <div class="cw-composer-context">
               <div class="cw-references" role="group" aria-label="本对话引用">
@@ -832,8 +837,8 @@ onBeforeUnmount(() => {
                     class="cw-reference-add cw-quiet"
                     type="button"
                     :disabled="locked"
-                    :aria-expanded="referencePicker.open"
-                    :aria-controls="referencePicker.open ? referencePicker.id : undefined"
+                    :aria-expanded="referencePicker.search !== null"
+                    :aria-controls="referencePicker.search !== null ? referencePicker.id : undefined"
                     @click="referencePicker.show()"
                   >
                     <CardWorkspaceIcon name="plus" />引用角色
@@ -864,7 +869,10 @@ onBeforeUnmount(() => {
                     :name="cardName(item)"
                     :kind="isWorldbook(item) ? 'worldbook' : 'card'"
                     :disabled="locked"
+                    :reference="item.ref"
+                    :insert-disabled="busy || !!active"
                     @inspect="inspectReference(item)"
+                    @insert="insertReference(item.ref)"
                     @remove="removeReference('card', item.ref)"
                   />
                   <ReferenceTag
@@ -873,6 +881,9 @@ onBeforeUnmount(() => {
                     :name="persona.name"
                     kind="persona"
                     :disabled="locked"
+                    :reference="ref"
+                    :insert-disabled="busy || !!active"
+                    @insert="insertReference(ref)"
                     @remove="removeReference('persona', ref)"
                   />
                 </div>
@@ -893,8 +904,8 @@ onBeforeUnmount(() => {
               v-model="input"
               aria-label="制卡要求"
               aria-autocomplete="list"
-              :aria-controls="referencePicker.open ? referencePicker.id : undefined"
-              :aria-activedescendant="referencePicker.open ? referencePicker.activeId : undefined"
+              :aria-controls="referencePicker.query ? referencePicker.id : undefined"
+              :aria-activedescendant="referencePicker.query ? referencePicker.activeId : undefined"
               :disabled="busy || !!active"
               :placeholder="
                 workspace?.pending

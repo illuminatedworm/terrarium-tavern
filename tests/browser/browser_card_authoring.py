@@ -120,9 +120,23 @@ async def main(scope_only=False):
                     await composer.fill("@")
                     picker = page.get_by_role("listbox", name="引用角色", exact=True)
                     await expect(picker).to_be_visible()
-                    await composer.fill("@测试卡")
+                    await composer.fill("参考 @测试卡")
                     await composer.press("Tab")
-                    await expect(composer).to_have_value("「测试卡」(C2)")
+                    await expect(composer).to_have_value("参考 ")
+                    await composer.fill("修改 C1 的描述")
+                    await composer.evaluate("element => element.setSelectionRange(3, 5, 'backward')")
+                    await page.get_by_role("button", name="引用角色", exact=True).click()
+                    search = page.get_by_role("textbox", name="搜索引用资料", exact=True)
+                    await search.fill("测试卡")
+                    await expect(composer).to_have_value("修改 C1 的描述")
+                    await search.press("Enter")
+                    await expect(picker).to_have_count(0)
+                    await page.get_by_role("button", name="插入 C2 到正文", exact=True).click()
+                    await expect(composer).to_have_value("修改 C2 的描述")
+                    await composer.press("ControlOrMeta+z")
+                    await expect(composer).to_have_value("修改 C1 的描述")
+                    await composer.press("ControlOrMeta+Shift+z")
+                    await expect(composer).to_have_value("修改 C2 的描述")
                     editor.provider_factory = lambda: ToolLLM(
                         [
                             ("read_field", {"card_ref": "C2", "path": "/description"}),
@@ -138,7 +152,6 @@ async def main(scope_only=False):
                             ),
                         ]
                     )
-                    await composer.fill("修改 C2 的描述")
                     await page.get_by_role("button", name="发送", exact=True).click()
                     await expect(page.locator(".cw-message")).to_have_count(6)
                     assert await page.locator(".cw-message.assistant").evaluate_all("""messages => messages.every(message =>
@@ -186,7 +199,7 @@ async def main(scope_only=False):
                         assert history["skill"] == "status-display"
                         assert "references/status-display.md 全文" in dump(model.call_log[0])
                         assert not errors, errors
-                        print("Card Author target, mention and selected skill accepted in the browser.")
+                        print("Card Author references, number insertion, targets and skills accepted in the browser.")
                         return
                     await page.get_by_role("button", name="移除流程 迁移正文状态栏").click()
                     await expect(page.locator(".cw-message")).to_have_count(6)
