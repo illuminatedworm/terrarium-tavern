@@ -4,7 +4,7 @@ Terrarium Tavern 在本机运行，提供 Windows PowerShell 和 Linux Bash 脚�
 
 ## 安装与启动
 
-源码安装准备 Python（或 Linux 上的 uv）、Git 和系统 Edge/Chrome 稳定版，在源码根目录运行；安装脚本默认下载固定的 Node.js 二进制包（含 npm）：
+两端均需 Git 和系统 Edge/Chrome 稳定版。Windows 还需可运行的 `python` 和 pip；Linux 可用 uv，或带 venv 和 pip 的 Python 3。即使从源码 ZIP 安装也需要 Git。在源码根目录运行以下命令。
 
 **Windows（PowerShell）**
 
@@ -24,7 +24,7 @@ Terrarium Tavern 在本机运行，提供 Windows PowerShell 和 Linux Bash 脚�
 
 Linux 安装沿用环境代理，也可通过 `--proxy '<完整的 HTTP(S) 代理地址>'` 指定，或用 `--proxy ''` 选择直连。已有 uv 时直接使用，否则通过 Python 在 `.cache/uv/` 中准备 uv。浏览器及其系统依赖需通过浏览器官方安装包准备。
 
-安装脚本准备 Python 3.13、锁定依赖和内置 Node.js，构建前端并检查系统浏览器。
+安装脚本准备 Python 3.13、锁定依赖和固定版本的 Node.js（含 npm），构建前端并检查系统浏览器。
 
 - 长期使用的工具链位于 `desktop-dev/`，不要当作临时缓存清理。
 - 已有系统 Node.js 22+ 时可加 `-SkipNodeDownload` 或 `--skip-node-download`；启动、构建和开发脚本优先使用已准备的内置 Node。
@@ -32,7 +32,7 @@ Linux 安装沿用环境代理，也可通过 `--proxy '<完整的 HTTP(S) 代�
 
 Windows 双击 `点击开始.cmd` 后，服务就绪时会在系统默认浏览器中打开首页。使用 `.\点击开始.cmd -Port 8001` 时，页面也会使用指定端口。直接运行 `.\start.ps1` 或 `./start.sh` 时，可手动访问 [http://127.0.0.1:51273](http://127.0.0.1:51273)。
 
-**便携包**已附带 Python、锁定依赖（含 Playwright 自带的 Node 驱动）和界面，使用系统的 Edge/Chrome 稳定版。准备好浏览器后，解压并运行 `点击开始.cmd` / `start.ps1` 或 `./start.sh` 即可，无需运行源码安装脚本。Windows 包使用 embeddable Python，Linux 包要求 glibc x64。构建、系统要求和验证见[便携包说明](../development/desktop.md#便携包)。
+**便携包**已附带 Python、锁定依赖（含 Playwright 自带的 Node 驱动）和界面，使用系统的 Edge/Chrome 稳定版。准备好浏览器后，解压并运行 `点击开始.cmd` / `start.ps1` 或 `./start.sh` 即可，无需运行源码安装脚本。基础包不含 CUDA 检索依赖或模型权重。Windows 包使用 embeddable Python，Linux 包要求 glibc x64。构建、系统要求和验证见[便携包说明](../development/desktop.md#便携包)。
 
 v0.9.0 的 [GitHub Release](https://github.com/illuminatedworm/terrarium-tavern/releases/tag/v0.9.0) 附件中，`terrarium-tavern-0.9.0-windows-x64.zip` 是可直接运行的 Windows 基础包，`terrarium-tavern-0.9.0-android-arm64-build10.apk` 是 Android 安装包，同名 `.sha256` 用于校验下载完整性。GitHub 自动生成的 Source code 归档是源码，需要另行准备开发环境。Linux 可按源码安装。
 
@@ -57,7 +57,7 @@ Android APK 使用 debug 签名，要求 Android 9+、ARM64 和 4 KiB 内存页�
 
 默认关键词与 BM25 检索可在 CPU 上运行。使用本地向量检索或重排时，安装命令加 `-LocalRetrieval`（Windows）或 `--local-retrieval`（Linux），再在设置中下载、预热模型。这项功能需要支持 CUDA 的 NVIDIA GPU，见[检索指南](retrieval.md#本地模型与索引)。
 
-应用内的模型 API、模型下载和角色资源下载分别配置代理，入口见[设置指南](settings.md)。
+桌面版首次检索含假名的文本时会下载[日文词典](retrieval.md#日文词典)，离线使用可提前导入。模型 API、本地资源和角色资源下载的代理在「设置 → 通用 → 联网与代理」分别配置，见[设置指南](settings.md#联网与本地资源)。
 
 ## 版本选择
 
@@ -73,11 +73,13 @@ Android APK 使用 debug 签名，要求 Android 9+、ARM64 和 4 KiB 内存页�
 .venv/Scripts/python.exe -m tavern --data data --backup backups/story.zip
 ```
 
-Linux 将上述 Python 路径替换为 `.venv/bin/python`，下文恢复命令同理。每次备份使用新文件名。
+上述命令适用于 Windows 源码安装。Linux 源码安装使用 `.venv/bin/python`，Windows 便携包使用 `.\runtime\python\python.exe`，Linux 便携包使用 `./runtime/python/bin/python3`。请在程序目录运行，将 `--data` 指向实际数据目录，每次备份使用新文件名。下文恢复命令使用同一解释器。
 
 备份包含数据库、角色资源、已缓存依赖和运行文件，包括剧情、API 密钥、编辑草稿、撤销记录和参谋咨询，应作为私有数据保存。模型权重单独管理；SIWC 登录凭据绑定当前安装，恢复或换机后重新连接账号。
 
-恢复时指定新的空目录，程序核验清单与哈希后写入：
+CLI 在恢复时才检查 ZIP 的容量。包括备份清单在内，所有条目的展开大小合计最多 4 GiB，条目数最多 100,000。超过任一上限时，请在升级前停止酒馆服务，完整复制实际数据目录并保留这份副本供回退。
+
+恢复 ZIP 时指定新的空目录，程序核验清单与哈希后写入。
 
 ```powershell
 .venv/Scripts/python.exe -m tavern --data restored-data --restore backups/story.zip
@@ -89,30 +91,16 @@ Linux 使用 `./start.sh --data restored-data` 启动恢复的数据。
 升级步骤：
 
 1. 保留升级前的完整备份。
-2. 将新版源码或发行包放入新程序目录，安装依赖。
+2. 将新版放入新的程序目录。源码安装需重新运行安装脚本，便携包解压后即可启动。
 3. 用 `-Data` 或 `--data` 指向原数据目录并启动。
 
-**从 v0.8.0 之前升级**：v0.8.0 把 Python 基准升到 3.13，此前的 Windows 和 Linux 安装都需要先停止旧服务，再重新运行 `setup.ps1` 或 `setup.sh`，不能直接沿用旧环境启动。uv 会按 `.python-version` 准备 Python 3.13，并重建不兼容的 `.venv` 和锁定依赖，可能需要下载较大的依赖。使用本地向量检索或重排的用户仍须加 `-LocalRetrieval` 或 `--local-retrieval`，以重新安装 torch 等可选依赖；已下载的模型权重在数据目录中，不需要重新下载。
+从 **v0.8.0 之前的源码版**升级时，先停止旧服务。安装脚本会按 `.python-version` 准备 Python 3.13 并重建不兼容的环境，可能需要下载较大依赖。使用本地向量检索或重排时仍需加 `-LocalRetrieval` 或 `--local-retrieval`，数据目录中已有的模型权重可继续使用。
 
-当前数据库为 **schema 40**，设置文档为 **version 27**，个人数据包为 **version 26**。程序先只读核对格式，需要升级时先生成 `before-upgrade-schema<旧版本>-settings<旧版本>-*.sqlite3` 数据库备份。各版本变化见[格式规则](../reference/settings-api.md#数据库与设置迁移)。
+程序在写入前核对数据格式，需要迁移时会先生成 `before-upgrade-schema<旧版本>-settings<旧版本>-*.sqlite3` 数据库备份。**回退时用旧版程序将升级前的 ZIP 恢复到空目录，或用旧版启动升级前保留的数据目录副本。** 各格式版本和逐版变化见[数据库与设置迁移](../reference/settings-api.md#数据库与设置迁移)。
 
-角色配音与插图属于正式故事数据，完整数据包默认携带媒体文件；缓存清理不会删除。分支共享不可变文件，最后一个所属故事删除后才回收。导入的未完成媒体任务转为中断，不会自动产生新的外部请求。WAV 音频会增加备份体积，数据包容量限制超出时明确报错，不省略媒体。
-
-- **格式过旧的故事**：数据库升级前会备份，无法转换的记录保留在备份中。旧数据包预览会列出无法导入的故事，同包中可读取的故事和资料可以继续导入。回看不兼容的故事需使用对应旧版程序和升级前备份。
-- **早于整轮重试的剧情**：遇到需手工处理的旧库时，程序在写入前报错。可在备份基础上用旧版导出共享资料，或用清空剧情脚本保留资料并移除旧剧情。
-- **开场白锁定（schema 14）**：旧对话不推断首次请求的历史，开场白保持只读；旧数据包中的对话导入后也保持锁定。
-- **上下文实测（schema 16）**：上下文校准样本改为接口实测快照，旧样本失效；旧待续任务中按估值强制换窗的标记同步失效，正文草稿和已完成工具保留，等待新请求。
-- **资料调查（schema 17、18、30）**：全文副本位于 `data/blobs/novels/`，随完整备份保存。个人数据包保留调查设置和记录，可选择携带全文副本。导入的调查保持暂停。旧对话保留原委派开关，联网默认关闭。详见[资料调查](../design/novel-research.md)。
-- **剧情模型正文分段与交互图形（schema 19、20）**：已有消息按单段读取，旧数据包按单段导入；交互图形默认关闭，图形完整保存在工具轨迹中，随备份、版本和分支保留。
-- **场外发言（schema 21）**：用户消息新增独立的场外发言字段；已有消息和旧数据包中的消息为空，此前手写在正文里的场外内容保持原样，不做拆分。
-- **参谋查阅参考文件（schema 22）**。已有参考文件与委派授权保留，参谋授权默认关闭。
-- **制卡缓存跟进（schema 23）**：按制卡对话保存断点策略，已有对话继续使用固定前缀，直到手动调整策略。
-- **Unicode 码点传输（schema 24、25）** 默认关闭。已有开关保留，开启后新回合采用局部码点，失败回合沿用原交付格式。个人数据包保留剧情对话的勾选与已提交的工具轨迹。
-- **剧情字段（schema 27）**：保留故事分支、正文、设置、待审核草稿及未完成回合。升级前中断的上下文整理需按界面提示重新发起。
-- **世界书条目用途（schema 28）**：将书架、书库、对话副本、历史快照和待续草稿中的用途转换为 `extensions.terrarium.purpose`。旧卡和旧个人数据包也会在导入时转换。
-- **设置**：迁移会补齐新增字段的可见默认值（如总运行时限 900 秒、单条向量索引时限 60 秒），保留已有设置、提示词和剧情。
-
-旧进度中已完成的工具和脚本副作用会保留，不回滚。当前格式的备份恢复和整轮版本照常工作。
+- **旧剧情无法转换**时，可用对应旧版和升级前备份回看。导入个人数据包时，预览会列出跳过的故事，同包中可读取的资料仍可导入。早于整轮重试的旧库若提示手工处理，可用旧版导出资料，或按下文清空剧情。
+- **恢复旧任务**后，已完成工具及其脚本效果保留。升级前中断的上下文整理需按界面提示重新发起；导入的资料调查保持暂停，恢复前可核对文件和联网权限。
+- **迁移参考文件和媒体**时，CLI 完整备份包含导入的参考文件全文。导出个人数据包时可选择携带参考文件，所选故事的配音和插图随包保存。WAV 音频可能使数据包超过容量限制，导出会报错。导入的未完成媒体任务标为中断，重试前请确认原请求的计费情况。
 
 需要清空剧情对话并保留现有资料时，先停止酒馆服务。Windows 默认数据目录可双击根目录的 `clear-conversations.cmd`，按提示输入 `y`；自定义目录必须传入与启动时一致的路径：
 

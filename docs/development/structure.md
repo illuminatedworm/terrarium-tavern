@@ -1,6 +1,6 @@
 # 项目目录与开发入口
 
-后端位于 `src/tavern/`，前端位于 `web/`。游玩与辅助对话 共享存储、传输与兼容模块，可按所属功能定位入口。
+后端位于 `src/tavern/`，前端位于 `web/`。游玩与辅助对话共享存储、传输与兼容模块，可按所属功能定位入口。
 
 ## 后端
 
@@ -10,7 +10,7 @@ CLI 入口为 [__main__.py](../../src/tavern/__main__.py)。模块直接导入�
 |---|---|
 | `application/` | [api.py](../../src/tavern/application/api.py) 注册通用 API，[service.py](../../src/tavern/application/service.py) 管理游玩服务和共享资源 |
 | `core/` | 数据模型、设置、提示词、模型视图、token 和缓存策略 |
-| `character/` | 角色卡格式、资源、编辑 Agent、工作区及其 API |
+| `character/` | 角色卡格式与资源、制卡 agent 及其工作区和 API |
 | `conversation/` | 世界书注入、云端 compact、重生成、回合审核和缓存断点 |
 | `story/` | 剧情模型循环、窗口、笔记、工具、检索仲裁与失败恢复 |
 | `novel/` | 参考文件导入与索引、资料调查者、联网调查、消息送达与任务生命周期 |

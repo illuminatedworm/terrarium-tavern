@@ -3,6 +3,7 @@
 import copy
 import json
 import re
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -22,7 +23,8 @@ from tools.export_story_tools import ENTRY, EXAMPLES, NOTE_KEY, generated_docume
 def test_generated_documents_and_catalog_match_source():
     for path, expected in generated_documents():
         assert path.read_text(encoding="utf-8") == expected, f"Run tools/export_story_tools.py: {path}"
-    summary = next(generated_documents())[1]
+    summary_path = Path(__file__).resolve().parents[2] / "docs/reference/story-tools-summary.md"
+    summary = summary_path.read_text(encoding="utf-8")
     table = summary.split("## 完整工具列表", 1)[1].split("## 编辑参数补充", 1)[0]
     assert set(re.findall(r"^\| `([a-z_]+)` \|", table, re.M)) == set(SPECS)
 
@@ -55,17 +57,22 @@ async def test_documented_minimal_results_match_execution(name):
         },
     }
     request = TurnRequest(
-        operation_id="docs", expected_revision=0, allow_content_edit=True, update_variables=True
+        operation_id="docs",
+        expected_revision=0,
+        text="我明天去港口。",
+        allow_content_edit=True,
+        update_variables=True,
     )
+    history = [{"id": "opening", "role": "assistant", "raw": "向导收起地图，问你明天想去哪儿。"}]
+    user_message = {"id": "input", "role": "user", "raw": request.text}
     owner = SimpleNamespace(
         document=document,
         session={"plot_enabled": True},
         state=state,
         snapshot={"state": {"stat_data": {"hp": 8}}, "scopes": {}},
-        # One committed message: handoff examples cite it as H1.
-        history=[{"id": "source", "role": "user", "raw": "我明天去港口。"}],
-        user_message={"id": "input", "role": "user", "raw": "继续。"},
-        source_history=[{"id": "source", "role": "user", "raw": "我明天去港口。"}],
+        history=history,
+        user_message=user_message,
+        source_history=[*history, user_message],
         settings=settings,
         request=request,
         model_view=ModelView(document),
@@ -97,7 +104,9 @@ async def test_documented_minimal_results_match_execution(name):
             {"id": "port", "content": ENTRY["content"], "anchor_id": "input"}
         ]
     owner.retrieve = retrieve
-    owner.script = Script([{"id": "draft-body", "role": "assistant", "raw": ""}], owner.snapshot)
+    owner.script = Script(
+        [*owner.source_history, {"id": owner.output_id, "role": "assistant", "raw": ""}], owner.snapshot
+    )
     owner.receive_story = MethodType(StoryAgent.receive_story, owner)
     tools = AgentTools(owner)
     if name == "revise_content":
@@ -108,4 +117,6 @@ async def test_documented_minimal_results_match_execution(name):
     # Tool parsing validates every documented top-level and nested parameter.
     result = await tools.execute(name, json.dumps(arguments, ensure_ascii=False))
     assert result == success(expected)
+    if name == "write_note":
+        assert state["notes"][NOTE_KEY]["sources"] == [{"message_id": user_message["id"]}]
     assert "revision" not in json.dumps(result)

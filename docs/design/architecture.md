@@ -1,6 +1,6 @@
 # 应用架构与职责
 
-剧情、咨询和制卡共用模型传输、检索和存储能力，各有独立的工作上下文与写入范围。设计说明见[剧情运行时](story.md)、[参谋 agent](advisor.md)和[制卡 agent](card-author.md)。
+游玩、咨询和制卡共用模型传输与存储，各自维护独立上下文。用户开启资料调查后，剧情模型可委派调查者查阅获授权的来源。设计说明见[剧情运行时](story.md)、[参谋 agent](advisor.md)、[制卡 agent](card-author.md)和[资料调查](novel-research.md)。
 
 ```mermaid
 flowchart TD
@@ -8,6 +8,8 @@ flowchart TD
     API --> STORY[剧情运行时]
     API --> EDIT[制卡 agent]
     API --> ADVISOR[参谋 agent]
+    STORY -->|按授权委派| RESEARCH[资料调查者]
+    RESEARCH -->|报告或提问| STORY
     STORY --> SHARED[共享存储、检索、传输与脚本能力]
     EDIT --> SHARED
     ADVISOR --> SHARED
@@ -18,8 +20,9 @@ flowchart TD
 | 角色 | 职责 | 代码入口与边界 |
 |---|---|---|
 | 剧情模型 | 通过工具检索、维护笔记并生成正文 | [story/agent.py](../../src/tavern/story/agent.py)；独立模型循环 |
-| 制卡 agent | 独立编辑和适配已引用卡片的草稿 | [character/card_author.py](../../src/tavern/character/card_author.py)；用户审阅后保存书架卡片 |
+| 制卡 agent | 新建角色卡，编辑或适配角色卡与世界书草稿 | [character/card_author.py](../../src/tavern/character/card_author.py)；用户审阅后保存角色卡与世界书。明确授权的用户角色修改随任务成功提交 |
 | 参谋 agent | 查阅故事、咨询与联网；按明确要求更新本轮偏好 | [advisor/runtime.py](../../src/tavern/advisor/runtime.py)；使用独立咨询记录和偏好草稿 |
+| 资料调查者 | 按委派查阅参考文件或公共网页，向剧情模型报告或提问 | [novel/worker.py](../../src/tavern/novel/worker.py)。使用独立额度，文件与联网权限随任务固定 |
 
 [application/service.py](../../src/tavern/application/service.py) 管理游玩服务和共享资源。[ScriptRuntime](../../src/tavern/scripting/runtime.py) 执行隔离卡片脚本，[StoryRuntime](../../src/tavern/story/runtime.py) 负责回合调度与提交。
 
@@ -72,9 +75,7 @@ CSP 与请求拦截之外，桌面 realm 在每个文档（含新建子 frame）
 - 页面拥有独立来源，网络请求只能由资源回调提供内容，不能访问主界面的 cookie、启动令牌或原生能力。
 - Android 脚本取消或超时会重置所在进程，进程内的环境随之失效，之后可重新启动新环境；另一类进程不受影响。
 
-卡片的 ES 模块依赖先下载并固定内容，再由隔离页面中的 esbuild-wasm 打包。打包器只读取清单内的模块，并保留 lodash、jquery、zod、yaml 到兼容 SDK 全局对象的映射；缺失模块直接报错，不在打包期间联网。`npm run build:sdk` 同时打包脚本工具及其许可，应用运行时不需要额外安装 Node.js；桌面仍使用 Playwright 自带的 Node 驱动。
-
-外部依赖先下载、哈希缓存和离线打包。卡级缓存及已落盘的旧会话依赖可以复用，解析后回填卡级清单；每个故事仍有自己的依赖清单。运行阶段不任意联网，兼容范围见[矩阵](../guides/compatibility.md)。
+解析卡片外部依赖时，优先复用卡级缓存或旧会话已落盘的内容，缺失项下载后按哈希缓存。解析结果回填卡级清单，每个故事保存自己的依赖清单。隔离页面中的 esbuild-wasm 只读取清单内的 ES 模块，离线打包；缺失模块直接报错。lodash、jquery、zod、yaml 映射到兼容 SDK 的全局对象，详见[兼容矩阵](../guides/compatibility.md)。`npm run build:sdk` 同时打包脚本工具及其许可，用户无需另装 Node.js；桌面使用 Playwright 自带的 Node 驱动。
 
 服务只监听 loopback，并校验 Host/Origin。API 密钥保存在后端配置，设置响应只提供配置状态；完整备份包含这些密钥，需按私有数据保存。ChatGPT 凭据单独绑定当前安装，迁移后重新连接。窗口、日志、索引和模型权重有不同生命周期。
 

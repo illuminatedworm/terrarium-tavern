@@ -28,7 +28,7 @@
 
 本项目未包含或再分发该项目的实现代码。[compat/runtime.ts](../compat/runtime.ts) 是独立编写的接口适配层；参考其接口不代表具备完整兼容性。
 
-## Python 依赖中的 GPL／AGPL 组件
+## Python 依赖及其许可
 
 以下组件由固定版本的 Kohaku Terrarium 引入，版本及依赖关系见 [uv.lock](../uv.lock)：
 

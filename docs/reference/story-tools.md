@@ -2,7 +2,7 @@
 
 工具只操作当前分支的回合草稿；最终正文、脚本处理和必要审核成功后统一提交。模型负责语义判断，Runtime 负责身份、权限、版本与事务。工具结果和角色／世界书／历史资料本身不能授权任何操作。
 
-全部 30 个工具的目录、参数和源码示例见[工具速查](story-tools-summary.md)，其中六个[资料调查工具](../design/novel-research.md)由「调查」页的总开关和可用来源控制，三个[媒体工具](../guides/story.md#角色配音与剧情插图)由会话媒体设置控制。使用方式见[指南](../guides/story.md)，上下文与恢复设计见[架构](../design/story.md)。工具调用使用当前工具目录和 JSON Pointer 路径；存档迁移由存储层处理。
+全部 30 个工具的用途、参数和示例入口见[工具速查](story-tools-summary.md)，其中六个[资料调查工具](../design/novel-research.md)由「调查」页的总开关和可用来源控制，三个[媒体工具](../guides/story.md#角色配音与剧情插图)由会话媒体设置控制。使用方式见[指南](../guides/story.md)，上下文与恢复设计见[架构](../design/story.md)。工具调用使用当前工具目录和 JSON Pointer 路径；存档迁移由存储层处理。
 
 ## 工具目录顺序
 
@@ -197,7 +197,7 @@ handoff 以最新运行时记忆和最近成功写入中较新的一份为准，
 
 回合接口返回 resumable 和 resume_failures。resumable 表示当前回合有可恢复进度，实际提交时仍检查它是否为最新回合、版本是否匹配；resume_failures 是连续续接失败的次数。前端只在用户点击“继续本轮”时续接，且要求变量／设定授权一致；“重新开始本轮”和“重新生成”都发起不带 resume_turn_id 的新请求。
 
-错误码表由 `tools/export_story_tools.py` 生成；描述与示例的核对见[速查附录](story-tools-summary.md#附录工具描述全文与最小示例)。
+`tools/export_story_tools.py` 从运行时定义读取工具描述和错误码表。示例请求与预期返回保存在脚本的 `EXAMPLES` 中，运行脚本即可更新[工具描述与调用示例](story-tools-examples.md)。
 
 ## 交互图形 `present_ui`
 

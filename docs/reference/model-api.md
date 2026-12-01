@@ -17,7 +17,7 @@
 
 模型列表从本地持久缓存读取，只有点击“更新模型列表”或模型选单内的“获取模型列表”才请求提供商。同一提供商的所有 agent 共用一份列表缓存，不因协议或 API 路径不同而拆分；提供商身份、主域名或密钥不同则分开。刷新使用发起处的协议和路径，成功后替换共享列表，失败时保留原列表。共享的只是候选目录，各 agent 的模型选择、连接参数和生成设置各自独立。旧版按连接保存的缓存，会以其中最近一次成功更新的列表初始化共享缓存，不修改连接设置。
 
-`gemini` 在界面显示为“Google GenAI · Gemini”，通过官方 Python `google-genai` SDK 调用 GenerateContent、流式生成、模型列表及显式缓存对象 API；配置键仍为 `gemini`，现有配置无需改名。使用 Gemini Developer API 的 API Key 方式，可保留自定义服务地址和路径，不自动切换到 Vertex AI／Enterprise 服务。SDK 自动工具执行、自动续写和自动重试均关闭，工具权限与续答仍由 对应 agent 的 Runtime 调度；只有明确拒绝缓存对象时允许一次完整上下文重发。请求日志记录 SDK 最终序列化的 HTTP 正文，而非调用前的估算结构。
+`gemini` 在界面显示为“Google GenAI · Gemini”，通过官方 Python `google-genai` SDK 调用 GenerateContent、流式生成、模型列表及显式缓存对象 API；配置键仍为 `gemini`，现有配置无需改名。使用 Gemini Developer API 的 API Key 方式，可保留自定义服务地址和路径，不自动切换到 Vertex AI／Enterprise 服务。SDK 自动工具执行、自动续写和自动重试均关闭，工具权限与续答仍由对应的运行时调度；只有明确拒绝缓存对象时允许一次完整上下文重发。请求日志记录 SDK 最终序列化的 HTTP 正文，而非调用前的估算结构。
 
 配音与生图的 Gemini 适配器直接调用原生 `generateContent`，可使用留空密钥的本机回环连接。此类连接刷新模型列表时使用免密 REST 分页，结果进入同一提供商目录。
 
@@ -100,7 +100,7 @@ Gemini 3.6 Flash、3.5 Flash-Lite 及后续型号已废弃 `temperature`、`top_
 
 ## 缓存时效
 
-时效字段为每个模型的 `cache.retention`。`default` 或不适用的已保存值解析为当前协议与模型匹配规则中的最低档。下表是应用提供的选项及发送字段，单价不由应用定义。
+时效字段为每个模型的 `cache.retention`。普通 API 有可用档位时，`default` 或不适用的已保存值按最低档解析。OpenAI 官方 API 选择 `default` 时省略时效字段，由服务端决定；已保存的档位与当前模型不匹配时，请求前报错并提示重选。下表是应用提供的选项及发送字段，单价不由应用定义。
 
 | 匹配路径 | 可选档位 | 发送字段 |
 |---|---|---|
@@ -115,7 +115,7 @@ Gemini 3.6 Flash、3.5 Flash-Lite 及后续型号已废弃 `temperature`、`top_
 
 协议优先参与匹配。Claude 经 Responses 接入不会获得 Anthropic 内容块标记；Gemini 模型经 Anthropic Messages 接入时使用 Anthropic 档位。未知协议组合或不支持的自定义内容块格式不提供时效选项。
 
-云端模式下，OpenAI 路线仍发送独立时效字段；Claude 原生仅在用户明确保存时效后发送顶层自动 `cache_control`。Claude Chat 兼容和 Gemini 隐式云端模式不发送时效。旧自定义 JSON 中的时效可以迁移到此选项，显式选择优先。
+云端模式下，普通 API 的 OpenAI 路线仍发送适用的独立时效字段，OpenAI 官方 API 仅在显式选择支持的时效时发送。Claude 原生仅在用户明确保存时效后发送顶层自动 `cache_control`。Claude Chat 兼容和 Gemini 隐式云端模式不发送时效。旧自定义 JSON 中的时效可以迁移到此选项，显式选择优先。
 
 Google GenAI 原生模式不显示自定义断点字段、JSON 值与附加缓存 JSON，也不发送这些已保存值。Gemini 4 及后续还隐藏本地缓存控制、断点和时效入口；完整上下文仍按稳定前缀顺序发送。原配置保留以便切换回支持的协议或型号，界面明确标明哪些值不适用，不重写用户数据。依据：[Google 缓存说明](https://ai.google.dev/gemini-api/docs/caching)。
 

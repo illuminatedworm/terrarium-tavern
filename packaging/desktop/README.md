@@ -41,9 +41,16 @@
 
 ## 升级
 
-1. 在应用内导出备份，并完成或取消正在生成的回合。
-2. 把新版解压到新的程序目录（不要覆盖正在运行的旧目录）。
-3. 启动时选择原数据目录，或恢复备份。
+1. 完成或取消正在运行的任务，用 `.\stop.ps1` 或 `./stop.sh` 停止旧版服务，并保留旧程序。
+2. 在旧程序目录按下表备份，每次使用新的 ZIP 文件名。示例使用默认数据目录 `data`，自定义目录请换成实际路径。CLI 在恢复时才检查上限，含清单在内最多 100,000 个条目，展开后合计最多 4 GiB。超过任一上限时，在停服状态下完整复制实际数据目录，保留这份副本供回退。
+3. 将新版解压到新的程序目录。可以直接用 `-Data`（Windows）或 `--data`（Linux）指定原数据目录启动，也可以按下表将 ZIP 恢复到新的空目录，再用恢复的数据目录启动。
+
+| 平台 | 在旧程序目录备份 | 在新程序目录恢复并启动 |
+| --- | --- | --- |
+| Windows（PowerShell） | `.\runtime\python\python.exe -m tavern --data data --backup ..\story-backup.zip` | `.\runtime\python\python.exe -m tavern --data restored-data --restore ..\story-backup.zip`，然后运行 `.\start.ps1 -Data restored-data` |
+| Linux（Bash） | `./runtime/python/bin/python3 -m tavern --data data --backup ../story-backup.zip` | `./runtime/python/bin/python3 -m tavern --data restored-data --restore ../story-backup.zip`，然后运行 `./start.sh --data restored-data` |
+
+示例中新旧程序目录位于同一父目录。完整备份包含制卡对话与草稿、参谋咨询、未提交的回合进度及已保存的 API 密钥，请妥善保管。若只迁移选中的角色卡、世界书或已提交的故事，可在「设置 → 通用 → 数据与存储」导出个人数据包，再到新版的同一页面导入。
 
 旧数据库的兼容性限制与源码版相同；不兼容的格式会在写入前被拒绝。
 

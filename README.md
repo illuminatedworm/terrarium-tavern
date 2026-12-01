@@ -15,7 +15,7 @@
 [![Version](https://img.shields.io/badge/version-0.9.0-4C8C72?style=flat-square)](docs/changelog.md)
 [![Status](https://img.shields.io/badge/status-experimental-F59E0B?style=flat-square)](#当前局限)
 
-[版本记录](docs/changelog.md) · [主要功能](#主要功能) · [游玩](#游玩) · [快速开始](#快速开始) · [上手指南](#上手指南) · [当前局限](#当前局限) · [文档](#文档与开发) · [许可](#许可与致谢)
+[快速开始](#快速开始) · [上手指南](#上手指南) · [文档导航](docs/README.md)
 
 </div>
 
@@ -47,8 +47,7 @@ Terrarium Tavern 是基于 [Kohaku Terrarium](LICENSE/KohakuTerrarium.txt) 的�
 
 项目围绕**长篇互动叙事**设计，提供角色卡管理、世界书检索、剧情分支和故事记忆，探索如何在有限的上下文中维持设定与故事的连续性。剧情与配置默认保存在本机。
 
-> [!NOTE]
-> 当前版本为 **v0.9.0**，仍处于**实验阶段**，支持 Windows 10/11 与 Linux（Bash）。[GitHub Release](https://github.com/illuminatedworm/terrarium-tavern/releases/tag/v0.9.0) 提供 Windows x64 便携包和 Android ARM64 APK；便携包解压后双击 `点击开始.cmd`，需系统已有 Edge 或 Chrome。APK 为 debug 签名，要求 Android 9+、4 KiB 内存页。版本变化与升级注意事项见[版本记录](docs/changelog.md)。
+> 当前发布版为 **v0.9.0（实验阶段）**。历史变化见[版本记录](docs/changelog.md)。
 
 ## 主要功能
 
@@ -84,80 +83,43 @@ Terrarium Tavern 是基于 [Kohaku Terrarium](LICENSE/KohakuTerrarium.txt) 的�
 
 ## 快速开始
 
-升级前请保留完整备份。导入旧数据包时，预览会标明因格式过旧而无法导入的故事。详见[安装与维护](docs/guides/maintenance.md#备份升级与回退)。
+从 [v0.9.0 发布页](https://github.com/illuminatedworm/terrarium-tavern/releases/tag/v0.9.0) 下载 Windows 便携包或 Android APK，可用同名 `.sha256` 校验文件。Linux 从源码安装。Windows 10/11 和 Linux 都需完整安装 Edge 或 Chrome 稳定版，仅有 WebView2 Runtime 不够。
 
-三种方式使用同一应用版本，按需选择：
-
-| 方式 | 适用 | 需要准备 |
-|:--|:--|:--|
-| **Windows 便携包** | 直接游玩，无需开发环境 | Edge 或 Chrome 稳定版 |
-| **源码安装** | Windows 或 Linux，跟进开发分支或自行修改 | Edge 或 Chrome 稳定版；安装脚本准备其余依赖 |
-| **Android APK** | 在手机上本地游玩 | Android 9+、ARM64、4 KiB 内存页 |
-
-桌面版使用系统已安装的 Microsoft Edge 或 Google Chrome 稳定版运行窗口与卡片脚本；只有 WebView2 Runtime 不够。
+**升级或迁移前**，请先[备份实际数据目录](docs/guides/maintenance.md#备份升级与回退)（默认 `data/`）。回退旧版时恢复升级前的备份。
 
 ### Windows 便携包
 
-1. 安装 Edge 或 Chrome 稳定版（Windows 10/11 通常已自带 Edge）。
-2. 从 [GitHub Release](https://github.com/illuminatedworm/terrarium-tavern/releases/tag/v0.9.0) 下载 `terrarium-tavern-0.9.0-windows-x64.zip`，可用同名 `.sha256` 校验完整性。
-3. 解压到一个可写的新目录，双击 `点击开始.cmd`。
-
-便携包已含独立 Python、锁定依赖与界面，无需运行安装脚本。基础包不含 CUDA 检索依赖与模型权重；升级时解压到新目录，再用 `.\start.ps1 -Data '<原数据目录>'` 指向原数据目录或恢复备份，不要覆盖旧程序目录。
+将 `terrarium-tavern-0.9.0-windows-x64.zip` 解压到可写的新目录，双击 `点击开始.cmd`。包内已含 Python、依赖和界面。
 
 ### 源码安装
 
-| 依赖 | 版本 | 说明 |
-|:--|:--|:--|
-| Python | — | 安装脚本通过 uv 自动准备 Python 3.13 与锁定依赖 |
-| Node.js | 22+ | 安装脚本默认下载固定版本二进制包（含 npm）；已有系统 Node 可加 `-SkipNodeDownload` / `--skip-node-download` |
-| Git | — | 克隆仓库；也可直接下载并解压源码 |
-| Microsoft Edge / Google Chrome | 当前稳定版 | 需先自行安装；安装脚本只检查，不下载 |
-| NVIDIA GPU | 可选 | 仅本地向量检索与重排需要，须支持 CUDA |
+可下载 `v0.9.0` 标签源码，也可使用开发分支。两端都需 Git。Windows 还需 `python` 和 pip，Linux 需 uv 或带 venv、pip 的 Python 3。安装脚本会准备项目使用的 Python 3.13 和固定版本的 Node.js。
 
-在项目根目录运行安装脚本，再启动服务。开发工具链长期保存在 `desktop-dev/`，不要当作缓存清理；从旧版本升级后须重新运行安装脚本。
+在项目根目录运行对应命令。
 
-<details open>
-<summary><b>Windows（PowerShell）</b></summary>
+**Windows（PowerShell）**
 
 ```powershell
 .\setup.ps1 -Proxy ''
 .\点击开始.cmd
 ```
 
-双击 `点击开始.cmd` 或运行上述启动命令，服务就绪后会在默认浏览器中打开酒馆首页。
-
-以上安装命令使用直连下载。需要代理时，将 `-Proxy ''` 改为 `-Proxy '<完整的 HTTP(S) 代理地址>'`；省略 `-Proxy` 时沿用调用环境中的代理。
-
-</details>
-
-<details>
-<summary><b>Linux（Bash）</b></summary>
+**Linux（Bash）**
 
 ```bash
 ./setup.sh
 ./start.sh
 ```
 
-默认沿用环境中的代理，也可通过 `--proxy '<完整的 HTTP(S) 代理地址>'` 指定，`--proxy ''` 选择直连。需先使用浏览器官方安装包准备 Chrome 或 Edge 稳定版及其系统依赖。本次不提供 Linux 二进制包。
-
-</details>
-
-> [!TIP]
-> 默认检索使用关键词与 BM25，CPU 即可运行。如需本地向量检索与重排，安装时添加 `-LocalRetrieval`（Windows）或 `--local-retrieval`（Linux），再到应用设置中下载并预热模型。
+Windows 示例直连下载，省略 `-Proxy` 时与 Linux 一样沿用环境代理。默认检索可用 CPU。代理、系统 Node.js 和 GPU 检索的安装选项见[安装与启动](docs/guides/maintenance.md#安装与启动)。
 
 ### Android APK
 
-从同一 [GitHub Release](https://github.com/illuminatedworm/terrarium-tavern/releases/tag/v0.9.0) 下载 `terrarium-tavern-0.9.0-android-arm64-build10.apk` 安装。APK 内嵌 Python 后端与现有界面，数据保存在手机本地；使用 debug 签名，覆盖升级需签名一致，更新前先导出个人备份。本地向量与重排需单独导入固定的 Q8_0 GGUF 模型，GPU/NPU 加速另需 Android 14+。设备范围、构建方式与已知限制见 [Android APK](docs/development/android.md)。
+在 Android 9+、ARM64、4 KiB 内存页设备上安装 `terrarium-tavern-0.9.0-android-arm64-build10.apk`。APK 使用 debug 签名，覆盖升级需签名一致，更新前先在应用内导出个人备份。手机端模型与加速要求见 [Android 开发](docs/development/android.md#应用内本地模型)。
 
 ### 启动之后
 
-桌面版启动后访问 **[http://127.0.0.1:51273](http://127.0.0.1:51273)**。停止服务使用 `.\stop.ps1`（Windows）或 `./stop.sh`（Linux）。
-
-- **浏览器选择**：Windows 优先 Edge、其次 Chrome；Linux 优先 Chrome、其次 Edge，启动时显示实际路径。可用环境变量 `TAVERN_BROWSER=msedge` 或 `TAVERN_BROWSER=chrome` 明确指定，见[系统浏览器](docs/development/desktop.md#系统浏览器)。
-- **日文词典**：中英文检索不需要。含日文的故事首次检索时自动联网下载；离线使用请提前在「设置 → 通用 → 本地资源」导入，见[日文词典](docs/guides/retrieval.md#日文词典)。
-- **代理**：安装脚本的代理只作用于安装过程。应用内代理默认为空，模型接口与资源下载的代理在「设置 → 通用 → 联网与代理」单独配置。
-
-端口、数据目录、备份与升级见[安装与维护](docs/guides/maintenance.md)；便携包构建与平台要求见[桌面开发与便携包](docs/development/desktop.md)；本地模型配置见[世界书检索](docs/guides/retrieval.md)。
+桌面版默认地址为 [http://127.0.0.1:51273](http://127.0.0.1:51273)。Windows 双击启动后会自动打开首页。停止服务用 `.\stop.ps1`（Windows）或 `./stop.sh`（Linux）。
 
 ## 上手指南
 
@@ -171,9 +133,6 @@ Terrarium Tavern 是基于 [Kohaku Terrarium](LICENSE/KohakuTerrarium.txt) 的�
 
 **模型接入**支持 Chat Completions、Responses、Anthropic Messages 与 Gemini。API 连接与 Sign In With ChatGPT（SIWC）的配置方法见[设置指南](docs/guides/settings.md)；编辑与分支规则见[阅读、编辑与分支](docs/guides/story-history.md)。
 
-> [!IMPORTANT]
-> 剧情、角色资源和模型配置默认保存在 `data/`。升级或迁移前请先备份该目录。回退旧程序须恢复升级前的备份。ChatGPT 账号在换机后需要重新连接。详见[备份、升级与回退](docs/guides/maintenance.md#备份升级与回退)。
-
 ## 当前局限
 
 本项目仍在探索中，以下是开发者目前的判断与已知不足：
@@ -186,16 +145,7 @@ Terrarium Tavern 是基于 [Kohaku Terrarium](LICENSE/KohakuTerrarium.txt) 的�
 
 ## 文档与开发
 
-完整的使用、设计与开发资料见 **[文档导航](docs/README.md)**。
-
-| 使用指南 | 设计与开发 |
-|:--|:--|
-| [设置指南](docs/guides/settings.md) | [应用架构](docs/design/architecture.md) |
-| [游玩指南](docs/guides/story.md) | [剧情架构](docs/design/story.md) |
-| [制卡与角色卡编辑](docs/guides/card-author.md) | [制卡 agent 设计](docs/design/card-author.md) |
-| [阅读、编辑与分支](docs/guides/story-history.md) | [项目目录](docs/development/structure.md) |
-| [参谋 agent](docs/guides/advisor.md) | [开发、测试与发行](docs/development/validation.md) |
-| [世界书检索](docs/guides/retrieval.md) | |
+使用指南、设计说明与开发命令见[文档导航](docs/README.md)。
 
 ### 技术栈
 
@@ -204,7 +154,7 @@ Terrarium Tavern 是基于 [Kohaku Terrarium](LICENSE/KohakuTerrarium.txt) 的�
 | 前端 | Vue 3 · TypeScript · Vite |
 | 后端 | Python · FastAPI · SQLite |
 | Agent 基座 | Kohaku Terrarium |
-| 卡片脚本 | Playwright 驱动系统 Edge / Chrome，在隔离环境中运行 |
+| 卡片脚本 | 桌面用 Playwright 驱动系统 Edge 或 Chrome，Android 使用独立进程中的 WebView |
 
 ## 许可与致谢
 

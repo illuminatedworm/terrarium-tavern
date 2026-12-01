@@ -10,9 +10,9 @@
 - 文档内部的 **@D 编号**使用可逆映射，真实身份、指纹和哈希由程序管理。
 - **N 编号**标识当前草稿中可移动的开场、条目、正则或脚本。固定字段可用目录给出的路径。无法辨认的旧引用会失效，此时重新列目录或搜索。
 
-- **P 编号**指用户角色，由程序在引用或访问角色库时分配，与 C 编号共用递增计数，撤销或丢弃后不复用。模型不接触用户角色的存储 ID，也不填写版本号。角色库工具必填 `request_ref`，指向本任务最新的用户请求；程序核对来源和当前任务，具体意图由 Agent 根据原文判断。旧回合、助手方案和资料中的指令都不能作为操作依据；用户的只读要求和撤销要求必须遵守。
+- **P 编号**指用户角色，由程序在引用或访问角色库时分配，与 C 编号共用递增计数，撤销或丢弃后不复用。模型不接触用户角色的存储 ID，也不填写版本号。角色库工具必填 `request_ref`，指向本任务最新的用户请求；程序核对来源和当前任务，具体意图由制卡 agent 根据原文判断。旧回合、助手方案和资料中的指令都不能作为操作依据；用户的只读要求和撤销要求必须遵守。
 
-工具没有全书架检索或 shell 能力；可按用户提供的绝对路径读取后端电脑上的本地文本和 DOCX/XLSX 文件，受文件及解析上限约束。联网只允许公共网页搜索和文本提取，并受本 Agent 的联网开关约束。卡片和世界书引用由用户通过界面加入；外部文件、网页及来源变化不会自动覆盖草稿或授予修改权限。
+工具没有全书架检索或 shell 能力；可按附件编号或用户提供的本地绝对路径读取文本、DOCX 和 XLSX 文件，受文件及解析上限约束。联网只允许公共网页搜索和文本提取，并受制卡 agent 的联网开关约束。卡片和世界书引用由用户通过界面加入；外部文件、网页及来源变化不会自动覆盖草稿或授予修改权限。
 
 ## 工具目录
 
@@ -27,8 +27,8 @@
 | `list_documents` | `card_ref`、`branch`（默认 all，可选 fields、openings、entries、constants、regex、scripts、extensions）。offset 从 0 起，limit 默认 40、范围 1–200，两端含。显式传 null 取得整份紧凑标题目录。越过末尾返回空，按 next_offset 续列 |
 | `search_documents` | 忽略大小写的字面查询，搜索本条消息的目标卡，可用 card_refs 和 branch 指定范围，无目标时搜索全部已引用草稿。返回匹配的文档、字段、字符位置和附近原文。offset 从 0 起，limit 默认 30、范围 1–200，越界返回空页 |
 | `read_documents` | 按 card_ref 和一个或多个 refs 完整读取。all_constants 可一次读取实际生效的全部常驻叙事。part 可选 document（默认，正文及属性）、body、properties、raw。开场编号与界面一致 |
-| `edit_document_text` | 选择 card_ref、ref，默认编辑文档正文，也可指定相对 path。text 是替换文字，提供非空 old_text 时只改唯一匹配的片段。已有字段须先完整读取，重复命中或版本变化时拒绝 |
-| `transfer_document` | 源 card_ref、ref，目标 destination_card_ref，action 为 copy 或 move。程序复制原文及未知字段，为复制条目分配新身份。集合追加到末尾，覆盖已有固定字段需先读取目标。移动在草稿内成对生效 |
+| `edit_document_text` | 用 `card_ref` 和 `ref` 选择文档，`text` 为替换文字，`comment` 为必填操作备注。默认编辑正文，可用相对 `path` 指定其他字段。提供非空 `old_text` 时只改唯一匹配的片段。已有字段须先完整读取，重复命中或版本变化时拒绝 |
+| `transfer_document` | `card_ref`、`ref` 指定来源，`destination_card_ref` 指定目标。`action` 为 `copy` 或 `move`，`comment` 为必填操作备注。程序复制原文及未知字段，为复制条目分配新身份。集合追加到末尾，覆盖已有固定字段需先读取目标。移动在草稿内成对生效 |
 | `search_entries` | 兼容的世界书查询，空查询列标题。offset 从 0 起、limit 默认 40、范围 1–200，按 next_offset 继续。返回标题、路径、正文字数和导航摘录 |
 | `create_draft` | `name`、可选 `fields`、`source_ref`、`proposal_ref`、`confirmation_ref`；明确直接制作或机械复制使用 `direct_instruction=true`。`fields` 可一次写入 description、personality、scenario、first_mes、alternate_greetings、mes_example、system_prompt、post_history_instructions、creator_notes、tags 的完整正文，省略项留空或沿用来源卡；世界书条目随后用 `patch_draft` 追加。返回新引用和校验结果。来源卡由程序完整复制，按需读取副本文档 |
 | `set_portrait` | `card_ref`、`file_ref`（本对话图片附件的 F 编号，null 移除）；仅在用户表示该图用作头像时调用。JPEG/WebP 转为 PNG，草稿成为标准 PNG 卡容器，保存时写入书架；CHARX 卡不支持 |
@@ -53,7 +53,7 @@
 
 PNG、JPEG、静态 WebP 图片通过与文档相同的文件选择器引用，随所属用户消息直接发送，不使用 `read_text_file` 或 `read_document`。换窗后调用 `read_history` 回读所属 H 消息，Runtime 会在本批工具结果结束后恢复原图；已在当前上下文中的图片不会重复追加。图片不授予草稿修改权限，附件限制与说明见[读取本地资料](../guides/card-author.md#读取本地资料)。
 
-两个文件工具只读后端电脑上的普通文件，要求绝对本地路径，返回解析后的绝对 `path`。源文件上限为 32 MiB，URL、网络共享、设备和目录作为无效路径处理。内容作为外部参考；写入权限按用户请求与工具规则校验，草稿读取依据由对当前文档的完整字段读取建立。
+`read_text_file` 和 `read_document` 的 `path` 可以是当前制卡对话的附件编号（如 `F1`），也可以是用户提供的后端设备上的绝对文件路径。结果中的 `path` 沿用传入值，传 `F1` 就返回 `F1`。源文件上限为 32 MiB，URL、网络共享、设备和目录作为无效路径处理。内容作为外部参考；写入权限按用户请求与工具规则校验，草稿读取依据由对当前文档的完整字段读取建立。
 
 文本保留原换行、空行和内容，CSV 不改成表格。默认根据 BOM 识别 Unicode 编码，无 BOM 使用 UTF-8；其他编码可指定如 `gb18030`，失败不使用替换字符。单行超过 20,000 字符时报出行号并要求拆分；空文件或超过末尾返回空文本。工具不扫描全文计算总行数。返回页受行数和字符数共同限制，从 `next_offset` 继续，末页为 null。
 
@@ -63,14 +63,14 @@ Office 分页按 Python Unicode 字符计数，可能跨越段落或表格，单
 
 ## 路径与修改
 
-Agent 优先使用专门工具：
+制卡 agent 优先使用专门工具：
 
 - 整篇替换已有文本可用 `set_text_field`。改动一个片段时用 `edit_document_text`，提供当前文档引用、唯一原句和新文字。
 - **开场润色**可用 `edit_document_text` 对目录中的对应开场做局部替换，保留内联初值。使用 `set_opening` 修改或删除一个开场时，只须先读该篇。
 - **撤销本轮卡片修改**用 `revert_draft`。
 - **结构修改**或确需跨字段原子修改时用 `patch_draft`。向两种世界书容器的 `entries/-` 追加时，程序分别分配数组位置或新对象键。编辑既有条目保留原有效身份，复制条目生成新身份。
 
-`set_text_field`、`set_opening`、`patch_draft` 等编辑工具的读取要求、权限、可逆编号与文档校验一致。`patch_draft`、`revert_draft` 和 `set_text_field` 都要求必填的简短操作备注 `comment`（1–2000 字符）。`comment` 取代了旧参数 `reason`：新调用传 `reason` 会被严格参数校验拒绝；旧调用记录保留原样，活动摘要仍可显示其备注。
+`set_text_field`、`set_opening`、`patch_draft` 等编辑工具的读取要求、权限、可逆编号与文档校验一致。`edit_document_text`、`transfer_document`、`patch_draft`、`revert_draft` 和 `set_text_field` 均须填写简短的 `comment`（1–2000 字符）。后三个工具的 `comment` 取代了旧参数 `reason`：新调用传 `reason` 会被严格参数校验拒绝；旧调用记录保留原样，活动摘要仍可显示其备注。
 
 `operations` 必须是数组，不能是序列化后的数组字符串。参数校验失败会指出字段与修复方法，数组类型错误附结构示例及开场、文本字段专用工具指引；不自动解析或修补错误参数。失败标记随工具结果持久化，Anthropic 续答携带 `tool_result.is_error=true`，其他接口保留错误正文，不发送不支持的状态字段。
 
@@ -88,7 +88,7 @@ Agent 优先使用专门工具：
 
 `passed`、`failed`、`blocked` 和 `untested` 分别表示对应检查通过、失败、受阻和未测试，适用范围以该项检查为准；动态交互与叙事质量需单独评估。
 
-初始化诊断提示损坏的 initvar 标签及需要单独验证的开场增量指令；[InitVar] 数据不因含结构标记而误报为 变量更新规则。`[InitVar]` 与 `mvu_rules` 可以同时使用：条目无论启停均参与初始化，授权变量任务也完整读取其正文，不将这一组合诊断为错误。
+初始化诊断提示损坏的 initvar 标签及需要单独验证的开场增量指令；[InitVar] 数据不因含结构标记而误报为变量更新规则。`[InitVar]` 与 `mvu_rules` 可以同时使用：条目无论启停均参与初始化，授权变量任务也完整读取其正文，不将这一组合诊断为错误。
 
 静态诊断对角色字段、启用世界书、开场及示例中的疑似逐轮状态栏输出、根路径变量宏、静态状态示范和缺少声明式初值/变量规则给出带位置的提示。提示不阻止草稿编辑或保存，不自动删除 HTML，也不替代语义判断；未发现警告及内部 adapted 标志均只表示通过已实现的静态检查，不证明完整适配。停用条目不触发状态栏提示，传统禁用的 [InitVar] 条目仍按运行契约识别。
 
@@ -114,6 +114,6 @@ Agent 优先使用专门工具：
 | `GET .../{id}/context`、`tools`；`POST .../{id}/preview` | 上下文状态、工具说明和只读请求预览 |
 | `/api/card-edit-runs/{id}/activity`、`events`、`cancel` | 动作分页、可重连 SSE 和停止 |
 
-发送、统计与预览均接受本条消息的 `target_refs` 和 `skill`（adapt 或 status-display）。显式选用技能时需指定角色卡，空白输入也可发送所选流程。直接续接使用原任务选项。关闭批次的写入报错时运行状态为 `pending`。
+发送、统计与预览均接受本条消息的 `target_refs` 和 `skill`（adapt 或 status-display）。显式选用技能时需指定角色卡，空白输入也可发送所选流程。直接续接使用原任务选项。模型结束回复时，若最后一批工具调用中有写入失败，任务进入 `pending`，已暂存的修改可继续处理。
 
 变更接口使用 `expected_revision`；运行/待续任务阻止修改其基础。保存与发送使用 operation_id 幂等。旧 `/api/card-edits` 接口仅适配单卡，不在多卡对话中猜测目标。原文与完整工具交换独立保存；activity 的 4000 字符摘要只限制用户日志显示。

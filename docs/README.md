@@ -13,11 +13,12 @@
 | 任务 | 文档 |
 |---|---|
 | 阅读旧剧情、编辑、重生成和创建分支 | [阅读、编辑与分支](guides/story-history.md) |
+| 配置媒体服务、试听音色和准备参考图 | [配音与生图设置](guides/media.md) |
 | 咨询剧情、查资料、调整参谋 agent 模型和上下文 | [参谋 agent 聊天](guides/advisor.md) |
 | 配置世界书检索或排查未命中 | [世界书检索](guides/retrieval.md) |
 | 管理独立世界书、挂载到对话和设置新建对话默认项 | [世界书库与挂载](guides/worldbooks.md) |
 | 移除已经注入的世界书内容 | [中途注入移除](guides/lore-removal.md) |
-| 理解预计输入与实际用量 | [Token、字符与字节](guides/token-counting.md) |
+| 区分接口实测用量与预览中的本地估算 | [Token、字符与字节](guides/token-counting.md) |
 | 配置缓存位置与排查读取情况 | [提示缓存](guides/prompt-cache.md) |
 | 调整应用消息的角色与标签 | [消息类型与适配](guides/message-adapter.md) |
 
@@ -44,7 +45,7 @@
 |---|---|
 | 设置范围、API、修订和数据库迁移 | [设置持久化与 API](reference/settings-api.md) |
 | 模型协议、请求身份、思考和缓存字段 | [模型接入参考](reference/model-api.md) |
-| 剧情模型全部工具的简短列表与作用 | [工具速查](reference/story-tools-summary.md) |
+| 按工具查用途、参数与调用示例 | [工具速查](reference/story-tools-summary.md) · [请求与返回示例](reference/story-tools-examples.md) |
 | 剧情工具参数、引用和路径规则 | [工具协议](reference/story-tools.md) |
 | 开发运行、测试选择、实测与打包 | [验证与发行](development/validation.md) |
 | 桌面工具链、系统浏览器与便携包 | [桌面开发](development/desktop.md) |

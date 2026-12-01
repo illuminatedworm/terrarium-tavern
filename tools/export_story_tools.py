@@ -10,9 +10,8 @@ from tavern.story.protocol import RECOVERY, success
 from tavern.story.tools import SPECS
 
 ROOT = Path(__file__).resolve().parents[1]
-SUMMARY = ROOT / "docs/reference/story-tools-summary.md"
+EXAMPLES_DOC = ROOT / "docs/reference/story-tools-examples.md"
 REFERENCE = ROOT / "docs/reference/story-tools.md"
-DESCRIPTION_MARKER = "## 附录：工具描述全文与最小示例"
 ERROR_MARKER = "## 错误码（由源码生成）"
 
 # Small independent examples; backend tests execute these requests against a
@@ -43,7 +42,11 @@ EXAMPLES = {
     ),
     "submit_story": (
         {"content": "她在港口的灯塔下等你。"},
-        {"saved_to_draft": True, "ref": "H2", "message": "已接收第 1/3 段；可继续追加或结束。"},
+        {
+            "saved_to_draft": True,
+            "ref": "H3",
+            "message": "已接收第 1/3 段。可按需追加。正文和本轮必做事项完成后结束回复。",
+        },
     ),
     "present_ui": (
         {
@@ -87,11 +90,11 @@ EXAMPLES = {
     "search_history": (
         {"query": "港口"},
         {
-            "matches": [{"ref": "H1", "role": "user", "preview": "我明天去港口。"}],
+            "matches": [{"ref": "H2", "role": "user", "preview": "我明天去港口。"}],
             "notice": "使用 read 工具读取完整原文。",
         },
     ),
-    "read_history": ({"ref": "H1"}, {"ref": "H1", "role": "user", "text": "我明天去港口。"}),
+    "read_history": ({"ref": "H2"}, {"ref": "H2", "role": "user", "text": "我明天去港口。"}),
     "write_handoff": (
         {"current": [{"text": "明天去港口，相关笔记：计划/港口。"}]},
         {"saved_to_draft": True, "window": 1, "chapters": [], "notice": NOTICE},
@@ -111,7 +114,7 @@ EXAMPLES = {
     ),
     "read_note": ({"key": NOTE_KEY}, {**NOTE_META, "text": "明天去港口。"}),
     "write_note": (
-        {"key": NOTE_KEY, "content": "用户表示明天去港口。", "kind": "fact", "sources": ["H1"]},
+        {"key": NOTE_KEY, "content": "用户表示明天去港口。", "kind": "fact", "sources": ["H2"]},
         {"key": NOTE_KEY, "saved_to_draft": True},
     ),
     "write_plot": (
@@ -191,12 +194,15 @@ def encoded(value):
 
 def descriptions():
     parts = [
-        DESCRIPTION_MARKER,
+        "# 剧情工具描述与调用示例",
         "",
-        "<details>",
-        "<summary>查看工具描述原文与 JSON 示例</summary>",
+        "按名称在[工具速查](story-tools-summary.md#完整工具列表)选择工具，可直接跳到本页的源码描述、请求与成功返回。参数约束与错误恢复见[完整协议](story-tools.md)。",
         "",
-        "工具描述与源码同步。各示例独立使用同一虚构场景和默认返回选项：剧情规划已开启，变量更新已授权，设定和笔记修改所需的当前全文已在上下文中。资料调查示例要求开启调查者并配置可用来源；媒体示例要求开启对应功能、选择可用的媒体连接，并已选择人物参考图 I1。异步状态以实际任务为准。参数与错误恢复见[完整协议](story-tools.md)。",
+        "各示例独立使用同一虚构场景和默认返回选项。`H1` 是向导的开场白，"
+        "`H2` 是用户的首条输入“我明天去港口。”，本轮接收的各段正文共用 `H3`。",
+        "",
+        "示例所用工具及剧情规划已开启，本轮已授权更新变量和修改设定，设定和笔记的当前全文已在上下文中。"
+        "资料调查示例已配置可用来源，媒体示例已选好连接和人物参考图 I1。异步状态以实际任务为准。",
         "",
     ]
     assert set(EXAMPLES) == set(SPECS)
@@ -204,7 +210,7 @@ def descriptions():
         arguments, result = EXAMPLES[name]
         parts.extend(
             [
-                f"### `{name}`",
+                f"## `{name}`",
                 "",
                 "```text",
                 description,
@@ -226,7 +232,7 @@ def descriptions():
         )
     parts.extend(
         [
-            "### 运行时追加的描述",
+            "## 运行时追加的描述",
             "",
             "以下文本以一个空格追加在工具描述末尾；占位符发送前替换为配置值。",
             "",
@@ -238,10 +244,6 @@ def descriptions():
             "| `write_plot` | `Content limit: {plot_tokens} tokens.` | 当前剧情规划上限。 |",
             "| `recall_lore` | `Uses {channel_names} recall.` | 提供检索设置时追加；通道依次去重，映射为 keyword、BM25、semantic；多项使用逗号及最后的 ` and ` 连接。 |",
             "| `recall_lore` | `Reranking orders and filters candidates by relevance.` | 开启 reranker 时追加在上一句之后。 |",
-            "",
-            "工具目录由会话开关及相关功能确定，变量与设定授权在执行时检查。动态追加描述见上表。",
-            "",
-            "</details>",
             "",
         ]
     )
@@ -264,13 +266,10 @@ def errors():
 
 
 def generated_documents():
-    for path, marker, render in (
-        (SUMMARY, DESCRIPTION_MARKER, descriptions),
-        (REFERENCE, ERROR_MARKER, errors),
-    ):
-        source = path.read_text(encoding="utf-8")
-        head = source.split(marker, 1)[0].rstrip()
-        yield path, head + "\n\n" + render()
+    yield EXAMPLES_DOC, descriptions()
+
+    protocol = REFERENCE.read_text(encoding="utf-8").split(ERROR_MARKER, 1)[0].rstrip()
+    yield REFERENCE, protocol + "\n\n" + errors()
 
 
 def main():
@@ -284,7 +283,7 @@ def main():
             if path.read_text(encoding="utf-8") != expected:
                 raise SystemExit(f"工具文档需要更新：{path.relative_to(ROOT)}")
         else:
-            path.write_text(expected, encoding="utf-8")
+            path.write_text(expected, encoding="utf-8", newline="\n")
     print(f"已{'核对' if args.check else '更新'} {len(SPECS)} 个工具的描述、示例和错误码。")
 
 

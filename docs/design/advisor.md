@@ -1,14 +1,16 @@
 # 参谋 agent 设计
 
-Advisor 是故事的独立咨询运行时，入口在 `advisor/`。复用模型传输、消息适配、分词器、只读故事服务和检索准入，咨询使用独立记录和草稿。
+参谋 agent 的实现在 `advisor/`。每个故事有独立的咨询上下文、记录和草稿。咨询复用模型传输、消息适配、分词器、故事只读接口和检索准入规则。
 
 ## 配置与来源
 
 配置位于 `shared.advisor`，包括 `model`、`official_model`、`system_prompt`、`recent_exchanges`、`keep_recent`、`auto_compact`、`context_strategy`、`max_steps` 和 `web`。默认值及操作语义见[使用指南](../guides/advisor.md)。故事覆盖仅保存参谋 agent 模型选择、近期交流数及上下文方式，显式 null 清除覆盖；界面展示生效来源。
 
-`shared.advisor.web.mode` 与 `shared.card_author_config.web.mode` 分别控制两个 Agent 的 `off/auto/local` 权限，服务设置集中在 `shared.web`。`web/` 模块承载 Exa Streamable HTTP MCP、Tavily Search/Extract 及旧搜索实现。旧参谋配置迁移到共享设置前备份，保留原开关、端点和超时；默认服务顺序升级为 Exa、Tavily、SearXNG、DuckDuckGo。密钥脱敏、清除、页撤回和选择性导出沿用设置 API。
+`shared.advisor.web.mode` 与 `shared.card_author_config.web.mode` 分别控制参谋 agent 和制卡 agent 的 `off/auto/local` 权限，服务设置集中在 `shared.web`。`web/` 模块承载 Exa Streamable HTTP MCP、Tavily Search/Extract 及旧搜索实现。旧参谋配置迁移到共享设置前备份，保留原开关、端点和超时；默认服务顺序升级为 Exa、Tavily、SearXNG、DuckDuckGo。密钥脱敏、清除、页撤回和选择性导出沿用设置 API。
 
-官方自动模式在公开 Responses 请求中将原生 `web_search` 与 `tavern` namespace 并列，并请求 `web_search_call.action.sources`；本地搜索函数同时隐藏。只允许 Advisor／制卡 agent 主请求启用，维护请求与其他 Agent 不启用。搜索专属故障最多重试当前模型请求一次，原有已执行工具不重放，未完成文本通过 `response_restarted` 撤回；模式降级随未完成进度保存。账号、额度和断流错误不冒充搜索故障。
+参谋 agent 和制卡 agent 的主请求可在官方自动模式下使用云端搜索。两种官方接入都将原生 `web_search` 放在 Responses 请求的 `tools` 数组顶层，并请求 `web_search_call.action.sources`。Sign In With ChatGPT（SIWC）把应用的函数工具放在 `tavern` 命名空间内，OpenAI 官方 API Key 接入则将各个函数直接列在 `tools` 数组中。使用云端搜索期间隐藏本地 `web_search` 函数，`read_webpage` 仍可读取网页。
+
+遇到搜索服务专属故障时，运行时通过 `response_restarted` 撤回未完成的文本，改用本地搜索重试当前模型请求，最多一次。此前已执行的工具结果继续沿用，降级状态随未完成进度保存。账号、额度和断流错误按各自原因处理。
 
 云端输出项和引用注解完整保存在原生附件中，工具续答按原模型／账号绑定回放；来源链接另作为可移植 `web_sources` 保存并展示。`web_activity` 记录服务、鉴权模式、状态与降级原因，不包含密钥。本地搜索统一限量来源与摘要，网页按字符分页；每次实际返回的片段完整持久化并送往模型，不在传输阶段再次截断。服务错误、上游截断、返回量限制与合法零命中分别标记，见[联网工具协议](../reference/web-tools.md)。
 
@@ -22,11 +24,11 @@ Advisor 是故事的独立咨询运行时，入口在 `advisor/`。复用模型�
 
 消息适配提供 `advisor_reference`、`advisor_story`、`advisor_summary`、`advisor_notice`。预览和实际运行共用编译器，按最终投影匹配上次接口实测快照；预览另提供本地分词预测，仅作相对大小参考，不参与窗口判断。已选内部资料与工具返回片段完整保存并送入模型，超量时提示。
 
-参谋 agent 咨询历史与剧情分开存储。咨询摘要只承接按完整交流退出的旧咨询，最近咨询与当前未完成工具交换保持原文。主故事追加新剧情不会使旧咨询摘要成为当前事实；修改或撤销摘要依据、模型/账号/关键规则变更时从原文重建。云端 checkpoint 仅属于参谋 agent，不读取主 Agent 的不透明状态。整理中断保存已处理的完整批次，可续接；模型响应被截断或过滤时不保存本批摘要，也不推进退出范围，原咨询保持完整。
+参谋 agent 咨询历史与剧情分开存储。咨询摘要只承接按完整交流退出的旧咨询，最近咨询与当前未完成工具交换保持原文。主故事追加新剧情不会使旧咨询摘要成为当前事实；修改或撤销摘要依据、模型/账号/关键规则变更时从原文重建。云端 checkpoint 仅属于参谋 agent，不读取剧情模型的不透明状态。整理中断保存已处理的完整批次，可续接；模型响应被截断或过滤时不保存本批摘要，也不推进退出范围，原咨询保持完整。
 
 ## 工具契约
 
-相同能力复用主 Agent 名称与参数模型；不共享可修改的草稿对象。
+参谋 agent 与剧情模型共有的工具沿用同一名称和参数定义。参谋 agent 读取故事快照，咨询草稿单独保存。
 
 | 工具 | 参数与作用 |
 |---|---|
@@ -35,7 +37,7 @@ Advisor 是故事的独立咨询运行时，入口在 `advisor/`。复用模型�
 | `find_lore_for_edit` / `read_lore_entry` | 沿用 query/limit、ref；定位包括停用项的普通条目并读取，参谋 agent 没有编辑能力 |
 | `read_character` | 沿用 ref 字段；读取允许的人物设定字段 |
 | `read_state` | 沿用剧情模型的 scope/path（JSON Pointer）；读取已提交状态 |
-| `search_notes` / `read_note` | 剧情模型使用，沿用 query/limit、key，保留来源与失效状态 |
+| `search_notes` / `read_note` | 按 query/limit 搜索有效笔记，按 key 读取单条笔记（含已归档项）及其来源 |
 | `read_story_context` | field 为 handoff/plot/turn_preference/persona/title；只读，缺失不生成 |
 | `search_consultation` / `read_consultation` | query/limit、ref；查阅当前分支旧咨询 |
 | `novel_outline` / `search_novel` / `read_novel` | 仅剧情对话在单独授权后提供，复用[参考文件有界读取工具](novel-research.md#独立调查者)，只读当前分支绑定的文件 |
@@ -44,7 +46,7 @@ Advisor 是故事的独立咨询运行时，入口在 `advisor/`。复用模型�
 | `offer_titles` | titles 为 1–6 个候选标题（各 1–100 字符）、request_ref=Q1；仅用户明确要求改名或起标题时调用，点击后才修改对话标题 |
 | `update_turn_preference` | action 为 append/replace/clear，content、request_ref=Q1；仅明确用户指令授权 |
 
-两种选项工具不写入任何数据：已持久化的调用参数即界面展示的选项，执行失败的调用不显示；填入输入框与改名均由用户点击触发，改名沿用会话标题接口及修订检查。不注册故事写入、脚本执行或主 Agent 换窗工具。工具 allowlist 在执行时再次检查。用户意图由模型根据真实当前提问判断，Runtime 校验引用、字段、故事修订和互斥状态，不通过关键词猜测授权。
+两种选项工具不写入任何数据：已持久化的调用参数即界面展示的选项，执行失败的调用不显示；填入输入框与改名均由用户点击触发，改名沿用会话标题接口及修订检查。不注册故事写入、脚本执行或剧情模型的换窗工具。工具 allowlist 在执行时再次检查。用户意图由模型根据真实当前提问判断，Runtime 校验引用、字段、故事修订和互斥状态，不通过关键词猜测授权。
 
 参考文件查阅沿用参谋模型和请求额度。咨询开始时固定文件与授权修订，每次读取前后复核。咨询中关闭授权或更换文件会停止后续读取，已返回的片段仍按咨询历史规则回放。目录标题、搜索片段和读取原文按返回的 Unicode 字符数计入每次咨询的 40,000 字符上限。超出剩余额度时返回错误，参谋可缩小范围。已用额度和工具轨迹一同保存，续接不会刷新。
 
