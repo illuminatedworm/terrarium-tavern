@@ -17,7 +17,7 @@ import { useContextOperations } from './composables/useContextOperations';
 import { useModelWarmup, type LocalModelStatus, type StartupModels } from './composables/useModelWarmup';
 import { japaneseDictionaryKey, useJapaneseDictionary } from './composables/useJapaneseDictionary';
 import JapaneseDictionaryNotice from './components/common/JapaneseDictionaryNotice.vue';
-import { channelLabels, storyProfileKey, type Channel } from './lib/channels';
+import { channelLabels, channelProviders, storyProfileKey, type Channel } from './lib/channels';
 import { api } from './lib/api';
 import type { AdvisorPreference } from './lib/advisor';
 import { appendVisualInput, hasVisuals } from './lib/visuals';
@@ -335,7 +335,17 @@ async function selectStoryModel(selection: ConversationModelSelection) {
   }
 }
 const activeSubscription = computed(() => usesChatGPT(activeModel.value, settings.value?.shared.providers));
-const channelModelsReady = computed(() => !!activeModel.value.model);
+const storyConnectionMissing = computed(() => {
+  const story = session.value;
+  return (
+    !!story?.channel_origin &&
+    !!story.model_selection.provider_id &&
+    !channelProviders(loadedSettings().shared.providers, story.channel_origin).some(
+      (provider) => provider.id === story.model_selection.provider_id,
+    )
+  );
+});
+const channelModelsReady = computed(() => !!activeModel.value.model && !storyConnectionMissing.value);
 function closePanel() {
   if (panel.value === 'settings' && settingsPanel.value) void settingsPanel.value.requestClose();
   else panel.value = '';
@@ -1154,6 +1164,11 @@ async function afterDataImport(result: {
 async function refreshContextStats() {
   if (!session.value) return;
   const request = ++contextStatsRequest;
+  if (storyConnectionMissing.value) {
+    contextStats.value = null;
+    contextEstimateError.value = '请先为当前故事选择可用的提供商。';
+    return;
+  }
   const sid = openStory().id,
     token = viewScope.current();
   const running = busy.value || contextBusy.value;
@@ -2750,7 +2765,11 @@ useTimedError(error);
           >
           <button @click="contextOps.control('cancel')">取消整理</button>
         </div>
-        <div v-if="session.channel_origin && !channelModelsReady" class="channel-notice" role="status">
+        <div v-if="storyConnectionMissing" class="channel-notice" role="status">
+          <span>原剧情提供商不可用。可继续阅读，或在输入区重新选择同渠道的提供商和模型。</span>
+          <button @click="showInspector('advisor')">打开参谋 agent</button>
+        </div>
+        <div v-else-if="session.channel_origin && !channelModelsReady" class="channel-notice" role="status">
           <span>此渠道的模型尚未配置。</span
           ><button
             @click="
@@ -3291,6 +3310,7 @@ useTimedError(error);
           :key="session.id"
           :session-id="session.id"
           :story-revision="session.revision"
+          :story-model="activeModel"
           :settings="loadedSettings()"
           :story-rounds="storyRounds"
           @settings="
@@ -3346,11 +3366,6 @@ useTimedError(error);
             :session-id="session.id"
             :providers="loadedSettings().shared.providers"
             :locked="storyLocked"
-            :advisor-default="
-              session.channel_origin === 'chatgpt'
-                ? loadedSettings().shared.advisor.official_model
-                : loadedSettings().shared.advisor.model
-            "
             @advisor="showInspector('advisor')"
             @changed="
               session.novel_enabled = $event.enabled;

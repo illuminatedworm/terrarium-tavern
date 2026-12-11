@@ -90,6 +90,7 @@ async def test_official_checkpoint_is_independent_and_requires_valid_state(tmp_p
     _, store, standard, advisor = setup(tmp_path)
     settings = store.settings_document()
     settings.shared.providers.append(Provider(id="official", name="官方", auth_mode="chatgpt_subscription"))
+    settings.shared.advisor.model_sources.chatgpt = "independent"
     settings.shared.advisor.official_model = ModelProfile(provider_id="official", model="advisor-cloud")
     settings.shared.advisor.keep_recent = 1
     settings.shared.advisor.context_strategy = "openai_compact"
@@ -124,7 +125,7 @@ async def test_official_checkpoint_is_independent_and_requires_valid_state(tmp_p
     store.save_settings(settings)
     changed = advisor.preview(session["id"])
     assert not changed["opaque"]
-    assert changed["messages"][0]["content"] == choices.current
+    assert choices.current in dump(changed["messages"])
     choices.active = 1
     settings.shared.advisor.official_model.model = "another-advisor-model"
     store.save_settings(settings)

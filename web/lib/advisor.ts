@@ -8,7 +8,15 @@ export interface AdvisorRun {
   response?: string;
   error: string | null;
   resumable: boolean;
-  request: { text: string; compact: boolean };
+  request: {
+    text: string;
+    compact: boolean;
+    recipient?: ConversationModelSelection & {
+      provider_name: string;
+      model_source: 'story' | 'independent';
+    };
+    legacy_recent_exchanges?: number | null;
+  };
 }
 export interface AdvisorPreference {
   id: string;
@@ -28,6 +36,7 @@ export interface AdvisorExchange {
   user_text: string;
   response: string;
   stale: boolean;
+  story_position: number;
   tool_count: number;
   offer_trace: AdvisorTrace;
   web: Array<{
@@ -38,13 +47,12 @@ export interface AdvisorExchange {
 export interface AdvisorState {
   revision: number;
   options: {
-    recent_exchanges?: number | null;
+    model_source?: 'story' | 'independent' | null;
     model_selection?: ConversationModelSelection | null;
     context_strategy?: string | null;
   };
   effective: {
-    recent_exchanges: number;
-    range_source: string;
+    model_source: 'story' | 'independent';
     model_selection: ConversationModelSelection | null;
     channel: Channel;
     context_strategy: string;
@@ -64,6 +72,7 @@ export const toolLabels: Record<string, string> = {
   recall_lore: '召回世界书',
   find_lore_for_edit: '查找世界书',
   read_lore_entry: '读取世界书',
+  read_lore_full: '读取冻结世界书全文',
   read_character: '读取人物资料',
   read_state: '读取当前状态',
   search_notes: '查找笔记',

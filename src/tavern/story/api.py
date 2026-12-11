@@ -218,10 +218,10 @@ def register_story_routes(app, store, context_operations=None):
     def story_details(sid: str):
         session = store.session(sid)
         state = story_state(session["snapshot"])
-        settings = store.session_settings(session, require_origin=False)
+        tools = store.settings_document().story.tools
         return {
             "window": {k: v for k, v in state["window"].items() if k != "id"},
-            "pressure_ratio": settings.story_config.pressure_ratio,
+            "pressure_ratio": tools.pressure_ratio,
             "context_strategy": session["context_strategy"],
             "channel_origin": session["channel_origin"],
             "compact_auto": session["compact_auto"],
@@ -229,7 +229,7 @@ def register_story_routes(app, store, context_operations=None):
             "handoff": {"text": render_text(state["handoff"], session["messages"])},
             "plot_enabled": session["plot_enabled"],
             "plot": state["plot"],
-            "plot_tokens": settings.story_config.plot_tokens,
+            "plot_tokens": tools.plot_tokens,
             "notes": [note_view(n, session["messages"]) for n in state["notes"].values()],
             "history_messages": len(session["messages"]),
         }

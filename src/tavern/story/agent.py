@@ -334,20 +334,9 @@ class StoryAgent:
         )
 
     def lore_tool_messages(self, visible):
-        window = self.state["window"]
-        compact = self.settings.context_strategy == "openai_compact"
-        # load_trace groups rows by message ID. Iterate in branch order so the
-        # latest admitted version wins after an edit and another recall.
-        by_owner = {m["id"]: [] for m in visible}
-        for item in self.lore_replay.trace:
-            if item["message_id"] in by_owner and (
-                compact or window.get("replay_history") or item["window_id"] == window["id"]
-            ):
-                message = item["message"]
-                if message["role"] == "tool" and message.get("lore_ids"):
-                    by_owner[item["message_id"]].append(message)
-        for messages in by_owner.values():
-            yield from messages
+        yield from self.lore_replay.tool_messages(
+            visible, self.state["window"], compact=self.settings.context_strategy == "openai_compact"
+        )
         yield from (m for m in self.continuation if m["role"] == "tool" and m.get("lore_ids"))
 
     def retain(self):

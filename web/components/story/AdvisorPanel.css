@@ -150,7 +150,6 @@
 .advisor-context-bar svg.rotated {
   transform: rotate(90deg);
 }
-.advisor-range,
 .advisor-context-actions {
   display: flex;
   align-items: center;
@@ -160,65 +159,6 @@
 .advisor-context-actions {
   gap: 12px;
   margin-left: auto;
-}
-.advisor-range {
-  color: var(--text-secondary);
-  font-size: var(--fs-sm);
-  white-space: nowrap;
-}
-.advisor-range-stepper {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border-control);
-  border-radius: var(--radius-sm);
-  background: rgb(var(--well-rgb) / 0.42);
-}
-.advisor-context-bar .advisor-range-step {
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--radius-xs);
-  color: var(--text-muted);
-  font-size: var(--fs-base);
-}
-.advisor-context-bar .advisor-range-step:hover:not(:disabled) {
-  background: var(--hover-wash);
-  color: var(--text-primary);
-}
-.advisor-context-bar .advisor-range-step:disabled {
-  opacity: 0.4;
-}
-.advisor-panel .advisor-range-value {
-  width: 3.4em;
-  min-width: 0;
-  height: 24px;
-  margin: 0;
-  padding: 0 2px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  color: var(--text-primary);
-  font: 500 var(--fs-sm) / 1 var(--font-ui);
-  text-align: center;
-  appearance: textfield;
-  -moz-appearance: textfield;
-}
-.advisor-range-value::-webkit-inner-spin-button,
-.advisor-range-value::-webkit-outer-spin-button {
-  margin: 0;
-  -webkit-appearance: none;
-}
-.advisor-context-bar .advisor-range-source {
-  color: var(--text-faint);
-  font-size: var(--fs-xs);
-}
-.advisor-context-bar button.advisor-range-source {
-  text-decoration: underline dotted;
-  text-underline-offset: 3px;
-}
-.advisor-context-bar button.advisor-range-source:hover:not(:disabled) {
-  color: var(--accent-hover);
 }
 .advisor-controls {
   margin: 0 24px 12px;
@@ -416,6 +356,15 @@
   transition:
     border-color 0.18s var(--ease-out),
     box-shadow 0.18s var(--ease-out);
+}
+.advisor-image-share {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
 }
 .advisor-composer:focus-within {
   border-color: rgb(var(--focus-rgb) / 0.55);

@@ -10,7 +10,7 @@ import {
 
 const fixture = () =>
   ({
-    version: 27,
+    version: 28,
     story: {
       model: { model: 'full', reply_tokens: 2048 },
       system_prompt: {

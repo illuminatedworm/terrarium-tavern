@@ -66,10 +66,13 @@ def estimate(messages, rows, settings, tools=None):
     }
 
 
-def attach_local_estimate(preview, settings):
+def attach_local_estimate(preview, settings, *, declared_tools=None):
     """Add the reference to a preview response; the request messages are untouched."""
     preview["trace"] = annotate_rows(preview["trace"], settings)
     preview["local_estimate"] = estimate(
-        preview["messages"], preview["trace"], settings, preview.get("tools")
+        preview["messages"],
+        preview["trace"],
+        settings,
+        preview.get("tools") if declared_tools is None else declared_tools,
     )
     return preview

@@ -42,6 +42,7 @@ from tavern.scripting.native_response import (
     response_completion,
 )
 from tavern.scripting.protocols import (
+    advisor_base_tools,
     definitions,
     native_messages,
     native_tools,
@@ -260,6 +261,8 @@ class ModelTransport(BaseLLMProvider):
     def _body(self, messages, tools, stream, marker, params, kwargs):
         cfg, api = self.settings, self.settings.api_mode
         messages, _ = prepare_messages(messages, response_origin(cfg, self.key))
+        if getattr(self, "operation_purpose", None) == "advisor":
+            tools = advisor_base_tools(messages, tools)
         maximum = kwargs.get("max_tokens", self.config.max_tokens)
         temperature = kwargs.get("temperature", self.config.temperature)
         sampling, _ = gemini_controls(api, cfg.model)
@@ -511,7 +514,12 @@ class ModelTransport(BaseLLMProvider):
         meter = self.settings._context_meter
         request_usage = None
         effective_tools = definitions(tools)
-        if self.settings.api_mode == "anthropic":
+        inline = (
+            any(m.get("_advisor_tool_changes") for m in messages)
+            if getattr(self, "operation_purpose", None) == "advisor"
+            else False
+        )
+        if self.settings.api_mode == "anthropic" and not inline:
             # Some Claude models implement a forced call by sending only that
             # schema. Its smaller measured input must not calibrate the full set.
             names = {tool["name"] for tool in body.get("tools", [])}
@@ -531,7 +539,9 @@ class ModelTransport(BaseLLMProvider):
                 )
                 names = {tool["name"] for tool in functions}
                 effective_tools = [
-                    tool for tool in effective_tools if tool.get("function", tool).get("name") in names
+                    tool
+                    for tool in effective_tools
+                    if inline or tool.get("function", tool).get("name") in names
                 ]
                 effective_tools += [
                     tool for tool in actual if tool.get("type") not in ("namespace", "function")
@@ -601,6 +611,8 @@ class ModelTransport(BaseLLMProvider):
             if api == "anthropic"
             else {"Authorization": "Bearer " + self.key}
         )
+        if api == "anthropic" and any(m.get("_advisor_tool_changes") for m in messages):
+            headers["anthropic-beta"] = "inline-tools-2026-09-15"
         if self.request_context:
             self.request_context.bind(response_origin(cfg, self.key))
             headers.update(self.request_context.headers(api))

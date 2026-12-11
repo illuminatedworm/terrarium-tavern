@@ -104,15 +104,14 @@ TYPES = {
                 ("final_ref", "已保存回复引用"),
             )
         ],
-        *[
-            MessageType("advisor_" + name, label, "tavern_advisor_" + name, True, True, scopes=("advisor",))
-            for name, label in (
-                ("reference", "参谋 agent 基础资料"),
-                ("story", "参谋 agent 当前剧情与偏好"),
-                ("summary", "参谋 agent 咨询摘要"),
-                ("notice", "参谋 agent 请求与资料提醒"),
-            )
-        ],
+        MessageType(
+            "advisor_summary",
+            "参谋 agent 咨询摘要",
+            "tavern_advisor_summary",
+            True,
+            True,
+            scopes=("advisor",),
+        ),
     )
 }
 SCOPES = {
@@ -198,7 +197,12 @@ class AdapterRule(BaseModel):
 
 
 # Retired setting keys can occur in saved profiles and imported story adapters.
-RETIRED_MAPPINGS = {
+RETIRED_ADVISOR_MAPPINGS = {
+    "advisor_reference",
+    "advisor_story",
+    "advisor_notice",
+}
+RETIRED_MAPPINGS = RETIRED_ADVISOR_MAPPINGS | {
     "author_note",
     "call_budget",
     "last_call_notice",
@@ -422,6 +426,15 @@ def adapt_messages(messages, settings, snapshot=None, *, managed=None):
         item = copy.deepcopy(original)
         item.pop("_kemini_compat", None)
         name = item.get("message_type")
+        if lane != "advisor":
+            item.pop("_advisor_tool_changes", None)
+            item.pop("_advisor_projected", None)
+            item.pop("_advisor_summary_as_data", None)
+        if item.get("_advisor_projected"):
+            # This committed prefix already carries the story adapter's role and wrapping.
+            item["_adapter_typed"] = True
+            pairs.append((original, item))
+            continue
         if not name:  # Standalone protocol probes and imported SDK messages retain their identity.
             pairs.append((original, item))
             continue
@@ -440,7 +453,10 @@ def adapt_messages(messages, settings, snapshot=None, *, managed=None):
                     for p in entry.get("content", [])
                 )
             )
-        item["role"] = rule["role"]
+        role = rule["role"]
+        if item.get("_advisor_summary_as_data") and role in ("system", "developer"):
+            role = "user"
+        item["role"] = role
         item["content"] = wrap_content(body, definition.tag) if rule["wrap"] else body
         if item.get("runtime_parts"):
             item["content"] = "\n".join(
@@ -448,10 +464,14 @@ def adapt_messages(messages, settings, snapshot=None, *, managed=None):
                 for part in item["runtime_parts"]
             )
         item["_adapter_typed"] = True
-        item["sdk_role"], item["label_enabled"] = rule["role"], rule["wrap"]
+        item["sdk_role"], item["label_enabled"] = role, rule["wrap"]
         pairs.append((original, item))
     boundary = 0
-    while boundary < len(pairs) and pairs[boundary][0].get("runtime_phase") == "header":
+    while (
+        boundary < len(pairs)
+        and pairs[boundary][0].get("runtime_phase") == "header"
+        and not pairs[boundary][1].get("_advisor_projected")
+    ):
         boundary += 1
 
     def rank(pair):
@@ -550,7 +570,19 @@ def project_context(context, settings, *, tools=None, managed=None, stats_only=F
             for k, v in row.items()
             if k in WIRE_FIELDS
             or k
-            in {"message_type", "runtime_content", "runtime_phase", "runtime_order", "runtime_parts", "title"}
+            in {
+                "message_type",
+                "runtime_content",
+                "runtime_phase",
+                "runtime_order",
+                "runtime_parts",
+                "title",
+                "_advisor_projected",
+                "_advisor_summary_as_data",
+                "_advisor_tool_changes",
+                "_cache_static",
+                "_cache_breakpoint",
+            }
         }
         for row in ordered
     ]

@@ -2,6 +2,7 @@
 
 import asyncio
 
+from anyio import from_thread
 from fastapi import Query, Request
 from fastapi.responses import StreamingResponse
 
@@ -26,18 +27,20 @@ def register_routes(app, advisor):
         return advisor.options(sid, payload, reader=reader, after=after)
 
     @app.get("/api/sessions/{sid}/advisor/preview")
-    def preview(sid: str, reader: bool = False):
-        value = advisor.preview(sid, local_estimate=True)
+    def preview(sid: str, reader: bool = False, image_authorization: str | None = None):
+        value = advisor.preview(sid, local_estimate=True, image_authorization=image_authorization)
         return preview_view(value) if reader else value
 
     @app.get("/api/sessions/{sid}/advisor/stats")
-    def stats(sid: str):
-        preview = advisor.preview(sid, stats_only=True)
-        return {key: preview[key] for key in ("context_usage", "context_limit")}
+    def stats(sid: str, image_authorization: str | None = None):
+        preview = advisor.preview(sid, stats_only=True, image_authorization=image_authorization)
+        return {key: preview[key] for key in ("context_usage", "context_limit", "image_share")}
 
     @app.post("/api/sessions/{sid}/advisor/runs")
-    async def submit(sid: str, payload: ConsultationRequest):
-        return advisor.submit(sid, payload)
+    def submit(sid: str, payload: ConsultationRequest):
+        # FastAPI runs sync handlers in a worker. Schedule only the accepted
+        # task on the application loop, even if the SSE observer disconnects.
+        return from_thread.run_sync(advisor.start, advisor.accept(sid, payload))
 
     @app.post("/api/sessions/{sid}/advisor/discard")
     def discard(sid: str, payload: AdvisorRevisionRequest, reader: bool = False, after: int = Query(0, ge=0)):

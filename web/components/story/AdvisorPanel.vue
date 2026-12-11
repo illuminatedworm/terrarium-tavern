@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } fro
 import { useAdvisor } from '../../composables/useAdvisor';
 import { advisorOffers, advisorRunning, toolLabels, type AdvisorPreference } from '../../lib/advisor';
 import { channelProviders } from '../../lib/channels';
-import type { SettingsDocument } from '../../lib/settingsDocument';
+import type { ModelProfile, SettingsDocument } from '../../lib/settingsDocument';
 import { useModelCatalog } from '../../lib/modelCatalog';
 import {
   conversationModelProfile,
@@ -29,6 +29,7 @@ import {
 const props = defineProps<{
   sessionId: string;
   storyRevision: number;
+  storyModel: Pick<ModelProfile, 'provider_id' | 'model'>;
   settings: SettingsDocument;
   /** Round of each story message, for the context preview. */
   storyRounds?: number[];
@@ -52,6 +53,9 @@ const {
   notice,
   stats,
   statsError,
+  imageOffer,
+  imageAuthorization,
+  shareImages,
   initialize,
   load,
   send,
@@ -82,8 +86,7 @@ async function closePreview() {
   await nextTick();
   previewTrigger.value?.focus();
 }
-const range = ref(3),
-  providerId = ref(''),
+const providerId = ref(''),
   model = ref('');
 const channel = computed(() => state.value?.effective.channel || 'standard');
 const providers = computed(() => channelProviders(props.settings.shared.providers, channel.value));
@@ -92,10 +95,53 @@ const base = computed(() =>
     ? props.settings.shared.advisor.official_model
     : props.settings.shared.advisor.model,
 );
+const activeRequest = computed(() => {
+  const run = state.value?.run;
+  return run && (advisorRunning(run) || run.resumable) ? run.request : null;
+});
+const activeSelection = computed(
+  () =>
+    activeRequest.value?.recipient ??
+    (state.value?.effective.model_source === 'story'
+      ? props.storyModel
+      : state.value?.effective.model_selection),
+);
+const scopeLabel = computed(() => {
+  const request = activeRequest.value;
+  if (!request)
+    return state.value?.options.model_source || state.value?.options.model_selection
+      ? '本故事设置'
+      : '全局默认';
+  if (!request.recipient) return '旧咨询';
+  return request.recipient.model_source === 'story' ? '提问时跟随剧情' : '提问时使用独立模型';
+});
+const activeModelLabel = computed(() => {
+  const effective = state.value?.effective;
+  if (!effective) return '正在读取模型…';
+  const recipient = activeRequest.value?.recipient;
+  if (activeRequest.value && !recipient) return '旧任务 · 续接时校验原模型';
+  const selection = activeSelection.value;
+  const providerName =
+    recipient?.provider_name || providers.value.find((item) => item.id === selection?.provider_id)?.name;
+  return [
+    recipient
+      ? pending.value
+        ? '续接模型'
+        : '本次模型'
+      : effective.model_source === 'story'
+        ? '跟随剧情'
+        : '独立模型',
+    providerName || (selection?.provider_id ? '原提供商不可用' : ''),
+    selection?.model || '未配置',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+});
 const savedProfile = computed(() =>
   conversationModelProfile(
     base.value || props.settings.shared.advisor.model,
-    state.value?.effective.model_selection,
+    state.value?.options.model_selection ||
+      (base.value?.model ? null : state.value?.effective.model_selection),
     props.settings.shared.providers,
   ),
 );
@@ -121,7 +167,9 @@ const {
 );
 const unavailable = computed(
   () =>
-    !state.value?.effective.model_selection?.model || !state.value?.effective.model_selection?.provider_id,
+    !activeRequest.value &&
+    (!activeSelection.value?.model ||
+      !providers.value.some((p) => p.id === activeSelection.value?.provider_id)),
 );
 const tools = computed(() => events.value.filter((e) => ['tool_started', 'tool_finished'].includes(e.kind)));
 const webActivities = computed(() => events.value.filter((e) => e.kind === 'web_activity'));
@@ -147,24 +195,20 @@ watch(
   () => state.value?.effective,
   (value) => {
     if (value) {
-      // A stepped value waiting to save stays on screen until it is applied.
-      if (rangeTimer === undefined && !rangeSaving.value) range.value = value.recent_exchanges;
-      providerId.value = value.model_selection?.provider_id || '';
-      model.value = value.model_selection?.model || '';
+      providerId.value = savedProfile.value.provider_id;
+      model.value = savedProfile.value.model;
     }
   },
 );
 watch(
-  () => props.storyRevision,
-  () => {
-    if (!running.value)
-      void load(false).catch((e) => {
-        error.value = String(e);
-      });
-  },
-);
-watch(
-  () => props.settings.shared.advisor,
+  [
+    () => props.storyRevision,
+    () => props.storyModel.provider_id,
+    () => props.storyModel.model,
+    () => props.settings.shared.advisor,
+    () => props.settings.story.model,
+    () => props.settings.story.official_model,
+  ],
   () => {
     if (!running.value)
       void load(false).catch((e) => {
@@ -185,7 +229,7 @@ watch(
 );
 onMounted(initialize);
 async function submit() {
-  if (!draft.value.trim() || pending.value) return;
+  if (!draft.value.trim() || pending.value || unavailable.value || loading.value) return;
   const text = draft.value;
   if (await send(text)) draft.value = '';
 }
@@ -232,50 +276,15 @@ function keydown(event: KeyboardEvent) {
 }
 async function selectModel() {
   if (!providerId.value || !model.value.trim()) return;
-  await options({ model_selection: { provider_id: providerId.value, model: model.value.trim() } });
+  await options({
+    model_source: 'independent',
+    model_selection: { provider_id: providerId.value, model: model.value.trim() },
+  });
   if (!error.value) showModel.value = false;
-}
-// Stepping saves after a short pause so several clicks become one revision-checked
-// update; options() would otherwise race overlapping writes on the same revision.
-let rangeTimer: number | undefined;
-const rangeSaving = ref(false);
-const rangeLocked = computed(() => running.value || pending.value || !state.value);
-function stepRange(value: number) {
-  if (!Number.isFinite(value)) return;
-  range.value = Math.min(1000, Math.max(0, Math.round(value)));
-  clearTimeout(rangeTimer);
-  rangeTimer = window.setTimeout(commitRange, 450);
-}
-async function commitRange() {
-  clearTimeout(rangeTimer);
-  rangeTimer = undefined;
-  if (rangeSaving.value || !state.value) return;
-  const target = range.value;
-  if (target === state.value.effective.recent_exchanges) return;
-  rangeSaving.value = true;
-  try {
-    await options({ recent_exchanges: target });
-  } finally {
-    rangeSaving.value = false;
-  }
-  if (error.value) range.value = state.value?.effective.recent_exchanges ?? target;
-  else if (rangeTimer === undefined && range.value !== target) void commitRange();
-}
-async function useGlobalRange() {
-  clearTimeout(rangeTimer);
-  rangeTimer = undefined;
-  rangeSaving.value = true;
-  try {
-    await options({ recent_exchanges: null });
-  } finally {
-    rangeSaving.value = false;
-  }
-  if (state.value) range.value = state.value.effective.recent_exchanges;
 }
 onBeforeUnmount(() => {
   window.removeEventListener('resize', positionClear);
   window.removeEventListener('scroll', positionClear, true);
-  if (rangeTimer !== undefined) void commitRange();
 });
 const offers = computed(
   () => new Map((state.value?.exchanges || []).map((e) => [e.seq, advisorOffers(e.offer_trace)])),
@@ -335,6 +344,7 @@ const starters = computed(() => [
     <div class="advisor-connection">
       <button
         class="advisor-model-trigger"
+        :title="activeModelLabel"
         :aria-expanded="showModel"
         :disabled="running || pending"
         @click="
@@ -342,7 +352,7 @@ const starters = computed(() => [
           showContextOptions = false;
         "
       >
-        <span>{{ state?.effective.model_selection?.model || '独立模型' }}</span
+        <span>{{ activeModelLabel }}</span
         ><AdvisorIcon name="chevron" :class="{ rotated: showModel }" />
       </button>
       <button
@@ -356,7 +366,7 @@ const starters = computed(() => [
     </div>
     <div v-if="showModel" class="advisor-controls">
       <label
-        >同渠道提供商<select
+        >独立模型提供商<select
           :value="providerId"
           aria-label="参谋 agent 提供商"
           @change="chooseProvider(($event.target as HTMLSelectElement).value)"
@@ -374,60 +384,18 @@ const starters = computed(() => [
           :refresh="refreshModels"
           :connection="modelConnectionSummary(profile, provider)"
           label="参谋 agent 模型"
-          :disabled="!providerId"
+          :disabled="!provider"
       /></label>
       <div class="advisor-control-actions">
-        <button @click="options({ model_selection: null })">使用全局配置</button
-        ><button class="primary" :disabled="!providerId || !model.trim()" @click="selectModel">应用</button>
+        <button @click="options({ model_source: 'story' })">跟随剧情</button>
+        <button @click="options({ model_source: null, model_selection: null })">用全局默认</button
+        ><button class="primary" :disabled="!provider || !model.trim()" @click="selectModel">
+          使用此独立模型
+        </button>
       </div>
     </div>
     <div class="advisor-context-bar">
-      <div
-        class="advisor-range"
-        role="group"
-        aria-label="参谋 agent 参考的近期剧情轮数"
-        title="0 表示不自动带入剧情"
-      >
-        <span>{{ range === 0 ? '不带入剧情' : '参考最近' }}</span>
-        <span class="advisor-range-stepper"
-          ><button
-            class="advisor-range-step"
-            aria-label="减少一轮"
-            :disabled="rangeLocked || range <= 0"
-            @click="stepRange(range - 1)"
-          >
-            −</button
-          ><input
-            class="advisor-range-value"
-            type="number"
-            min="0"
-            max="1000"
-            :value="range"
-            :disabled="rangeLocked"
-            aria-label="参谋 agent 近期交流数"
-            @change="stepRange(($event.target as HTMLInputElement).valueAsNumber)"
-            @keydown.enter="commitRange"
-          /><button
-            class="advisor-range-step"
-            aria-label="增加一轮"
-            :disabled="rangeLocked || range >= 1000"
-            @click="stepRange(range + 1)"
-          >
-            +
-          </button></span
-        >
-        <span>轮</span>
-        <button
-          v-if="state?.effective.range_source !== 'global'"
-          class="advisor-range-source"
-          :disabled="rangeLocked || rangeSaving"
-          title="当前为本故事设置，点击清除并使用全局默认"
-          @click="useGlobalRange"
-        >
-          本故事 · 用全局默认
-        </button>
-        <small v-else class="advisor-range-source" title="在设置页修改全局默认">全局默认</small>
-      </div>
+      <small class="muted">{{ scopeLabel }}</small>
       <div class="advisor-context-actions">
         <button
           :disabled="running || pending"
@@ -486,7 +454,10 @@ const starters = computed(() => [
         <article class="advisor-answer">
           <AdvisorIcon name="compass" class="advisor-avatar" />
           <div class="advisor-answer-content">
-            <span class="advisor-speaker">参谋 agent</span>
+            <span class="advisor-speaker"
+              >参谋 agent ·
+              {{ exchange.story_position ? `截至 H${exchange.story_position}` : '剧情开始前' }}</span
+            >
             <div class="advisor-answer-bubble"><StoryProse :text="exchange.response" /></div>
             <div
               v-if="offers.get(exchange.seq)?.inputs.length"
@@ -567,6 +538,15 @@ const starters = computed(() => [
     </div>
     <div class="advisor-compose-area">
       <p v-if="notice" class="advisor-notice" role="status">{{ notice }}</p>
+      <p v-if="activeRequest && 'legacy_recent_exchanges' in activeRequest" class="advisor-notice">
+        {{
+          activeRequest.legacy_recent_exchanges == null
+            ? '旧咨询的原剧情范围无法核实，续接时不自动带入剧情。'
+            : activeRequest.legacy_recent_exchanges === 0
+              ? '本次沿用旧咨询设置，不自动带入近期剧情。'
+              : `本次沿用旧咨询范围，自动带入最近 ${activeRequest.legacy_recent_exchanges} 轮剧情。`
+        }}
+      </p>
       <p v-for="event in failedUsage" :key="event.seq" class="advisor-notice">
         {{ failedUsageText(event.payload.usage) }}
       </p>
@@ -577,8 +557,16 @@ const starters = computed(() => [
         </div>
       </div>
       <p v-if="unavailable" class="advisor-setup">
-        先为参谋 agent 选择独立模型。<button @click="emit('settings')">前往设置</button>
+        请配置当前使用的模型，或在上方选择独立模型。<button @click="emit('settings')">前往设置</button>
       </p>
+      <label v-if="imageOffer && !running && !pending" class="advisor-image-share">
+        <input
+          type="checkbox"
+          :checked="!!imageAuthorization"
+          @change="shareImages(($event.target as HTMLInputElement).checked)"
+        />
+        本次将 {{ imageOffer.count }} 张剧情原图发送给 {{ imageOffer.recipient }}
+      </label>
       <div class="advisor-composer">
         <textarea
           ref="input"
@@ -620,6 +608,7 @@ const starters = computed(() => [
       v-if="showPreview"
       :session-id="sessionId"
       :story-rounds="storyRounds"
+      :image-authorization="imageAuthorization"
       @close="closePreview"
     />
   </section>

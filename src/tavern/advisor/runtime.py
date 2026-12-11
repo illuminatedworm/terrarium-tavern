@@ -5,24 +5,37 @@ import copy
 import json
 import time
 from typing import Literal
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from tavern.advisor.config import ModelSource
 from tavern.advisor.context import (
     compile_context,
     consultation_body,
+    consultation_view,
     context_identity,
+    model_choice,
+    prepare_history,
+    recipient,
+    remap_message,
     runtime_config,
-    sources,
 )
+from tavern.advisor.legacy import legacy_identity, legacy_window, verified_recipient
+from tavern.advisor.lore import bind_read_anchors
 from tavern.advisor.presentation import exchange_activity, public_trace
 from tavern.advisor.storage import AdvisorStore
+from tavern.advisor.story_window import (
+    branch_lore_replay,
+    freeze_window,
+    frozen_recalls,
+    project_images,
+    question_position,
+)
 from tavern.advisor.tools import AdvisorTools, definitions
 from tavern.core.context_usage import context_overflow, exceeds
 from tavern.core.message_adapter import provider_messages
 from tavern.core.model_selection import ModelSelection
-from tavern.core.model_view import HANDLE, ModelView
 from tavern.core.provider import make_provider, require_model_connection
 from tavern.novel.storage import NovelStore
 from tavern.scripting.native_response import completion_message, message_digest
@@ -39,6 +52,7 @@ class ConsultationRequest(BaseModel):
     operation_id: str = Field(min_length=1, max_length=128)
     resume_run_id: str | None = None
     compact: bool = False
+    image_authorization: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class AdvisorRevisionRequest(BaseModel):
@@ -48,7 +62,7 @@ class AdvisorRevisionRequest(BaseModel):
 
 class OptionsRequest(AdvisorRevisionRequest):
     model_selection: ModelSelection | None = None
-    recent_exchanges: int | None = Field(default=None, ge=0, le=1000)
+    model_source: ModelSource | None = None
     context_strategy: Literal["local", "openai_compact"] | None = None
 
 
@@ -63,9 +77,15 @@ class AdvisorService:
         with self.store.connection() as db:
             db.execute("BEGIN")
             session = self.data.story_head(db, sid)
-            config = self.store.settings_document(db=db).shared.advisor
+            document = self.store.settings_document(db=db)
+            config = document.shared.advisor
             state = self.data.state(db, sid, public=True)
             state["run"] = self.data.latest_run(db, sid, reader=reader)
+            run = state["run"]
+            if run and run["resumable"] and "recipient" not in run["request"]:
+                original = verified_recipient(self.store, db, run["id"], session, state["options"], document)
+                if original:
+                    run["request"]["recipient"] = original
             # Clear deletes all exchanges. A cursor from a cleared conversation
             # must rebuild the browser's list, even if new exchanges now exist.
             if not reader or (
@@ -91,14 +111,10 @@ class AdvisorService:
             for exchange in state["exchanges"]:
                 references.update(exchange["story_sources"])
             current_sources = self.data.branch_sources(db, sid, session["head"], references)
-        profile = config.official_model if session["channel_origin"] == "chatgpt" else config.model
+        source, selection = model_choice(session, state["options"], document)
         state["effective"] = {
-            "recent_exchanges": state["options"].get("recent_exchanges")
-            if state["options"].get("recent_exchanges") is not None
-            else config.recent_exchanges,
-            "range_source": "story" if state["options"].get("recent_exchanges") is not None else "global",
-            "model_selection": state["options"].get("model_selection")
-            or ({"provider_id": profile.provider_id, "model": profile.model} if profile else None),
+            "model_source": source,
+            "model_selection": selection,
             "context_strategy": (state["options"].get("context_strategy") or config.context_strategy)
             if session["channel_origin"] == "chatgpt"
             else "local",
@@ -111,6 +127,7 @@ class AdvisorService:
         if reader:
             state.update(after=after, stale=[seq for seq, record in older.items() if stale(record)])
         for exchange in state["exchanges"]:
+            exchange["story_position"] = len(exchange["story_sources"])
             exchange["stale"] = stale(exchange.pop("story_sources"))
             trace = exchange.pop("trace")
             if reader:
@@ -122,7 +139,7 @@ class AdvisorService:
         }
         return state
 
-    def preview(self, sid, *, local_estimate=False, stats_only=False):
+    def preview(self, sid, *, local_estimate=False, stats_only=False, image_authorization=None):
         with self.store.connection() as db:
             db.execute("BEGIN")
             document = self.store.settings_document(db=db)
@@ -130,7 +147,9 @@ class AdvisorService:
             state = self.data.state(db, sid)
             exchanges = self.data.exchanges(db, sid)
             novel_access = self.novel.advisor_access(db, sid)
-        cfg, config = runtime_config(self.store, story, state["options"], document=document)
+            cfg, config = runtime_config(self.store, story, state["options"], document=document)
+            story["advisor_window"] = freeze_window(self.store, db, story, document, cfg)
+        image_share = project_images(story, cfg, state["revision"], image_authorization, preview=True)
         web = WebSession(config.web.mode, cfg, "advisor")
         result = compile_context(
             story,
@@ -142,10 +161,32 @@ class AdvisorService:
             web.definitions(definitions(novel=bool(novel_access))),
             stats_only=stats_only,
         )
-        if local_estimate:
-            from tavern.core.local_estimate import attach_local_estimate
+        result["image_share"] = image_share
+        if not stats_only:
+            changes = next(
+                (
+                    m["_advisor_tool_changes"]
+                    for m in result["runtime_messages"]
+                    if "_advisor_tool_changes" in m
+                ),
+                None,
+            )
+            declared = result["tools"]
+            if changes:
+                hosted = [d for d in declared if d["type"] != "function"]
+                top = [*changes["base"], *hosted]
+                result["tool_placement"] = {
+                    "top_level": [
+                        d["function"]["name"] if d["type"] == "function" else d["type"] for d in top
+                    ],
+                    "added": [f["name"] for f in changes["add"]],
+                    "removed": changes["remove"] if cfg.api_mode == "anthropic" else [],
+                }
+                declared = [*top, *({"type": "function", "function": f} for f in changes["add"])]
+            if local_estimate:
+                from tavern.core.local_estimate import attach_local_estimate
 
-            attach_local_estimate(result, cfg)
+                attach_local_estimate(result, cfg, declared_tools=declared)
         return result
 
     def options(self, sid, request, *, reader=False, after=0):
@@ -156,12 +197,18 @@ class AdvisorService:
             document = self.store.settings_document(db=db)
         update = request.model_dump(exclude_unset=True, exclude={"expected_revision"})
         if request.model_selection:
+            if request.model_source == "story":
+                raise ValueError("指定独立模型时请选择独立模型来源")
+            update.setdefault("model_source", "independent")
             config = document.shared.advisor
             profile = config.official_model if session["channel_origin"] == "chatgpt" else config.model
             if profile is not None:
                 update["model_selection"] = request.model_selection.remember(
                     options.get("model_selection"), profile
                 ).model_dump(exclude_defaults=True)
+        elif "model_selection" in update:
+            # Older clients clear only this field to restore the global choice.
+            update.setdefault("model_source", None)
         if update.get("context_strategy") == "openai_compact" and session["channel_origin"] != "chatgpt":
             raise ValueError("只有官方渠道可使用云端 compact")
         runtime_config(self.store, session, {**options, **update}, document=document)
@@ -169,31 +216,28 @@ class AdvisorService:
         return self.public(sid, reader=reader, after=after)
 
     def submit(self, sid, request):
+        return self.start(self.accept(sid, request))
+
+    def accept(self, sid, request):
+        # Compile against one read snapshot. Large committed histories must not
+        # hold SQLite's writer lock while narrative generation saves progress.
+        operation = "SELECT id FROM advisor_runs WHERE session=? AND operation=?"
         with self.store.connection() as db:
+            db.execute("BEGIN")
+            prior = db.execute(operation, (sid, request.operation_id)).fetchone()
+            if prior:
+                return self.data.run(prior[0], db=db), None
             session = self.data.story_head(db, sid)
             state = self.data.state(db, sid)
             document = self.store.settings_document(db=db)
-        cfg, config = runtime_config(self.store, session, state["options"], document=document)
-        if not self.provider_factory:
-            require_model_connection(cfg)
-        with self.store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            prior = db.execute(
-                "SELECT id FROM advisor_runs WHERE session=? AND operation=?", (sid, request.operation_id)
-            ).fetchone()
-            if prior:
-                return self.data.run(prior[0])
-            if not session["opening_locked"]:
-                current = db.execute("SELECT revision FROM sessions WHERE id=?", (sid,)).fetchone()
-                if current[0] != session["revision"]:
-                    raise Conflict("开场所在对话已改变，请重新发起咨询")
-            self.data.ensure(db, sid, request.expected_revision)
+            if state["revision"] != request.expected_revision:
+                raise Conflict("参谋 agent 对话已改变，请刷新后重试")
             if db.execute(
                 "SELECT 1 FROM advisor_runs WHERE session=? AND status IN ('queued','running')", (sid,)
             ).fetchone():
                 raise Conflict("参谋 agent 正在回答")
             pending = db.execute(
-                "SELECT id,progress,request FROM advisor_runs WHERE session=? AND progress IS NOT NULL",
+                "SELECT id,progress,request,frozen_story FROM advisor_runs WHERE session=? AND progress IS NOT NULL",
                 (sid,),
             ).fetchone()
             progress = None
@@ -202,33 +246,103 @@ class AdvisorService:
                 if not pending or pending[0] != request.resume_run_id or request.text.strip():
                     raise Conflict("只能继续最新进度；修改问题请先丢弃旧进度")
                 progress = json.loads(pending[1])
-                if progress["identity"] != context_identity(cfg, config):
-                    raise Conflict("参谋 agent 配置已改变，请丢弃旧进度后重新提问")
+                progress["story"] = json.loads(pending["frozen_story"])
                 if (
                     progress.get("preference") is not None
                     and progress["story"]["revision"] != session["revision"]
                 ):
                     raise Conflict("故事已改变，旧偏好修改不能继续；请丢弃后重新提问")
-                payload["text"] = json.loads(pending[2])["text"]
-                db.execute("UPDATE advisor_runs SET progress=NULL WHERE id=?", (pending[0],))
+                original = json.loads(pending[2])
+                payload.update(
+                    text=original["text"],
+                    compact=original.get("compact", False),
+                    image_authorization=original.get("image_authorization"),
+                )
+                if "legacy_recent_exchanges" in original:
+                    payload["legacy_recent_exchanges"] = original["legacy_recent_exchanges"]
             elif pending:
                 raise Conflict("请先继续或丢弃上次未完成的咨询")
             elif not request.text.strip() and not request.compact:
                 raise ValueError("请输入咨询内容")
+            frozen_selection = (
+                progress["story"] if progress and "model_selection" in progress["story"] else session
+            )
+            cfg, config = runtime_config(self.store, frozen_selection, state["options"], document=document)
+            if not self.provider_factory:
+                require_model_connection(cfg)
+            # The composer can switch providers without a story revision. Keep
+            # the actual recipient on the small run record for live and resumed UI.
+            payload["recipient"] = recipient(cfg)
+            identity = context_identity(cfg, config)
+            if progress:
+                previous = identity
+                if "advisor_window" not in progress["story"]:
+                    previous = legacy_identity(
+                        cfg,
+                        config,
+                        progress.pop("previous_default_prompt", None),
+                        progress.pop("previous_adapter_mappings", None),
+                    )
+                if progress["identity"] != previous:
+                    raise Conflict("参谋 agent 配置已改变，请丢弃旧进度后重新提问")
+                progress["identity"] = identity
             rid = uid()
             if progress is None:
+                story = self.data.frozen_story(db, sid)
+                story["advisor_window"] = freeze_window(self.store, db, story, document, cfg)
                 progress = {
-                    "story": self.data.frozen_story(db, sid),
+                    "story": story,
                     "context": state["context"],
-                    "identity": context_identity(cfg, config),
+                    "identity": identity,
                     "trace": [],
                     "preference": None,
                     "pending": None,
                     "novel_access": self.novel.advisor_access(db, sid) if not request.compact else None,
                 }
+            elif "advisor_window" not in progress["story"]:
+                story = progress["story"]
+                story["advisor_window"] = legacy_window(story, payload["legacy_recent_exchanges"])
+            elif "recall_anchors" not in progress["story"]["advisor_window"]:
+                # Upgrade a stopped 41/42 projection using only its frozen branch.
+                from tavern.story.content_history import content_history
+
+                story = progress["story"]
+                window = story["advisor_window"]
+                recalled, window["recall_anchors"] = frozen_recalls(story, branch_lore_replay(db, story))
+                window.setdefault("recalled_lore", recalled)
+                if story["context_strategy"] == "openai_compact":
+                    window["messages"], _ = content_history(window["messages"])
+            project_images(progress["story"], cfg, state["revision"], payload["image_authorization"])
+            mutable = {k: v for k, v in progress.items() if k != "story"}
+            mutable["story_revision"] = progress["story"]["revision"]
+            encoded_progress, encoded_story = dump(mutable), dump(progress["story"])
+        with self.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute(operation, (sid, request.operation_id)).fetchone()
+            if prior:
+                return self.data.run(prior[0], db=db), None
+            self.data.ensure(db, sid, request.expected_revision)
+            live = db.execute(
+                "SELECT id,status FROM advisor_runs WHERE session=? AND "
+                "(status IN ('queued','running') OR progress IS NOT NULL)",
+                (sid,),
+            ).fetchone()
+            if live and live["status"] in ("queued", "running"):
+                raise Conflict("参谋 agent 正在回答")
+            if (live["id"] if live else None) != request.resume_run_id:
+                raise Conflict("参谋 agent 进度已改变，请刷新后重试")
+            if (
+                not session["opening_locked"]
+                and self.data.story_head(db, sid)["revision"] != session["revision"]
+            ):
+                raise Conflict("开场所在对话已改变，请重新发起咨询")
+            if live:
+                db.execute(
+                    "UPDATE advisor_runs SET progress=NULL,frozen_story=NULL WHERE id=?", (live["id"],)
+                )
             db.execute(
-                "INSERT INTO advisor_runs(id,session,operation,request,status,created,progress) VALUES (?,?,?,?,'queued',?,?)",
-                (rid, sid, request.operation_id, dump(payload), time.time(), dump(progress)),
+                "INSERT INTO advisor_runs(id,session,operation,request,status,created,progress,frozen_story) VALUES (?,?,?,?,'queued',?,?,?)",
+                (rid, sid, request.operation_id, dump(payload), time.time(), encoded_progress, encoded_story),
             )
             # Consultation also consumes the opening; clearing its history must not unlock it.
             db.execute("UPDATE sessions SET opening_locked=1 WHERE id=?", (sid,))
@@ -237,16 +351,26 @@ class AdvisorService:
         except Exception as error:
             self.fail(rid, "error", str(error))
             raise
-        task = asyncio.create_task(self.run(owner))
-        self.tasks[rid] = task
-        task.add_done_callback(lambda done: self.tasks.pop(rid, None))
-        return {**self.data.run(rid), "story_revision": progress["story"]["revision"]}
+        return {**self.data.run(rid), "story_revision": progress["story"]["revision"]}, owner
+
+    def start(self, accepted):
+        result, owner = accepted
+        if owner is not None:
+            task = asyncio.create_task(self.run(owner))
+            self.tasks[owner.rid] = task
+            task.add_done_callback(lambda done: self.tasks.pop(owner.rid, None))
+        return result
 
     async def run(self, owner):
         provider = None
         try:
             with self.store.connection() as db:
-                db.execute("UPDATE advisor_runs SET status='running' WHERE id=?", (owner.rid,))
+                # A second client can stop a queued task while its accepted snapshot
+                # is crossing from the request worker to the event loop.
+                if not db.execute(
+                    "UPDATE advisor_runs SET status='running' WHERE id=? AND status='queued'", (owner.rid,)
+                ).rowcount:
+                    return
             provider = self.provider_factory() if self.provider_factory else await make_provider(owner.cfg)
             await owner.run(provider)
         except asyncio.CancelledError:
@@ -287,7 +411,6 @@ class AdvisorRun:
         self.cfg, self.config = cfg, config
         self.sid, self.request = sid, request
         self.story, self.context = progress["story"], progress["context"]
-        self.story_sources = sources(self.story)
         self.novel_access = progress.get("novel_access")
         self.novel_chars = progress.get("novel_chars", 0)
         self.trace, self.preference, self.pending = (
@@ -299,18 +422,27 @@ class AdvisorRun:
         self.web_sources = progress.get("web_sources", [])
         with self.store.connection() as db:
             self.exchanges = self.data.exchanges(db, self.sid)
-        self.view = ModelView()
-        self.view.reserved = set(progress.get("reserved", self.context.get("reserved", []))) | set(
-            HANDLE.findall(dump([self.story, self.exchanges, self.request["text"]]))
+        self.story_sources = prepare_history(self.story, self.exchanges)
+        saved_view = progress if "view" in progress or "references" in progress else self.context
+        self.view, self.reference_epoch, self.story_messages, changed = consultation_view(
+            self.story, saved_view, self.exchanges, [self.request["text"], self.context.get("summary", "")]
         )
-        for raw in progress.get("view", self.context.get("view", [])):
-            self.view.bind(raw)
+        if changed and saved_view is progress:
+            # Both the already paired results and any unexecuted calls still use
+            # the saved run's numbering. Call IDs and execution order stay intact.
+            self.trace = [remap_message(m, changed) for m in self.trace]
+            if self.pending:
+                self.pending = remap_message(self.pending, changed)
+        if self.context.get("reference_epoch") != self.reference_epoch:
+            # Never re-sign an older opaque checkpoint with a newly assigned handle map.
+            self.context = {}
         self.web_session = WebSession(
             config.web.mode, cfg, "advisor", self.event, failed=progress.get("web_fallback", False)
         )
-        self.base_definitions = definitions(novel=bool(self.novel_access))
+        legacy = "legacy_recent_exchanges" in request
+        self.base_definitions = definitions(novel=bool(self.novel_access), legacy=legacy)
         self.definitions = self.web_session.definitions(self.base_definitions)
-        self.tools = AdvisorTools(self)
+        self.tools = AdvisorTools(self, legacy=legacy)
         self.web = WebTools(
             cfg.web, cfg.network, service.web_transport, mode=config.web.mode, event=self.event
         )
@@ -318,7 +450,16 @@ class AdvisorRun:
         self.model_completed = progress.get("model_completed", False)
         self.calls = 0
         self.request_context = ProviderRequestContext(
-            str(uuid5(NAMESPACE_URL, "advisor:" + self.sid)), rid, "consultation", self.store.device_id()
+            str(uuid5(NAMESPACE_URL, "advisor:" + self.sid)),
+            rid,
+            "consultation",
+            self.store.device_id(),
+            sent_breakpoints=self.store.cache_breakpoint_history(
+                self.sid,
+                "advisor",
+                inherit="narrative" if self.story["advisor_window"]["same_origin"] else None,
+            ),
+            cache_key=str(UUID(self.sid)) if self.story["advisor_window"]["same_origin"] else None,
         )
 
     def event(self, kind, payload):
@@ -333,12 +474,13 @@ class AdvisorRun:
 
     def save(self):
         progress = {
-            "story": self.story,
+            "story_revision": self.story["revision"],
             "context": self.context,
             "trace": self.trace,
             "preference": self.preference,
             "pending": self.pending,
-            "view": list(self.view.forward),
+            "reference_epoch": self.reference_epoch,
+            "references": self.view.reverse,
             "identity": context_identity(self.cfg, self.config),
             "context_prepared": self.context_prepared,
             "model_completed": self.model_completed,
@@ -355,12 +497,9 @@ class AdvisorRun:
     def compiled(self):
         pending = [
             {
-                "role": "system",
-                "message_type": "advisor_notice",
-                "runtime_phase": "body",
-                "content": "以下当前用户咨询的引用为 Q1。只有其中的明确修改要求可以授权更新本轮偏好。",
+                "role": "user",
+                "content": question_position(len(self.story["messages"])) + "\n" + self.request["text"],
             },
-            {"role": "user", "content": self.request["text"]},
             *self.trace,
         ]
         return compile_context(
@@ -373,12 +512,15 @@ class AdvisorRun:
             self.definitions,
             self.view,
             current_sources=self.story_sources,
+            reference_epoch=self.reference_epoch,
+            story_messages=self.story_messages,
         )
 
-    def web_fallback(self):
+    def web_fallback(self, provider):
         self.definitions = self.web_session.definitions(self.base_definitions)
         self.request_slot()
         self.save()
+        return provider_messages(provider, self.compiled()["runtime_messages"], self.cfg)
 
     def check_preference_write(self, db=None):
         if db is None:
@@ -447,6 +589,7 @@ class AdvisorRun:
         def save_partial(summary_value, checkpoint_value, through_value):
             self.context = {
                 "identity": context_identity(self.cfg, self.config),
+                "reference_epoch": self.reference_epoch,
                 "sources": self.story_sources,
                 "through": through_value,
                 "summary": summary_value,
@@ -460,7 +603,7 @@ class AdvisorRun:
             messages = (
                 base
                 + ([{"role": "system", "content": "此前咨询摘要：\n" + previous}] if previous else [])
-                + consultation_body(rows, self.story_sources)
+                + consultation_body(rows, self.story_sources, self.reference_epoch, self.view)
             )
             self.request_slot()
             response = await provider.chat_complete(
@@ -498,7 +641,9 @@ class AdvisorRun:
                         messages = (
                             base
                             + ([opaque_message(checkpoint, self.cfg)] if checkpoint else [])
-                            + self.view.messages(consultation_body(rows, self.story_sources))
+                            + self.view.messages(
+                                consultation_body(rows, self.story_sources, self.reference_epoch, self.view)
+                            )
                         )
                         self.request_slot()
                         await provider.chat_complete(
@@ -575,7 +720,12 @@ class AdvisorRun:
         response = self.view.restore(text)
         # Opaque compact state can contain projected handles. Keep its mapping
         # stable across later consultations, not just within a single run.
-        self.context.update(view=list(self.view.forward), reserved=sorted(self.view.reserved))
+        self.context.pop("view", None)
+        self.context.update(
+            reference_epoch=self.reference_epoch,
+            references=self.view.reverse,
+            reserved=sorted(self.view.reserved),
+        )
         # Portable complete tool history is independent of the model origin.
         trace = []
         for message in self.trace:
@@ -600,6 +750,17 @@ class AdvisorRun:
             for call in row.get("tool_calls", []):
                 call["function"]["arguments"] = self.view.restore(call["function"]["arguments"])
             trace.append(row)
+        if trace:
+            bind_read_anchors(
+                trace,
+                self.tools.lore_refs,
+                self.story["snapshot"],
+                self.story["advisor_window"]["recall_anchors"],
+            )
+            # Legacy L numbers are physical slots. Keep those exchanges portable
+            # and mark their numbers as local to the original consultation.
+            if "legacy_recent_exchanges" not in self.request:
+                trace[-1]["_advisor_view_epoch"] = self.reference_epoch
         if trace and self.web_events:
             trace[-1]["web_activity"] = copy.deepcopy(self.web_events)
         if trace and self.web_sources:
@@ -633,7 +794,7 @@ class AdvisorRun:
                 (dump(self.context), self.sid),
             )
             db.execute(
-                "UPDATE advisor_runs SET status='completed',response=?,progress=NULL WHERE id=?",
+                "UPDATE advisor_runs SET status='completed',response=?,progress=NULL,frozen_story=NULL WHERE id=?",
                 (response, self.rid),
             )
         self.event("completed", {"preference_updated": self.preference is not None, "response": response})
@@ -668,7 +829,7 @@ class AdvisorRun:
                     for k in (
                         "context_usage",
                         "context_limit",
-                        "recent_refs",
+                        "story_position",
                         "opaque",
                     )
                 },
@@ -686,8 +847,8 @@ class AdvisorRun:
                 provider,
                 provider_messages(provider, compiled["runtime_messages"], self.cfg),
                 self.base_definitions,
-                extra_body={"parallel_tool_calls": True},
-                on_fallback=self.web_fallback,
+                extra_body={"parallel_tool_calls": self.story["advisor_window"]["parallel_tool_calls"]},
+                on_fallback=lambda: self.web_fallback(provider),
             ):
                 if chunk is None:
                     text = ""
@@ -739,7 +900,7 @@ class AdvisorRun:
                     for key in (
                         "context_usage",
                         "context_limit",
-                        "recent_refs",
+                        "story_position",
                         "opaque",
                     )
                 },

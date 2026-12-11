@@ -14,6 +14,7 @@ import ContextMeter from './ContextMeter.vue';
 import ContextRows, { type ContextRow, type ContextRowGroup } from './ContextRows.vue';
 const props = defineProps<{
   sessionId: string;
+  imageAuthorization: string | null;
   /** Round of each story message in order; `H<n>` refs index into it. */
   storyRounds?: number[];
 }>();
@@ -24,59 +25,30 @@ const dialog = ref<HTMLDialogElement>(),
 onMounted(async () => {
   dialog.value?.showModal();
   try {
-    preview.value = await rawApi(`/sessions/${props.sessionId}/advisor/preview?reader=true`);
+    const query = props.imageAuthorization ? '&image_authorization=' + props.imageAuthorization : '';
+    preview.value = await rawApi(`/sessions/${props.sessionId}/advisor/preview?reader=true${query}`);
   } catch (e) {
     error.value = String(e);
   }
 });
 
-const referenceFields: Record<string, string> = {
-  name: '名称',
-  description: '描述',
-  personality: '性格',
-  scenario: '场景',
-  system_prompt: '系统提示',
-  post_history_instructions: '后置指令',
-  mes_example: '示例对话',
-};
-// Advisor messages carry no source field; the category follows the runtime
-// message type and the wrapper tag the backend writes (advisor/context.py).
-function classify(message: any, meta: any, tag: string, attrs: Record<string, string>) {
-  if (message._native_response) return { key: 'cloud', kind: 'cloud', label: '云端压缩状态' };
-  if (meta?.message_type === 'root_system') return { key: 'rules', kind: 'rules', label: '参谋规则' };
-  if (meta?.message_type === 'advisor_notice') return { key: 'notice', kind: 'turn', label: '旧咨询提示' };
-  if (tag === 'story_reference')
-    return {
-      key: 'card',
-      kind: 'character',
-      label: '角色卡资料',
-      title: referenceFields[attrs.field] || attrs.field,
-    };
-  if (tag === 'user_character') return { key: 'persona', kind: 'persona', label: '用户角色' };
-  if (tag === 'lorebook')
-    return meta?.runtime_phase === 'body'
-      ? { key: 'lore_story', kind: 'lore', label: '剧情锚定世界书', anchored: true }
-      : { key: 'lore_constant', kind: 'lore', label: '常驻世界书' };
-  if (tag === 'turn_preference') return { key: 'preference', kind: 'session', label: '本轮偏好' };
-  if (tag === 'handoff')
-    return {
-      key: 'handoff',
-      kind: 'memory',
-      label: '交接笔记',
-      title: attrs.stale === 'True' ? '需核对' : '',
-    };
-  if (tag === 'story_memory') return { key: 'memory', kind: 'memory', label: '故事记忆' };
-  if (tag === 'consultation_summary') return { key: 'summary', kind: 'memory', label: '旧咨询摘要' };
-  if (tag === 'story_history') {
-    const round = props.storyRounds?.[Number(attrs.ref?.slice(1)) - 1];
+function classify(message: any, meta: any, tag: string) {
+  if (meta?.story_label) {
+    const position = meta.story_ref;
+    const round = position ? props.storyRounds?.[Number(position.slice(1)) - 1] : undefined;
     return {
       key: 'history',
       kind: 'history',
-      label: '剧情原文',
-      title: `${attrs.ref} · ${attrs.role === 'user' ? '用户' : '角色'}`,
-      round: round == null ? '' : round ? `第 ${round} 轮` : '开场',
+      label: '已提交剧情窗口',
+      title: [position, meta.story_label].filter(Boolean).join(' · '),
+      round: round == null ? undefined : round ? `第 ${round} 轮` : '开场',
     };
   }
+  if (message._native_response?.items?.some((item: any) => item.type === 'compaction'))
+    return { key: 'cloud', kind: 'cloud', label: '云端压缩状态' };
+  if (meta?.message_type === 'root_system') return { key: 'rules', kind: 'rules', label: '参谋规则' };
+  if (meta?.message_type === 'advisor_summary' || tag === 'consultation_summary')
+    return { key: 'summary', kind: 'memory', label: '旧咨询摘要' };
   if (message.role === 'tool')
     return { key: 'consult', kind: 'session', label: '咨询记录', title: '工具返回' };
   if (message.role === 'assistant')
@@ -99,7 +71,7 @@ const categorized = computed(() =>
       index,
       excerpt,
       local: preview.value.rows[index],
-      category: classify(message, preview.value.rows[index], excerpt.tag, excerpt.attrs),
+      category: classify(message, preview.value.rows[index], excerpt.tag),
     };
   }),
 );
@@ -109,16 +81,15 @@ const groups = computed<ContextRowGroup[]>(() => {
   categorized.value.forEach(({ message, index, excerpt, local, category }) => {
     const row: ContextRow = {
       key: index,
-      round: category.round,
       title: category.title,
+      round: category.round,
       tag: excerpt.tag,
-      excerpt: message._native_response ? '加密内容由服务端解释' : excerpt.text,
+      excerpt: category.key === 'cloud' ? '加密内容由服务端解释' : excerpt.text,
       role: message.role,
       position: index,
       tokens: localTokensLabel(local),
-      content: message._native_response
-        ? '云端压缩状态（加密内容由服务端解释）'
-        : contextMessageContent(message),
+      content:
+        category.key === 'cloud' ? '云端压缩状态（加密内容由服务端解释）' : contextMessageContent(message),
     };
     let group = result.at(-1);
     if (group?.id.startsWith(`${category.key}:`)) group.rows.push(row);
@@ -127,7 +98,6 @@ const groups = computed<ContextRowGroup[]>(() => {
         id: `${category.key}:${result.length}`,
         kind: category.kind,
         label: category.label,
-        anchored: category.anchored,
         rows: [row],
       };
       result.push(group);
@@ -163,6 +133,26 @@ const footnote = computed(() => {
   const p = preview.value;
   return [
     '下次咨询的背景预览，不含尚未发送的问题；运行中的咨询使用开始时冻结的剧情。',
+    p.inheritance.after_question
+      ? '此接入在首个咨询问题之后设置参谋指令。'
+      : p.inheritance.mid_system
+        ? '参谋指令在剧情窗口之后生效。'
+        : '本次使用起始参谋系统指令，剧情中的指令和咨询摘要作为历史资料。',
+    p.inheritance.inline_tools
+      ? '沿用剧情顶层函数表，在咨询中追加工具。'
+      : '此接入使用独立的顶层参谋工具表，剧情缓存复用受限。',
+    p.inheritance.hosted_search && p.inheritance.inline_tools
+      ? '已授权的托管搜索另列在顶层工具中，也会影响前缀。'
+      : '',
+    p.inheritance.adjusted
+      ? `接入的位置规则要求将 ${p.inheritance.adjusted} 条历史系统消息作为剧情资料发送。`
+      : '',
+    p.inheritance.cloud_originals ? '剧情云端压缩对应的已提交交流以原文带入。' : '',
+    p.inheritance.story_connection_missing
+      ? '此设备缺少原剧情提供商，本次回放已提交的本地记录。'
+      : p.inheritance.same_origin
+        ? ''
+        : '本次使用独立缓存来源。',
     contextUsageDetails(p, { rows: false }),
     localEstimateNote(p.local_estimate),
     p.opaque ? '包含参谋 agent 独立的云端压缩状态；压缩后的占用等待新实测。' : '',
@@ -198,7 +188,7 @@ const footnote = computed(() => {
             :sources="sources"
             :sources-label="localEstimateLabel(preview.local_estimate)"
             :stats="[
-              { label: '剧情原文', value: `${preview.recent_refs.length} 条` },
+              { label: '剧情原文', value: `${preview.story_message_count} 条` },
               { label: '内容块', value: String(preview.messages.length) },
               { label: '可用工具', value: String(preview.tools.length) },
               ...contextUsageRows(preview),
@@ -206,6 +196,16 @@ const footnote = computed(() => {
             :footnote="footnote"
           />
           <ContextRows :groups="groups" />
+          <details v-if="preview.tool_placement" class="context-diagnostics">
+            <summary>工具声明位置</summary>
+            <p>顶层 · {{ preview.tool_placement.top_level.join('、') }}</p>
+            <p v-if="preview.tool_placement.added.length">
+              咨询中增补 · {{ preview.tool_placement.added.join('、') }}
+            </p>
+            <p v-if="preview.tool_placement.removed.length">
+              咨询中撤下 · {{ preview.tool_placement.removed.join('、') }}
+            </p>
+          </details>
           <details class="context-diagnostics">
             <summary>
               可用工具 <small>{{ preview.tools.length }} 个</small>

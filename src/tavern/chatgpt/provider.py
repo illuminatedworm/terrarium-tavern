@@ -14,7 +14,7 @@ from tavern.core.usage import observed_usage
 from tavern.scripting.model_stream import StreamState
 from tavern.scripting.model_transport import ModelTransport
 from tavern.scripting.native_response import prepare_messages
-from tavern.scripting.protocols import definitions, response_input, response_tools
+from tavern.scripting.protocols import advisor_base_tools, definitions, response_input, response_tools
 from tavern.scripting.reasoning import openai_levels
 from tavern.scripting.request_context import response_origin
 from tavern.scripting.sse import stream_events
@@ -108,7 +108,7 @@ class ChatGPTProvider(ModelTransport):
             body["context_management"] = [{"type": "compaction", "compact_threshold": threshold}]
         # Subscription cache controls stay server-managed; API keys use their visible cache settings.
         if self.subscription and self.request_context:
-            body["prompt_cache_key"] = self.request_context.session_id
+            body["prompt_cache_key"] = self.request_context.cache_key or self.request_context.session_id
         extra = kwargs.get("extra_body") or {}
         choice = extra.get("tool_choice", "auto")
         self._cloud_search = bool(
@@ -147,7 +147,11 @@ class ChatGPTProvider(ModelTransport):
             else set()
         )
         if selected:
-            functions = response_tools(selected)
+            functions = response_tools(
+                advisor_base_tools(messages, selected)
+                if getattr(self, "operation_purpose", None) == "advisor"
+                else selected
+            )
             if not self.subscription:
                 for function in functions:
                     # Omission means Python defaults for our tools, not null.

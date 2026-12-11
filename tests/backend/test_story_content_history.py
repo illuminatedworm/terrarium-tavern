@@ -106,6 +106,20 @@ def test_old_bulk_exchanges_cannot_reach_compiled_model_requests(story):
     )
     assert "PRIVATE_CARD_SOURCE" not in json.dumps(result["messages"])
     assert not any(m.get("tool_calls") or m["role"] == "tool" for m in result["messages"])
+    settings.context_strategy = "openai_compact"
+    inherited = compile_window(
+        document,
+        session,
+        session["messages"],
+        snapshot,
+        "",
+        settings,
+        tool_definitions(session),
+        trace=trace,
+        committed_only=True,
+    )
+    assert "PRIVATE_CARD_SOURCE" not in json.dumps(inherited["messages"])
+    assert not any(m.get("tool_calls") or m["role"] == "tool" for m in inherited["messages"])
     assert trace == original
 
 

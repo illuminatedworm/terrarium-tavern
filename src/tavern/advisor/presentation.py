@@ -3,6 +3,7 @@
 import json
 
 from tavern.core.errors import NotFound
+from tavern.core.message_adapter import type_definition
 
 
 def public_trace(trace):
@@ -39,6 +40,14 @@ def preview_view(preview):
     preview["rows"] = [
         {
             **{key: meta.get(key) for key in ("message_type", "runtime_phase")},
+            **(
+                {
+                    "story_label": type_definition(meta["message_type"]).label,
+                    "story_ref": meta.get("story_ref"),
+                }
+                if meta.get("_advisor_projected")
+                else {}
+            ),
             **{key: row[key] for key in ("local_tokens", "local_excluded")},
         }
         for row, meta in zip(preview.pop("trace"), preview.pop("runtime_trace"), strict=True)

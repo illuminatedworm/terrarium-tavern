@@ -93,7 +93,7 @@ export interface PromptChoices {
   options: [PromptChoice, PromptChoice, PromptChoice, PromptChoice];
 }
 export interface SettingsDocument {
-  version: 27;
+  version: 28;
   story: SettingsObject & {
     system_prompt: PromptChoices;
     novel_research: NovelConfig;
@@ -117,7 +117,7 @@ export interface SettingsDocument {
       model: ModelProfile;
       official_model: ModelProfile | null;
       system_prompt: PromptChoices;
-      recent_exchanges: number;
+      model_sources: Record<'standard' | 'chatgpt', 'story' | 'independent'>;
       keep_recent: number;
       auto_compact: boolean;
       context_strategy: 'local' | 'openai_compact';

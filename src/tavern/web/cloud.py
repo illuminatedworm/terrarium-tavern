@@ -130,4 +130,6 @@ class WebSession:
                 )
                 yield None  # Reset only this request's uncommitted text.
                 if on_fallback:
-                    on_fallback()
+                    replacement = on_fallback()
+                    if replacement is not None:
+                        messages = replacement

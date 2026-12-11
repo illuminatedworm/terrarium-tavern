@@ -19,7 +19,14 @@ from tavern.storage.request_debug import RequestDebugLog
 from tests.browser.select_menu import choose_menu, choose_model, menu_option, menu_popup
 
 
-async def main(*, misc_only=False, connections_only=False, models_only=False, official_api_only=False):
+async def main(
+    *,
+    misc_only=False,
+    connections_only=False,
+    models_only=False,
+    official_api_only=False,
+    connection_roles=("story", "author", "advisor"),
+):
     output = Path(".cache/settings-redesign")
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tavern-settings-browser-") as root:
@@ -107,7 +114,7 @@ const proxy = { target, changeOrigin: true,
 // Avoid waiting for the whole lazy Vue source graph during the fixture's first request.
 const include = [...Object.keys(JSON.parse(readFileSync('package.json', 'utf8')).dependencies),
   'lodash/isPlainObject', 'lodash/toPath', 'lodash/unescape'];
-const server = await createServer({ logLevel: 'silent', optimizeDeps: { noDiscovery: true, include }, server: {
+const server = await createServer({ logLevel: 'silent', optimizeDeps: { noDiscovery: true, holdUntilCrawlEnd: false, include }, server: {
   host: '127.0.0.1', port: 0, proxy: { '/api': proxy, '/static': proxy } } });
 await server.listen();
 console.log('http://127.0.0.1:' + server.httpServer.address().port);
@@ -155,7 +162,9 @@ console.log('http://127.0.0.1:' + server.httpServer.address().port);
                     page.on("requestfinished", lambda request: pending_requests.discard(request.url))
                     page.on("requestfailed", lambda request: pending_requests.discard(request.url))
                     page.on("pageerror", lambda error: errors.append(str(error)))
-                    await page.goto(frontend, timeout=60000 if official_api_only else 30000)
+                    await page.goto(
+                        frontend, timeout=60000 if official_api_only or connections_only else 30000
+                    )
                     assert not errors, errors
                     await page.get_by_role("button", name="设置", exact=True).click()
                     dialog = page.get_by_role("dialog", name="设置", exact=True)
@@ -269,7 +278,14 @@ console.log('http://127.0.0.1:' + server.httpServer.address().port);
                             ("通用 制卡 agent", 0, "author"),
                             ("通用 参谋 agent", 0, "advisor"),
                         ]:
+                            if name not in connection_roles:
+                                continue
                             await select(label)
+                            if name == "advisor":
+                                await dialog.get_by_role(
+                                    "combobox", name="默认模型来源", exact=True
+                                ).select_option("independent")
+                                await saved()
                             profile = dialog.locator(".profile-editor").nth(index)
                             provider = profile.get_by_role("button", name="提供商", exact=True)
                             model = profile.get_by_role("button", name="模型名称", exact=True)
@@ -291,6 +307,10 @@ console.log('http://127.0.0.1:' + server.httpServer.address().port);
                             await expect(path).to_have_value(f"b/{name}/v2")
                             await expect(model).to_have_attribute("data-value", f"{name}-b")
                             await saved()
+                        if "story" not in connection_roles:
+                            assert not errors, errors
+                            print("Selected model connection settings persisted across provider switches.")
+                            return
                         await dialog.get_by_role("button", name="关闭", exact=True).click()
                         await page.evaluate('sid=>localStorage.setItem("tavern-session",sid)', session["id"])
                         await page.reload()

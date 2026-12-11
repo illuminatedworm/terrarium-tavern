@@ -33,7 +33,7 @@ from tavern.storage.worldbooks import read_defaults, write_defaults
 MAX_UPLOAD = 256 * 1024 * 1024
 MAX_UNPACKED = 512 * 1024 * 1024
 FORMAT = "terrarium-tavern-personal-data"
-PACKAGE_VERSION = 26
+PACKAGE_VERSION = 27
 JSON_FIELDS = {
     "worldbooks": {"book"},
     "cards": {"resources", "document", "report"},
@@ -500,6 +500,10 @@ def validate_package(store, package, blobs):
                 raise ValueError("开场白编辑状态无效")
             from tavern.advisor.transfer import validate_bundle as validate_advisor
 
+            if package["version"] < 27 and isinstance(bundle.get("advisor"), dict):
+                options = bundle["advisor"].get("options")
+                if isinstance(options, dict):
+                    options.pop("recent_exchanges", None)
             validate_advisor(bundle.get("advisor"), session.get("channel_origin"))
             from tavern.novel.transfer import validate_bundle as validate_novel
 

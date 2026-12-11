@@ -99,6 +99,18 @@ def response_input(messages, marker=None):
             if marker and message.get("_cache_breakpoint"):
                 content = mark_content(content, marker, "input_text")
             result.append({"role": message["role"], "content": content})
+        if changes := message.get("_advisor_tool_changes"):
+            if changes["add"]:
+                result.append(
+                    {
+                        "type": "additional_tools",
+                        "role": "developer",
+                        "tools": [
+                            {"type": "function", **f, "strict": f.get("strict", False)}
+                            for f in changes["add"]
+                        ],
+                    }
+                )
         for call in message.get("tool_calls", []):
             function = call["function"]
             result.append(
@@ -121,6 +133,13 @@ def definitions(tools):
 
 def response_tools(tools):
     return [{"type": "function", **tool.get("function", tool)} for tool in definitions(tools)]
+
+
+def advisor_base_tools(messages, tools):
+    for message in messages:
+        if changes := message.get("_advisor_tool_changes"):
+            return changes["base"]
+    return tools
 
 
 def native_messages(messages, api, marker=None):
@@ -195,6 +214,15 @@ def native_messages(messages, api, marker=None):
                             "input": json.loads(f["arguments"]),
                         }
                     )
+            if changes := message.get("_advisor_tool_changes"):
+                parts.extend(
+                    {"type": "tool_removal", "tool": {"type": "tool_reference", "name": name}}
+                    for name in changes["remove"]
+                )
+                parts.extend(
+                    {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": definition}}
+                    for definition in native_tools(changes["add"], api)
+                )
             if marker and message.get("_cache_breakpoint") and parts:
                 for part in reversed(parts):
                     if part.get("type") not in ("thinking", "redacted_thinking"):

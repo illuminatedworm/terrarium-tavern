@@ -8,8 +8,7 @@ from types import SimpleNamespace
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from tavern.advisor.context import recent_history
-from tavern.advisor.runtime import ConsultationRequest, OptionsRequest
+from tavern.advisor.runtime import ConsultationRequest
 from tavern.application.api import create_app
 from tavern.core.models import SessionCreate
 from tavern.novel.source import import_file
@@ -25,7 +24,7 @@ def setup(tmp_path):
     return app, store, session, app.state.advisor
 
 
-async def ask(advisor, sid, provider, text="现在应该怎么办？", resume=None):
+async def ask(advisor, sid, provider, text="现在应该怎么办？", resume=None, **options):
     advisor.provider_factory = lambda: provider
     run = advisor.submit(
         sid,
@@ -34,6 +33,7 @@ async def ask(advisor, sid, provider, text="现在应该怎么办？", resume=No
             expected_revision=advisor.data.get(sid)["revision"],
             operation_id=uid(),
             resume_run_id=resume,
+            **options,
         ),
     )
     await advisor.tasks[run["id"]]
@@ -198,8 +198,6 @@ async def test_history_spans_return_complete_messages_and_enforce_the_shared_lim
 
 
 async def test_story_reads_validate_versions_without_mutating_the_snapshot():
-    from tavern.advisor.config import AdvisorConfig
-    from tavern.advisor.context import background
     from tavern.advisor.tools import AdvisorTools, ContextRead
     from tavern.story.state import new_state
 
@@ -217,13 +215,10 @@ async def test_story_reads_validate_versions_without_mutating_the_snapshot():
     state = story["snapshot"]["story"]
     state["handoff"]["current"] = [{"text": "旧交接完整保留", "kind": "fact", "refs": []}]
     saved = copy.deepcopy(story["snapshot"])
-    assert "旧交接完整保留" in str(background(story, AdvisorConfig()))
     assert "旧交接完整保留" in (await tools.dispatch("read_story_context", args))["content"]
     assert story["snapshot"] == saved
 
     state.update(version=1, handoff={"text": "旧格式", "revision": 0, "stale": False})
-    with pytest.raises(ValueError, match="格式版本 1 不受支持"):
-        background(story, AdvisorConfig())
     with pytest.raises(ValueError, match="格式版本 1 不受支持"):
         await tools.dispatch("read_story_context", args)
 
@@ -354,30 +349,216 @@ async def test_runtime_denies_unlisted_writes(tmp_path):
     assert store.session(session["id"])["snapshot"] == session["snapshot"]
 
 
-def test_recent_range_zero_and_complete_exchanges(tmp_path):
+async def test_consultation_inherits_committed_prefix_then_rebases_on_new_story(tmp_path):
+    from tavern.advisor.context import runtime_config
+    from tavern.core.message_adapter import adapt_messages
+    from tavern.scripting.model_transport import ModelTransport
+    from tavern.scripting.protocols import response_input
+    from tests.backend.test_story import Model, runtime, turn
+
+    _, store, current, advisor = setup(tmp_path)
+    settings = store.settings_document()
+    settings.story.model.model = "gpt-5.4"
+    settings.story.model.api_mode = "responses"
+    settings.story.tools.auto_retrieval = False
+    store.save_settings(settings)
+    sid = current["id"]
+    # A real document handle and literal story prose can share the same spelling.
+    with store.connection() as db:
+        db.execute(
+            "UPDATE messages SET snapshot=json_set(snapshot,'$.state.identity',?) WHERE id=?",
+            (uid(), current["head"]),
+        )
+    service = runtime(store)
+    cfg, _ = runtime_config(store, current, {})
+    transport = ModelTransport(cfg, "fixture")
+    transport.operation_purpose = "advisor"
+    try:
+        story_model = Model("第一段正文")
+        result, current = await turn(service, current, story_model)
+        assert result["status"] == "committed", result["error"]
+        preview = advisor.preview(sid)
+        adapted, _, _ = adapt_messages(preview["runtime_messages"], cfg)
+        body = transport._body(adapted, preview["tools"], False, None, {}, {})
+        main_input = response_input(story_model.requests[0]["messages"])
+        assert body["input"][: len(main_input)] == main_input
+        assert "submit_story" in {f["name"] for f in body["tools"]}
+        additions = next(i for i in body["input"] if i.get("type") == "additional_tools")
+        assert "offer_inputs" in {f["name"] for f in additions["tools"]}
+        assert (await ask(advisor, sid, ToolLLM([]), "第一次旁问"))["status"] == "completed"
+        next_model = Model("Second committed reply @D1.")
+        result, current = await turn(service, current, next_model)
+        assert result["status"] == "committed" and "第一次旁问" not in dump(next_model.requests)
+        assert "@D1" in current["snapshot"]["story"]["model_references"]
+        consulting = ToolLLM([])
+        assert (await ask(advisor, sid, consulting, "再看现在"))["status"] == "completed"
+        sent = dump(consulting.call_log[-1])
+        assert (
+            sent.index("Second committed reply @D1.")
+            < sent.index("截至 H3")
+            < sent.index("第一次旁问")
+            < sent.index("截至 H5")
+            < sent.index("再看现在")
+        )
+    finally:
+        await transport.close()
+        await service.close()
+
+
+@pytest.mark.parametrize("native_inline", [True, False])
+async def test_advisor_sends_authorized_tools_at_supported_anthropic_boundary(tmp_path, native_inline):
+    import httpx
+
+    from tavern.advisor.context import runtime_config
+    from tavern.scripting.model_transport import ModelTransport
+
     _, store, session, advisor = setup(tmp_path)
-    assert recent_history(session["messages"], 0) == []
-    synthetic = [{"role": "assistant", "raw": "开场"}]
-    for i in range(5):
-        synthetic += [{"role": "user", "raw": f"问{i}"}, {"role": "assistant", "raw": f"答{i}"}]
-    assert [m["raw"] for m in recent_history(synthetic, 3)] == ["问2", "答2", "问3", "答3", "问4", "答4"]
-    advisor.options(session["id"], OptionsRequest(expected_revision=0, recent_exchanges=0))
-    assert not advisor.preview(session["id"])["recent_refs"]
-    assert advisor.public(session["id"])["effective"]["range_source"] == "story"
-    revision = advisor.data.get(session["id"])["revision"]
-    advisor.options(session["id"], OptionsRequest(expected_revision=revision, recent_exchanges=None))
-    assert advisor.public(session["id"])["effective"]["recent_exchanges"] == 6
+    settings = store.settings_document()
+    settings.shared.providers[0].base_url = (
+        "https://api.anthropic.com" if native_inline else "https://relay.example"
+    )
+    settings.story.model.api_mode = "anthropic"
+    settings.story.model.model = "claude-opus-4-8"
+    settings.shared.model_request_mode = "non_stream"
+    store.save_settings(settings)
+    cfg, _ = runtime_config(store, session, {})
+    requests = []
+
+    def respond(request):
+        requests.append((request.headers, json.loads(request.content)))
+        return httpx.Response(
+            200,
+            json={
+                "role": "assistant",
+                "content": [{"type": "text", "text": "本次咨询回答"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1400, "output_tokens": 8},
+            },
+        )
+
+    provider = ModelTransport(
+        cfg, "fixture", http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    )
+    result = await ask(advisor, session["id"], provider, "此时的剧情依据")
+    assert result["status"] == "completed", result
+    headers, body = requests[0]
+    offered = {f["name"] for f in body["tools"]}
+    if native_inline:
+        assert headers["anthropic-beta"] == "inline-tools-2026-09-15"
+        assert "submit_story" in offered and "offer_inputs" not in offered
+        assert body["messages"][-2]["role"] == "user"
+        assert "此时的剧情依据" in dump(body["messages"][-2])
+        boundary = body["messages"][-1]
+        assert boundary["role"] == "system"
+        assert "offer_inputs" in {
+            b["tool"]["definition"]["name"] for b in boundary["content"] if b["type"] == "tool_addition"
+        }
+        assert "submit_story" in {
+            b["tool"]["name"] for b in boundary["content"] if b["type"] == "tool_removal"
+        }
+    else:
+        assert "anthropic-beta" not in headers
+        assert "offer_inputs" in offered and "submit_story" not in offered
+        assert "参谋 agent" in dump(body["system"])
+        assert all(m["role"] in {"user", "assistant"} for m in body["messages"])
 
 
 async def test_long_source_reaches_final_request_without_ids(tmp_path):
-    _, store, session, advisor = setup(tmp_path)
+    from tests.backend.test_lore_removal import seed
+
+    app = create_app(tmp_path)
+    store, advisor = app.state.store, app.state.advisor
+    session = seed(store)
     text = "世界资料" * 10000 + "尾部必须完整"
+    snapshot = session["snapshot"]
+    frozen = "开场时的世界书" * 80 + "注入时的结尾"
+    snapshot["lore_injections"][0]["content"] = frozen
     with store.connection() as db:
-        db.execute("UPDATE messages SET raw=?,model=? WHERE id=?", (text, text, session["head"]))
-    provider = ToolLLM([("read_history", {"ref": "H1"})])
+        db.execute(
+            "UPDATE messages SET raw=?,model=?,snapshot=? WHERE id=?",
+            (text, text, dump(snapshot), session["head"]),
+        )
+    provider = ToolLLM([("read_history", {"ref": "H1"}), ("read_lore_full", {"refs": ["L1"]})])
     result = await ask(advisor, session["id"], provider)
     assert result["status"] == "completed", result
     assert text in dump(provider.call_log[-1])
+    assert "注入时的结尾" not in dump(provider.call_log[0])
+    assert json.loads(provider.call_log[-1][-1]["content"])["entries"] == [{"ref": "L1", "text": frozen}]
+    sid = session["id"]
+    store.remove_lore_injection(sid, session["head"], "e", session["revision"])
+    audit = advisor.public(sid)["exchanges"][0]
+    assert audit["stale"] and frozen in dump(audit["trace"])
+    assert "注入时的结尾" not in dump(advisor.preview(sid)["messages"])
+    followup = ToolLLM([])
+    assert (await ask(advisor, sid, followup))["status"] == "completed"
+    assert "注入时的结尾" not in dump(followup.call_log)
+    assert not advisor.public(sid, reader=True)["exchanges"][-1]["stale"]
+
+
+async def test_image_replay_requires_a_grant_for_the_actual_consultation_recipient(tmp_path):
+    import base64
+    from uuid import UUID
+
+    from PIL import Image
+
+    from tavern.media.storage import add_asset
+    from tavern.search.retrieval_config import ModelProfile, Provider
+    from tests.backend.test_story import Model, runtime, turn
+    from tests.backend.test_story_tools import media_story
+
+    _, store, session, advisor = setup(tmp_path)
+    session = media_story(store, session)
+    sid = session["id"]
+    settings = store.settings_document()
+    settings.shared.providers.append(Provider(id="original", name="原剧情"))
+    settings.story.tools.auto_retrieval = False
+    store.save_settings(settings)
+    picture = io.BytesIO()
+    Image.new("RGB", (2, 2), "blue").save(picture, format="PNG")
+    data = picture.getvalue()
+    url = "data:image/png;base64," + base64.b64encode(data).decode()
+    with store.connection() as db:
+        db.execute(
+            "UPDATE sessions SET model_selection=? WHERE id=?",
+            (dump({"provider_id": "original", "model": "story"}), sid),
+        )
+        add_asset(store, db, sid, data=data, kind="image", mime="image/png", name="参考图", selected=True)
+    service = runtime(store)
+    try:
+        narrative = Model(("view_image", {"ref": "I1"}), "查看了图片。")
+        run, _ = await turn(service, store.session(sid), narrative)
+        assert run["status"] == "committed", run["error"]
+        same = ToolLLM([])
+        assert (await ask(advisor, sid, same))["status"] == "completed"
+        assert url in dump(same.call_log)
+        assert same.request_context.cache_key == str(UUID(sid))
+        assert same.request_context.session_id != same.request_context.cache_key
+        settings.shared.providers.pop()
+        settings.shared.advisor.model_sources.standard = "independent"
+        settings.shared.advisor.model = ModelProfile(provider_id="default", model="独立模型")
+        store.save_settings(settings)
+        reader = store.session(sid, view="reader")
+        assert reader["story_connection_missing"] and reader["model_selection"]["provider_id"] == "original"
+        with pytest.raises(ValueError, match="不存在的提供商"):
+            store.session_settings(reader)
+        offer = advisor.preview(sid, stats_only=True)["image_share"]
+        assert offer["count"] == 1
+        other = ToolLLM([])
+        assert (await ask(advisor, sid, other))["status"] == "completed"
+        assert url not in dump(other.call_log) and "I1" in dump(other.call_log)
+        offer = advisor.preview(sid, stats_only=True)["image_share"]
+        approved = ToolLLM([])
+        assert (await ask(advisor, sid, approved, image_authorization=offer["token"]))[
+            "status"
+        ] == "completed"
+        assert url in dump(approved.call_log)
+        offer = advisor.preview(sid, stats_only=True)["image_share"]
+        settings.shared.advisor.model.model = "另一接收模型"
+        store.save_settings(settings)
+        with pytest.raises(ValueError, match="图片或参谋模型已变更"):
+            await ask(advisor, sid, ToolLLM([]), image_authorization=offer["token"])
+    finally:
+        await service.close()
 
 
 async def test_branch_and_delete_lifecycle(tmp_path):
@@ -398,7 +579,7 @@ async def test_api_exposes_readonly_preview_and_settings(tmp_path):
         response = await client.get(f"/api/sessions/{session['id']}/advisor")
         assert response.status_code == 200
         result = (await client.get("/api/settings")).json()
-        assert result["shared"]["advisor"]["recent_exchanges"] == 6
+        assert response.json()["effective"]["model_source"] == "story"
         assert any(p["path"] == "advisor.system_prompt" for p in result["prompt_definitions"])
         assert (await client.get(f"/api/sessions/{session['id']}/advisor/preview")).status_code == 200
     assert advisor.data.get(session["id"])["revision"] == 0

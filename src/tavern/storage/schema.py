@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 
 
 # Persistent database format; bump together with docs/guides/maintenance.md.
-SCHEMA_VERSION = 40
-SETTINGS_VERSIONS = range(2, 28)
+SCHEMA_VERSION = 43
+SETTINGS_VERSIONS = range(2, 29)
 # Columns added to sessions after schema 1, in introduction order. Missing ones are
 # appended on open; fresh databases get the original CREATE TABLE plus these.
 SESSION_COLUMNS = {
@@ -126,6 +126,39 @@ def initialize_database(store: "Store") -> None:
             _initialize_story_tables(db)
             if previous_schema is not None:
                 _migrate_data(db, previous_schema)
+                if previous_schema < 43:
+                    from tavern.storage.legacy_advisor import (
+                        preserve_legacy_consultations,
+                        upgrade_advisor_reads,
+                    )
+
+                    preserve_legacy_consultations(
+                        db, store.root, migrated[0] if previous_schema < 41 and migrated else None
+                    )
+                    if previous_schema < 41:
+                        db.execute("""UPDATE advisor_conversations SET options=json_remove(options,'$.recent_exchanges')
+                            WHERE json_type(options,'$.recent_exchanges') IS NOT NULL""")
+                    else:
+                        upgrade_advisor_reads(db)
+                if previous_schema < 41 and migrated:
+                    # Only the bundled default changed. A stopped run still verifies
+                    # its old full identity (account, model and settings) on resume.
+                    from tavern.advisor.config import SYSTEM
+                    from tavern.core.cache_policy import fingerprint
+                    from tavern.core.settings import LEGACY_ADVISOR_PROMPT_HASHES, PromptChoices
+
+                    old = json.loads(migrated[0]).get("shared", {}).get("advisor", {}).get("system_prompt")
+                    if isinstance(old, dict):
+                        old = PromptChoices.model_validate(old).current
+                    if (
+                        old
+                        and fingerprint(old) in LEGACY_ADVISOR_PROMPT_HASHES
+                        and settings.shared.advisor.system_prompt.current == SYSTEM
+                    ):
+                        db.execute(
+                            "UPDATE advisor_runs SET progress=json_set(progress,'$.previous_default_prompt',?) WHERE progress IS NOT NULL",
+                            (old,),
+                        )
             db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version',?)", (str(SCHEMA_VERSION),))
     store.initialize_message_adapters()
 
@@ -311,3 +344,9 @@ def _migrate_data(db: sqlite3.Connection, previous_schema: int) -> None:
                     "UPDATE sessions SET disabled_tools=? WHERE id=?",
                     (json.dumps([*disabled, "present_ui"], ensure_ascii=False), row["id"]),
                 )
+
+    if previous_schema < 41:
+        add_columns(db, "advisor_runs", {"frozen_story": "TEXT"})
+        db.execute("""UPDATE advisor_runs SET frozen_story=json_extract(progress,'$.story'),
+            progress=json_set(json_remove(progress,'$.story'),'$.story_revision',json_extract(progress,'$.story.revision'))
+            WHERE progress IS NOT NULL AND frozen_story IS NULL""")

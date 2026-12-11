@@ -120,6 +120,20 @@ class LoreReplay:
     trace: Sequence[dict]
     removed_signature: str = ""
 
+    def tool_messages(self, visible, window, *, compact):
+        # SQL groups trace rows by message ID. Re-admissions must be read in branch order.
+        by_owner = {m["id"]: [] for m in visible}
+        for item in self.trace:
+            message = item["message"]
+            if (
+                item["message_id"] in by_owner
+                and (compact or window.get("replay_history") or item["window_id"] == window["id"])
+                and message["role"] == "tool"
+                and message.get("lore_ids")
+            ):
+                by_owner[item["message_id"]].append(message)
+        yield from chain.from_iterable(by_owner.values())
+
     @classmethod
     def for_branch(cls, history, snapshot, trace: Sequence[dict]) -> "LoreReplay":
         by_owner, read_calls = {}, {}

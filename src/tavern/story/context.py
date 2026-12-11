@@ -39,11 +39,15 @@ from tavern.story.state import story_state
 
 def load_trace(store, sid, history):
     with store.connection() as db:
-        rows = db.execute(
-            "SELECT * FROM story_trace WHERE session=? AND message_id IN (SELECT value FROM json_each(?)) "
-            "ORDER BY message_id,seq",
-            (sid, json.dumps([m["id"] for m in history])),
-        ).fetchall()
+        return branch_trace(db, sid, history)
+
+
+def branch_trace(db, sid, history):
+    rows = db.execute(
+        "SELECT * FROM story_trace WHERE session=? AND message_id IN (SELECT value FROM json_each(?)) "
+        "ORDER BY message_id,seq",
+        (sid, json.dumps([m["id"] for m in history])),
+    ).fetchall()
     result = []
     for row in rows:
         message = json.loads(row["payload"])
@@ -87,6 +91,7 @@ def compile_window(
     model_view=None,
     lore_replay: LoreReplay | None = None,
     stats_only=False,
+    committed_only=False,
 ):
     state = story_state(snapshot)
     from tavern.core.kemini import TURN_SOURCES, prefix_frames, turn_frames
@@ -245,12 +250,9 @@ def compile_window(
             else message
             for message in records
         ]
-    if complete_source:
-        from tavern.scripting.native_response import portable
-
-        records = [portable(message) for message in records]
-    else:
-        records, _ = content_history(records)
+    # Replaying originals for compact, conversion or a consultation must also
+    # retire broad card reads and their paired results before any projection.
+    records, _ = content_history(records, portable_all=complete_source)
     by_owner, continuation = {}, []
     for message in records:
         owner = message.pop("_content_owner")
@@ -545,6 +547,19 @@ def compile_window(
                 + "\n</tavern_memory>",
                 value=current,
             )
+    if committed_only:
+        # The side conversation branches after complete exchanges. Include current
+        # committed memory updates, never the next turn's input or runtime orders.
+        end = fixed_count + completed_offset
+        rows = items[:end] + [
+            row
+            for row in items[end:]
+            if row.get("source") in {"post", "plot", "handoff", "handoff_chapters", "note_list"}
+        ]
+        for row in rows[fixed_count:]:
+            row["runtime_phase"] = "body"
+        adapted, _, _ = adapt_messages(runtime_messages(rows), settings, managed=True)
+        return prepare_context({"trace": adapted, "messages": adapted}, session, history, snapshot, settings)
     available = settings.context_tokens
     allowed_fields = {
         "_media_image_refs",

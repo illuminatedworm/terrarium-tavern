@@ -20,7 +20,7 @@ def initialize(store):
                 id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 operation TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL,
                 response TEXT NOT NULL DEFAULT '', error TEXT, created REAL NOT NULL,
-                progress TEXT, UNIQUE(session,operation));
+                progress TEXT, frozen_story TEXT, UNIQUE(session,operation));
             CREATE TABLE IF NOT EXISTS advisor_exchanges(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -119,7 +119,8 @@ class AdvisorStore:
     @staticmethod
     def story_head(db, sid):
         row = db.execute(
-            "SELECT id,head,channel_origin,revision,opening_locked FROM sessions WHERE id=?", (sid,)
+            "SELECT id,head,channel_origin,revision,opening_locked,model_selection,kemini,context_strategy FROM sessions WHERE id=?",
+            (sid,),
         ).fetchone()
         if row is None:
             raise NotFound("故事不存在")
@@ -129,12 +130,15 @@ class AdvisorStore:
     def frozen_story(db, sid):
         row = db.execute(
             """SELECT id,revision,head,channel_origin,persona,persona_data,turn_preference,plot_enabled,
-                context_strategy,title,empty_window_id FROM sessions WHERE id=?""",
+                context_strategy,title,empty_window_id,model_selection,kemini,unicode_story,disabled_tools,
+                media_config,cache_breakpoint_auto,cache_breakpoint_message,cache_breakpoint_follow FROM sessions WHERE id=?""",
             (sid,),
         ).fetchone()
         if row is None:
             raise NotFound("故事不存在")
         story = dict(row)
+        for field in ("model_selection", "disabled_tools", "media_config", "cache_breakpoint_follow"):
+            story[field] = json.loads(story[field])
         empty_window = story.pop("empty_window_id")
         story["persona_data"] = json.loads(story["persona_data"])
         story["plot_enabled"] = bool(story["plot_enabled"])
@@ -161,16 +165,20 @@ class AdvisorStore:
 
         if not ids:
             return {}
-        # The hash uses only model text, state and content, and only sources
-        # still on this branch can validate a persisted consultation.
+        # Extract only tombstone IDs here. Pulling every historical frozen lore
+        # body into the reader would be expensive on a long branch.
         rows = db.execute(
             BRANCH_MESSAGES
             + """SELECT m.id,m.model,
+                CASE WHEN instr(m.snapshot,'"manually_removed"') THEN
+                  (SELECT json_group_array(json_extract(value,'$.id')) FROM json_each(m.snapshot,'$.lore_injections')
+                   WHERE json_extract(value,'$.manually_removed') AND json_extract(value,'$.anchor_id')=m.id)
+                ELSE '[]' END AS removed,
                 (SELECT json_group_object(key,value) FROM json_each(m.snapshot) WHERE key IN ('state','content')) AS snapshot
                 FROM branch b JOIN messages m ON m.id=b.id WHERE b.id IN (SELECT value FROM json_each(?))""",
             (sid, head, sid, dump(list(ids))),
         )
-        return {r["id"]: source_hash(dict(r)) for r in rows}
+        return {r["id"]: source_hash(dict(r), json.loads(r["removed"])) for r in rows}
 
     @staticmethod
     def ensure(db, sid, expected=None):
@@ -213,7 +221,7 @@ class AdvisorStore:
         if private:
             columns = "*"
         elif reader:
-            columns = """id,status,error,progress IS NOT NULL AS resumable,json_extract(progress,'$.story.revision') AS story_revision,
+            columns = """id,status,error,progress IS NOT NULL AS resumable,json_extract(progress,'$.story_revision') AS story_revision,
                 CASE WHEN status IN ('queued','running') OR progress IS NOT NULL THEN request ELSE '{}' END AS request"""
         else:
             columns = (
@@ -229,7 +237,10 @@ class AdvisorStore:
             and result["status"] in ("error", "cancelled")
         )
         if private:
+            frozen = result.pop("frozen_story")
             result["progress"] = json.loads(result["progress"]) if result["progress"] else None
+            if result["progress"] is not None:
+                result["progress"]["story"] = json.loads(frozen)
         return result
 
     def event(self, rid, kind, payload):
@@ -280,7 +291,7 @@ class AdvisorStore:
             ).fetchone():
                 raise Conflict("请先停止参谋 agent")
             db.execute(
-                "UPDATE advisor_runs SET progress=NULL,status='discarded',error=NULL WHERE session=? AND progress IS NOT NULL",
+                "UPDATE advisor_runs SET progress=NULL,frozen_story=NULL,status='discarded',error=NULL WHERE session=? AND progress IS NOT NULL",
                 (sid,),
             )
             db.execute("UPDATE advisor_conversations SET revision=revision+1 WHERE session=?", (sid,))
@@ -296,6 +307,7 @@ class AdvisorStore:
                 raise Conflict("请先停止参谋 agent，再清空对话")
             db.execute("DELETE FROM advisor_exchanges WHERE session=?", (sid,))
             db.execute("DELETE FROM advisor_runs WHERE session=?", (sid,))
+            db.execute("DELETE FROM sent_cache_breakpoints WHERE owner=? AND scope='advisor'", (sid,))
             db.execute("DELETE FROM context_token_samples WHERE owner=?", ("advisor:" + sid,))
             # Keep the row and advance its revision to reject stale tabs and requests.
             db.execute(

@@ -19,6 +19,12 @@ const profile = computed(() =>
   channel.value === 'chatgpt' ? props.value.official_model : props.value.model,
 );
 const providers = computed(() => channelProviders(props.providers, channel.value));
+const source = computed({
+  get: () => props.value.model_sources[channel.value] || 'story',
+  set: (value: 'story' | 'independent') => {
+    props.value.model_sources[channel.value] = value;
+  },
+});
 function create() {
   props.value.official_model = blankChannelProfile(props.value.model, props.providers, 'chatgpt');
 }
@@ -26,9 +32,14 @@ function create() {
 <template>
   <div class="agent-settings advisor-settings">
     <ChannelSwitch v-model="channel" />
-    <p class="muted">参谋 agent 与故事使用同一渠道，供应商和模型可以独立选择。</p>
+    <label
+      >默认模型来源<select v-model="source">
+        <option value="story">跟随当前剧情模型</option>
+        <option value="independent">使用独立模型</option>
+      </select></label
+    >
     <ModelProfileEditor
-      v-if="profile"
+      v-if="source === 'independent' && profile"
       :key="channel"
       :profile="profile"
       :providers="providers"
@@ -39,7 +50,7 @@ function create() {
       :flush="flush"
       @checked="$emit('checked')"
     />
-    <div v-else class="channel-empty">
+    <div v-else-if="source === 'independent'" class="channel-empty">
       <p>尚未配置官方渠道的参谋 agent 模型。</p>
       <button :disabled="!providers.length" @click="create">配置此渠道</button>
     </div>
@@ -47,17 +58,10 @@ function create() {
       <legend>故事与咨询上下文</legend>
       <div class="agent-setting-grid">
         <label
-          >默认带入近期交流（轮）<input
-            v-model.number="value.recent_exchanges"
-            type="number"
-            min="0"
-            max="1000"
-        /></label>
-        <label
           >整理后保留近期咨询（轮）<input v-model.number="value.keep_recent" type="number" min="1" max="100"
         /></label>
       </div>
-      <p class="muted">按完整交流选取，0 关闭剧情自动注入。故事内可以覆盖默认轮数；选中的原文不会截断。</p>
+      <p class="muted">每次新咨询带入当前已提交的剧情窗口。整理只处理旧咨询，原始问答和工具记录可以回查。</p>
       <label class="settings-check"
         ><span>上次有效实测输入超过参谋 agent 容量时自动整理旧咨询</span
         ><input v-model="value.auto_compact" type="checkbox"

@@ -25,6 +25,8 @@ export function useAdvisor(
     notice = ref('');
   const stats = ref<{ context_usage: ContextUsage; context_limit: number } | null>(null),
     statsError = ref('');
+  const imageOffer = ref<{ token: string; count: number; recipient: string } | null>(null);
+  const imageAuthorization = ref<string | null>(null);
   let source: EventSource | null = null,
     disposed = false,
     generation = 0,
@@ -71,13 +73,28 @@ export function useAdvisor(
       version = ++statsVersion;
     stats.value = null;
     statsError.value = '';
-    if (!state.value?.effective.model_selection?.model || advisorRunning(state.value.run)) return;
-    try {
-      const value = await rawApi(`/sessions/${sid}/advisor/stats`);
-      if (!disposed && token === generation && version === statsVersion) stats.value = value;
-    } catch (e) {
-      if (!disposed && token === generation && version === statsVersion) statsError.value = String(e);
+    if (!state.value?.effective.model_selection?.model || advisorRunning(state.value.run)) {
+      imageOffer.value = imageAuthorization.value = null;
+      return;
     }
+    try {
+      const query = imageAuthorization.value ? '?image_authorization=' + imageAuthorization.value : '';
+      const value = await rawApi(`/sessions/${sid}/advisor/stats${query}`);
+      if (!disposed && token === generation && version === statsVersion) {
+        stats.value = value;
+        imageOffer.value = value.image_share;
+        if (imageOffer.value?.token !== imageAuthorization.value) imageAuthorization.value = null;
+      }
+    } catch (e) {
+      if (!disposed && token === generation && version === statsVersion) {
+        imageOffer.value = imageAuthorization.value = null;
+        statsError.value = String(e);
+      }
+    }
+  }
+  function shareImages(checked: boolean) {
+    imageAuthorization.value = checked && imageOffer.value ? imageOffer.value.token : null;
+    void refreshStats();
   }
   async function load(observe = true) {
     if (clearing.value || !(await readState())) return;
@@ -139,14 +156,17 @@ export function useAdvisor(
         operation_id: crypto.randomUUID(),
         resume_run_id: resume ? state.value.run?.id : null,
         compact,
+        image_authorization: resume || compact ? null : imageAuthorization.value,
       })) as AdvisorRun;
       if (disposed) return false;
+      imageOffer.value = imageAuthorization.value = null;
       started();
       state.value.run = run;
       watchRun(run);
       return true;
     } catch (e) {
       error.value = String(e);
+      if (imageAuthorization.value) await refreshStats();
       return false;
     } finally {
       sending.value = false;
@@ -208,6 +228,7 @@ export function useAdvisor(
       });
       if (disposed) return false;
       state.value = value;
+      imageAuthorization.value = null;
       streaming.value = '';
       events.value = [];
       notice.value = '';
@@ -236,6 +257,9 @@ export function useAdvisor(
     notice,
     stats,
     statsError,
+    imageOffer,
+    imageAuthorization,
+    shareImages,
     load,
     initialize,
     send,

@@ -30,7 +30,7 @@ def retired_content_call(message, call):
     )
 
 
-def content_history(messages):
+def content_history(messages, *, portable_all=False):
     calls, results, pending = {}, set(), {}
     for index, message in enumerate(messages):
         if message.get("role") == "assistant":
@@ -44,13 +44,14 @@ def content_history(messages):
             results.add(index)
     retained, changed = [], False
     for index, message in enumerate(messages):
-        item = copy.deepcopy(message)
+        if index in results:
+            continue
+        # Compact replays every row as portable. Copy that large history once.
+        item = portable(message) if portable_all or changed or index in calls else copy.deepcopy(message)
         if index in calls:
             changed = True
             item["tool_calls"] = [call for call in item["tool_calls"] if call["id"] not in calls[index]]
             if not item["tool_calls"] and not item.get("_story_received"):
                 continue
-        if index in results:
-            continue
-        retained.append(portable(item) if changed else item)
+        retained.append(item)
     return retained, changed

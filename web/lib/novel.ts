@@ -58,6 +58,7 @@ export interface NovelState {
   web_enabled: boolean;
   web_guidance: string;
   advisor_enabled: boolean;
+  advisor_model_source: 'story' | 'independent';
   advisor_model_selection: Pick<ModelProfile, 'provider_id' | 'model'> | null;
   source: NovelSource | null;
   history: NovelSource[];

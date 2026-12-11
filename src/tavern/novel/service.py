@@ -1,12 +1,10 @@
 """Own independently scheduled investigators and wakeups, never story commits."""
 
 import asyncio
-import json
 from datetime import datetime, timezone
 
 from tavern.core.channels import require_channel
 from tavern.core.context_usage import bind_meter
-from tavern.core.errors import NotFound
 from tavern.core.model_view import HANDLE
 from tavern.core.provider import make_provider, require_model_connection
 from tavern.novel.source import available, directory
@@ -109,14 +107,16 @@ class NovelService:
         return cfg
 
     def public(self, sid):
+        from tavern.advisor.context import model_choice
+        from tavern.advisor.storage import AdvisorStore
+
         with self.store.connection() as db:
-            session = db.execute(
-                "SELECT json_extract(a.options,'$.model_selection') AS advisor_model "
-                "FROM sessions s LEFT JOIN advisor_conversations a ON a.session=s.id WHERE s.id=?",
-                (sid,),
-            ).fetchone()
-        if session is None:
-            raise NotFound("对话不存在")
+            db.execute("BEGIN")
+            session = AdvisorStore.story_head(db, sid)
+            options = AdvisorStore.state(db, sid, public=True)["options"]
+            advisor_source, advisor_model = model_choice(
+                session, options, self.store.settings_document(db=db)
+            )
         binding = self.data.binding(sid)
         file, web = research_sources(self.store.root, binding)
         enabled = bool(binding["enabled"] and (file or web))
@@ -155,9 +155,8 @@ class NovelService:
             "web_enabled": bool(binding["web_enabled"]),
             "web_guidance": binding["web_guidance"],
             "advisor_enabled": bool(binding["advisor_enabled"]),
-            "advisor_model_selection": json.loads(session["advisor_model"])
-            if session["advisor_model"]
-            else None,
+            "advisor_model_selection": advisor_model,
+            "advisor_model_source": advisor_source,
             "source": next((s for s in history if s["current"]), None),
             "history": history,
             "jobs": jobs,

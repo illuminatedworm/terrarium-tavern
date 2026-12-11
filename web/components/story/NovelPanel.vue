@@ -17,13 +17,12 @@ import AppModal from '../common/AppModal.vue';
 import FieldHelp from '../common/FieldHelp.vue';
 import Icon from '../common/Icon.vue';
 import WebSources from '../common/WebSources.vue';
-import type { ModelProfile, Provider } from '../../lib/settingsDocument';
+import type { Provider } from '../../lib/settingsDocument';
 
 const props = defineProps<{
   sessionId: string;
   locked: boolean;
   providers: Provider[];
-  advisorDefault: ModelProfile | null;
 }>();
 function providerName(id: string) {
   if (!id || id.startsWith('unconfigured-')) return '未配置';
@@ -42,9 +41,7 @@ const state = ref<NovelState | null>(null),
 const guidance = ref(''),
   savedGuidance = ref('');
 const guidanceDirty = computed(() => guidance.value !== savedGuidance.value);
-const advisorModel = computed(() =>
-  props.advisorDefault ? state.value?.advisor_model_selection || props.advisorDefault : null,
-);
+const advisorModel = computed(() => state.value?.advisor_model_selection);
 const encoding = ref('utf-8'),
   fileInput = ref<HTMLInputElement>();
 const expanded = ref(''),
@@ -531,7 +528,7 @@ onBeforeUnmount(() => {
           <button type="button" @click="emit('advisor')">
             参谋模型：{{ advisorModel ? providerName(advisorModel.provider_id) + ' / ' : ''
             }}{{ advisorModel?.model || '尚未配置' }}
-            {{ advisorModel ? (state.advisor_model_selection ? ' · 本对话指定' : ' · 跟随全局') : ''
+            {{ advisorModel ? (state.advisor_model_source === 'story' ? ' · 跟随剧情' : ' · 独立模型') : ''
             }}<Icon name="arrow-right" :size="12" />
           </button>
         </p>

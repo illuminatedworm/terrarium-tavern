@@ -106,12 +106,14 @@ class MessageAdapters:
             ],
         }
 
-    def message_adapter(self, kind, owner, lane):
-        with self.connection() as db:
-            row = db.execute(
-                "SELECT config,revision FROM message_adapter_configs WHERE owner_kind=? AND owner_id=?",
-                (kind, owner),
-            ).fetchone()
+    def message_adapter(self, kind, owner, lane, *, db=None):
+        if db is None:
+            with self.connection() as connection:
+                return self.message_adapter(kind, owner, lane, db=connection)
+        row = db.execute(
+            "SELECT config,revision FROM message_adapter_configs WHERE owner_kind=? AND owner_id=?",
+            (kind, owner),
+        ).fetchone()
         if row is None:
             raise NotFound("对话消息适配设置不存在")
         config = json.loads(row["config"])

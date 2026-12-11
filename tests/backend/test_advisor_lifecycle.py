@@ -1,6 +1,7 @@
 """Cross-channel isolation, snapshot conflicts, compaction and portable storage."""
 
 import copy
+import json
 import time
 
 import pytest
@@ -25,6 +26,7 @@ def test_independent_models_but_immutable_channel(tmp_path):
         Provider(id="independent", name="独立供应商"),
         Provider(id="official", name="官方", auth_mode="chatgpt_subscription"),
     ]
+    settings.shared.advisor.model_sources.standard = "independent"
     settings.shared.advisor.model = ModelProfile(provider_id="independent", model="different-model")
     settings.shared.advisor.model.api_mode = "gemini"
     settings.shared.advisor.model.api_path = "proxy/v1beta"
@@ -93,6 +95,12 @@ async def test_concurrent_manual_edit_cannot_be_overwritten_at_commit(tmp_path):
 
 async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path):
     _, store, session, advisor = setup(tmp_path)
+    sid = session["id"]
+    with store.connection() as db:
+        db.execute(
+            "UPDATE sessions SET model_selection=? WHERE id=?",
+            (dump({"provider_id": "default", "model": "original"}), sid),
+        )
     advisor.provider_factory = lambda: ToolLLM([])
     request = ConsultationRequest(text="讨论", expected_revision=0, operation_id=uid())
     run = advisor.submit(session["id"], request)
@@ -103,6 +111,117 @@ async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path):
     reopened.recover()
     with reopened.connection() as db:
         assert db.execute("SELECT progress FROM advisor_runs WHERE id=?", (run["id"],)).fetchone()[0]
+        db.execute(
+            "UPDATE sessions SET model_selection=? WHERE id=?",
+            (dump({"provider_id": "default", "model": "next"}), sid),
+        )
+    state = advisor.public(sid, reader=True)
+    assert state["effective"]["model_selection"]["model"] == "next"
+    recipient = state["run"]["request"]["recipient"]
+    assert recipient["model"] == "original" and recipient["provider_id"] == "default"
+    resumed = await ask(advisor, sid, ToolLLM([]), "", run["id"])
+    assert resumed["status"] == "completed" and resumed["request"]["recipient"] == recipient
+
+
+async def test_upgrade_preserves_pending_preference_identity_and_literal_handles(tmp_path):
+    from tavern.advisor.runtime import AdvisorService
+    from tavern.character.cards import card_view
+    from tavern.core.cache_policy import fingerprint
+    from tavern.scripting.request_context import response_origin
+
+    _, store, session, old = setup(tmp_path)
+    sid, story_value, requested = session["id"], uid(), uid()
+    settings = store.settings_document()
+    settings.shared.advisor.model_sources.standard = "independent"
+    settings.shared.advisor.model = ModelProfile(provider_id="default", model="original")
+    settings.shared.advisor.system_prompt.options[0].text = "原咨询规则"
+    store.save_settings(settings)
+    cfg, config = runtime_config(store, session, {})
+    raw = settings.model_dump()
+    raw["version"] = 27
+    profile = raw["shared"]["advisor"]
+    profile.pop("model_sources")
+    profile["recent_exchanges"] = 6
+    adapter = profile["model"]["message_adapter"]
+    adapter["mappings"]["chat_completions"] = {"advisor_story": {"role": "user", "wrap": True}}
+    identity = fingerprint(
+        [1, response_origin(cfg), config.system_prompt, config.context_strategy, cfg.context_tokens, adapter]
+    )
+    pending = {
+        "role": "assistant",
+        "content": "已记录",
+        "tool_calls": [
+            {
+                "id": "pending-call",
+                "type": "function",
+                "function": {
+                    "name": "update_turn_preference",
+                    "arguments": dump({"action": "replace", "content": "@D1", "request_ref": "Q1"}),
+                },
+            },
+            {
+                "id": "read-old-slot",
+                "type": "function",
+                "function": {"name": "read_lore_entry", "arguments": dump({"ref": "L2"})},
+            },
+        ],
+    }
+    with store.connection() as db:
+        snapshot = session["snapshot"]
+        snapshot["state"]["example"] = story_value
+        db.execute("UPDATE messages SET snapshot=? WHERE id=?", (dump(snapshot), session["head"]))
+        story = old.data.frozen_story(db, sid)
+        entries = card_view(story["document"])["character_book"]["entries"]
+        entries.insert(0, entries.pop(1))  # The old L2 followed an MVU-only slot.
+        for key in (
+            "media_config",
+            "model_selection",
+            "kemini",
+            "unicode_story",
+            "disabled_tools",
+            "cache_breakpoint_auto",
+            "cache_breakpoint_message",
+            "cache_breakpoint_follow",
+        ):
+            del story[key]
+        progress = {
+            "story": story,
+            "identity": identity,
+            "view": [requested],
+            "reserved": [],
+            "pending": pending,
+            "trace": [pending],
+            "preference": None,
+            "context": {},
+            "model_completed": False,
+        }
+        db.execute("UPDATE meta SET value=? WHERE key='settings'", (dump(raw),))
+        db.execute("UPDATE meta SET value='40' WHERE key='schema_version'")
+        db.execute(
+            "INSERT INTO advisor_conversations(session,options) VALUES (?,?)",
+            (sid, dump({"recent_exchanges": 0})),
+        )
+        db.execute(
+            "INSERT INTO advisor_runs(id,session,operation,request,status,created,progress) VALUES ('old',?,'first',?,'cancelled',1,?)",
+            (sid, dump({"text": "请把偏好改为 " + requested}), dump(progress)),
+        )
+
+    migrated = Store(tmp_path)
+    advisor = AdvisorService(migrated, None)
+    resumed = ToolLLM([])
+    result = await ask(advisor, sid, resumed, text="", resume="old")
+    assert result["status"] == "completed", result
+    assert "开场一" not in dump(resumed.call_log)
+    assert json.loads(resumed.call_log[0][-1]["content"])["content"] == "普通世界设定"
+    assert migrated.session(sid)["turn_preference"] == requested
+    trace = advisor.public(sid)["exchanges"][0]["trace"]
+    assert json.loads(trace[0]["tool_calls"][0]["function"]["arguments"])["content"] == requested
+    provider = ToolLLM(
+        [("update_turn_preference", {"action": "replace", "content": "@D1", "request_ref": "Q1"})]
+    )
+    result = await ask(advisor, sid, provider, "将偏好原样设置为 @D1")
+    assert result["status"] == "completed" and migrated.session(sid)["turn_preference"] == "@D1"
+    assert "开场一" in dump(provider.call_log[0])
 
 
 async def test_local_compaction_keeps_recent_originals_and_story_intact(tmp_path):
@@ -166,7 +285,7 @@ async def test_only_full_backup_preserves_disposable_consultation(tmp_path):
 async def test_clear_removes_all_consultation_state_and_rejects_stale_requests(tmp_path):
     app, store, session, advisor = setup(tmp_path)
     sid = session["id"]
-    advisor.options(sid, OptionsRequest(expected_revision=0, recent_exchanges=7))
+    advisor.options(sid, OptionsRequest(expected_revision=0, model_source="story"))
     completed = await ask(
         advisor,
         sid,
@@ -217,7 +336,7 @@ async def test_clear_removes_all_consultation_state_and_rejects_stale_requests(t
             f"/api/sessions/{sid}/advisor/clear", json={"expected_revision": revision}
         )
         assert response.status_code == 200, response.text
-        assert response.json()["effective"]["recent_exchanges"] == 7
+        assert response.json()["options"]["model_source"] == "story"
         stale = await client.post(f"/api/sessions/{sid}/advisor/clear", json={"expected_revision": revision})
         assert stale.status_code == 409
     state = advisor.data.get(sid)

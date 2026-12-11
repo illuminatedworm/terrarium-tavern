@@ -14,6 +14,7 @@ from pathlib import Path
 
 from tavern.character.cards import normalize, parse_card, upgrade_card_purposes
 from tavern.core.errors import NotFound
+from tavern.core.model_selection import story_connection_missing
 from tavern.core.models import TurnRequest
 from tavern.core.settings import SettingsDocument, from_runtime
 from tavern.media.routing import StoryMediaSettings, story_key
@@ -97,7 +98,7 @@ class Store(MessageAdapters):
             )
             return db.execute("SELECT value FROM meta WHERE key='provider_device_id'").fetchone()[0]
 
-    def cache_breakpoint_history(self, owner, scope="narrative"):
+    def cache_breakpoint_history(self, owner, scope="narrative", *, inherit=None):
         """Durable send facts, independent of story commits and log retention."""
         from tavern.scripting.sent_breakpoints import SentBreakpoints
 
@@ -106,8 +107,8 @@ class Store(MessageAdapters):
                 return {
                     row["prefix"]: json.loads(row["value"])
                     for row in db.execute(
-                        "SELECT prefix,value FROM sent_cache_breakpoints WHERE owner=? AND scope=? AND identity=?",
-                        (owner, scope, identity),
+                        "SELECT prefix,value FROM sent_cache_breakpoints WHERE owner=? AND scope IN (?,?) AND identity=?",
+                        (owner, scope, inherit, identity),
                     )
                 }
 
@@ -700,7 +701,7 @@ class Store(MessageAdapters):
             # boundaries will be replayed in the fork's actual request.
             db.execute(
                 "INSERT INTO sent_cache_breakpoints SELECT ?,scope,identity,prefix,value "
-                "FROM sent_cache_breakpoints WHERE owner=?",
+                "FROM sent_cache_breakpoints WHERE owner=? AND scope<>'advisor'",
                 (new_sid, sid),
             )
             copy_traces(db, new_sid, ids, new_story=True)
@@ -721,6 +722,7 @@ class Store(MessageAdapters):
             ]
             result = dict(row)
             result["model_selection"] = json.loads(result["model_selection"])
+            document = settings_document or self.settings_document(db=db)
             media = StoryMediaSettings.model_validate_json(result["media_config"])
             result["persona_data"] = json.loads(result["persona_data"])
             result["disabled_tools"] = json.loads(result["disabled_tools"])
@@ -767,11 +769,13 @@ class Store(MessageAdapters):
         from tavern.story.state import read_story_state
 
         read_story_state(result["snapshot"])
-        settings = self.session_settings(result, require_origin=False, document=settings_document)
+        # Reading a pinned story needs its saved model key, not a working
+        # connection. Actual generation still resolves and validates the provider.
+        result["story_connection_missing"] = story_connection_missing(result, document)
         result["media_source"] = media.source
-        text_model = story_key(result, settings._settings_source)
+        text_model = story_key(result, document)
         result["media_story_model"] = text_model.model_dump()
-        result["media_config"] = media.resolve(settings._settings_source.story.media, text_model).model_dump()
+        result["media_config"] = media.resolve(document.story.media, text_model).model_dump()
         result["compact_auto"] = bool(result["compact_auto"])
         result["plot_enabled"] = bool(result["plot_enabled"])
         result["kemini"] = bool(result["kemini"])
@@ -779,7 +783,7 @@ class Store(MessageAdapters):
         from tavern.core.update_policy import normalize_policy
 
         result["policy"] = normalize_policy(result["policy"])
-        result["policy_effective"] = result["policy"] or normalize_policy(settings.policy)
+        result["policy_effective"] = result["policy"] or normalize_policy(document.story.policy)
         result["cache_breakpoint_auto"] = bool(result["cache_breakpoint_auto"])
         from tavern.conversation.cache_breakpoint import (
             advance_follow,

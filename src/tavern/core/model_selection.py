@@ -1,9 +1,14 @@
 """Conversation-local connection choices; credentials always come from settings."""
 
+from typing import TYPE_CHECKING
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from tavern.core.channels import require_channel
+from tavern.core.channels import provider_channel, require_channel
 from tavern.search.retrieval_config import ModelProfile
+
+if TYPE_CHECKING:
+    from tavern.core.settings import SettingsDocument
 
 
 class ModelSelection(BaseModel):
@@ -32,6 +37,15 @@ class ModelSelection(BaseModel):
             models[provider_id] = model
         models.pop(self.provider_id, None)
         return self.model_copy(update={"provider_models": models})
+
+
+def story_connection_missing(session: dict, document: "SettingsDocument") -> bool:
+    """A story-only import keeps its selection even without the original provider."""
+    selection = session["model_selection"]
+    return bool(selection) and not any(
+        p.id == selection["provider_id"] and provider_channel(p) == session["channel_origin"]
+        for p in document.shared.providers
+    )
 
 
 def select_runtime(settings, role, selection, channel):

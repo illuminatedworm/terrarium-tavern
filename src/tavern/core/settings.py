@@ -57,6 +57,7 @@ LEGACY_STORY_PROMPT_HASHES = {
 }
 
 LEGACY_ADVISOR_PROMPT_HASHES = {
+    "15371e53fa04a0e166325f00869e5750c284a7b21d2747410783f4ad6c99ce01",
     "62e33b9d5bc78cdbbe3badf7d94cb4bd8150fc48f7cca1875f00d6decfd303ad",
     "0693d1b8e704e83a913b7f9e477cc10c27290b9db207d2882ef04193eeb65cab",
     "f7071ba980f49b6cb9889c4652bcf9b9d2392a130e208bed162324ed185c8e44",
@@ -189,7 +190,7 @@ class SharedSettings(StrictSettings):
 
 
 class SettingsDocument(StrictSettings):
-    version: Literal[27] = 27
+    version: Literal[28] = 28
     story: StorySettings = Field(default_factory=StorySettings)
     shared: SharedSettings = Field(default_factory=SharedSettings)
     revisions: dict[str, int] = Field(default_factory=lambda: {"story": 0, "shared": 0})
@@ -559,6 +560,15 @@ def migrate_settings(raw: dict) -> SettingsDocument:
         if raw["version"] == 26:
             # Older readers cannot load a Chat Completions image profile.
             raw["version"] = 27
+        if raw["version"] == 27:
+            advisor = raw.setdefault("shared", {}).setdefault("advisor", {})
+            advisor.pop("recent_exchanges", None)
+            for channel, field in (("standard", "model"), ("chatgpt", "official_model")):
+                profile = advisor.get(field) or {}
+                if profile.get("provider_id") and profile.get("model"):
+                    advisor.setdefault("model_sources", {})[channel] = "independent"
+            raw["version"] = 28
+            changed_scopes.add("shared")
         doc = SettingsDocument.model_validate(raw)
         # Story and Advisor update the bundled default in slot 1.
         for scope, option, legacy_hashes, default in (

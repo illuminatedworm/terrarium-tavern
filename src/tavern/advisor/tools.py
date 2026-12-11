@@ -1,19 +1,21 @@
 """Shared read contracts with a single, explicitly requested preference write."""
 
 import copy
+from functools import cached_property
 from typing import Annotated, Literal
 
 import jsonpointer
 from pydantic import Field, StringConstraints
 
 from tavern.advisor.context import expanded
-from tavern.character.cards import normalize
+from tavern.character.cards import lore_entries, normalize
 from tavern.core.history_refs import message_ref, parse_span_ref
 from tavern.core.model_view import HANDLE, state_for_model
 from tavern.novel.source import NovelText
 from tavern.novel.tools import READ_SPECS as NOVEL_SPECS
 from tavern.novel.tools import read_book
-from tavern.story.content import editable_entry, entry_rows, entry_view
+from tavern.story.content import editable_entry, entry_rows, entry_view, lore_references
+from tavern.story.lore import retained_injections
 from tavern.story.state import note_view, read_story_state
 from tavern.story.tools import HISTORY_SPAN, Arguments, Read, Search
 from tavern.story.tools import SPECS as STORY_SPECS
@@ -59,6 +61,7 @@ READ_NAMES = (
     "search_history",
     "read_history",
     "recall_lore",
+    "read_lore_full",
     "find_lore_for_edit",
     "read_lore_entry",
     "read_character",
@@ -100,10 +103,12 @@ SPECS.update(
 )
 
 
-def definitions(*, novel=False):
+def definitions(*, novel=False, legacy=False):
     result = []
     for name, (model, description) in SPECS.items():
         if not novel and name in NOVEL_SPECS:
+            continue
+        if legacy and name == "read_lore_full":
             continue
         if name == "find_lore_for_edit":
             description = "Locate ordinary worldbook entries by literal title, keywords or text, including disabled entries. This advisor cannot edit them. Use read_lore_entry for complete content."
@@ -140,13 +145,37 @@ def search(rows, query, limit=10, *, full=False):
 
 
 class AdvisorTools:
-    def __init__(self, owner):
+    def __init__(self, owner, *, legacy=False):
         self.owner = owner
         self.book = None
-        self.entries = {
-            f"L{i + 1}": entry
-            for i, (_, raw, entry) in enumerate(entry_rows(owner.story["document"]))
-            if editable_entry(raw, entry)
+        document = owner.story["document"]
+        rows = entry_rows(document)
+        if legacy:
+            # Old consultations numbered all physical slots before filtering.
+            # Pending calls and any further lookups must keep that namespace.
+            self.lore_refs = {f"L{i}": entry["id"] for i, (_, _, entry) in enumerate(rows, 1)}
+        else:
+            self.lore_refs = lore_references(
+                document,
+                {
+                    "lore_references": dict(
+                        owner.story["snapshot"].get("story", {}).get("lore_references", {})
+                    )
+                },
+                rows=rows,
+            )
+        entries = {entry["id"]: entry for _, raw, entry in rows if editable_entry(raw, entry)}
+        self.entries = {ref: entries[eid] for ref, eid in self.lore_refs.items() if eid in entries}
+
+    @cached_property
+    def frozen_lore(self):
+        story = self.owner.story
+        window = story["advisor_window"]
+        entries = {e["id"]: e for e in lore_entries(story["document"], "narrative")}
+        anchors = retained_injections(story["snapshot"], entries, story["messages"][window["start"] :], None)
+        return {
+            **window["recalled_lore"],
+            **{r["id"]: r["content"] for r in anchors if not r.get("manually_removed")},
         }
 
     async def execute(self, name, raw):
@@ -181,7 +210,9 @@ class AdvisorTools:
         else:
             characters = sum(len(heading["title"]) for heading in result["headings"])
         if characters > remaining:
-            raise ValueError(f"本次咨询剩余 {remaining:,} 个字符的参考文件读取额度，请缩小读取范围或减少返回条数")
+            raise ValueError(
+                f"本次咨询剩余 {remaining:,} 个字符的参考文件读取额度，请缩小读取范围或减少返回条数"
+            )
         o.novel_chars += characters
         result["name"] = self.book.source["name"]
         o.view.reserved.update(set(HANDLE.findall(str(result))) - o.view.reverse.keys())
@@ -191,6 +222,12 @@ class AdvisorTools:
         o, story = self.owner, self.owner.story
         if name in NOVEL_SPECS:
             return await self.read_novel(name, args)
+        if name == "read_lore_full":
+            if any(self.lore_refs.get(ref) not in self.frozen_lore for ref in args.refs):
+                raise ValueError("该编号没有在本次剧情窗口中保留冻结正文")
+            return {
+                "entries": [{"ref": ref, "text": self.frozen_lore[self.lore_refs[ref]]} for ref in args.refs]
+            }
         full = read_story_state(story["snapshot"])
         if name in {"search_history", "read_history"}:
             rows = [

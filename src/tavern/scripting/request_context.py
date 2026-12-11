@@ -46,6 +46,8 @@ class ProviderRequestContext:
     diagnostics: dict = field(default_factory=dict)
     sent_breakpoints: SentBreakpoints | None = field(default=None, repr=False, compare=False)
 
+    cache_key: str | None = None
+
     def __post_init__(self):
         self.session_id = str(UUID(self.session_id))
 
@@ -89,13 +91,15 @@ class ProviderRequestContext:
                 key = (
                     fingerprint(["card_author", self.device_id])
                     if shares_editor_cloud_prefix(settings)
-                    else self.session_id
+                    else self.cache_key or self.session_id
                 )
                 body.setdefault("prompt_cache_key", key)
                 return
             body.setdefault(
                 "prompt_cache_key",
-                settings.cache.request.get("prompt_cache_key", settings.prompt_cache_key or self.session_id),
+                settings.cache.request.get(
+                    "prompt_cache_key", settings.prompt_cache_key or self.cache_key or self.session_id
+                ),
             )
 
     def receive(self, api, headers):

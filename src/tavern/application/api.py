@@ -635,7 +635,8 @@ def create_app(data_dir=None):
                     )
                     if reader:
                         message["snapshot"] = reader_snapshot(message["snapshot"])
-        service.prepare_indexes(sid)
+        if not result["story_connection_missing"]:
+            service.prepare_indexes(sid)
         # The store already provides JSON data. Avoid a second recursive conversion.
         return await run_in_threadpool(JSONResponse, result)
 
