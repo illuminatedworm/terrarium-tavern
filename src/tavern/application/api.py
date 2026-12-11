@@ -39,7 +39,7 @@ from tavern.storage import library
 from tavern.storage.store import Conflict, Store, dump
 
 # Application version; bump together with the locations listed in .agents/VERSIONING.md.
-VERSION = "0.9.0"
+VERSION = "0.9.5"
 
 
 def reader_snapshot(snapshot: dict) -> dict:

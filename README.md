@@ -12,7 +12,7 @@
 [![Vue](https://img.shields.io/badge/Vue-3-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](web)
 [![FastAPI](https://img.shields.io/badge/FastAPI-SQLite-009688?style=flat-square&logo=fastapi&logoColor=white)](src/tavern)
 [![License](https://img.shields.io/badge/license-Non--Commercial%201.1-8A2BE2?style=flat-square)](LICENSE/PROJECT_LICENSE.md)
-[![Version](https://img.shields.io/badge/version-0.9.0-4C8C72?style=flat-square)](docs/changelog.md)
+[![Version](https://img.shields.io/badge/version-0.9.5-4C8C72?style=flat-square)](docs/changelog.md)
 [![Status](https://img.shields.io/badge/status-experimental-F59E0B?style=flat-square)](#当前局限)
 
 [快速开始](#快速开始) · [上手指南](#上手指南) · [文档导航](docs/README.md)
@@ -47,7 +47,7 @@ Terrarium Tavern 是基于 [Kohaku Terrarium](LICENSE/KohakuTerrarium.txt) 的�
 
 项目围绕**长篇互动叙事**设计，提供角色卡管理、世界书检索、剧情分支和故事记忆，探索如何在有限的上下文中维持设定与故事的连续性。剧情与配置默认保存在本机。
 
-> 当前发布版为 **v0.9.0（实验阶段）**。历史变化见[版本记录](docs/changelog.md)。
+> 当前源码版本为 **v0.9.5（实验阶段）**。历史变化见[版本记录](docs/changelog.md)。
 
 ## 主要功能
 
@@ -83,17 +83,17 @@ Terrarium Tavern 是基于 [Kohaku Terrarium](LICENSE/KohakuTerrarium.txt) 的�
 
 ## 快速开始
 
-从 [v0.9.0 发布页](https://github.com/illuminatedworm/terrarium-tavern/releases/tag/v0.9.0) 下载 Windows 便携包或 Android APK，可用同名 `.sha256` 校验文件。Linux 从源码安装。Windows 10/11 和 Linux 都需完整安装 Edge 或 Chrome 稳定版，仅有 WebView2 Runtime 不够。
+从 [GitHub 发布页](https://github.com/illuminatedworm/terrarium-tavern/releases) 选择带 Windows 便携包或 Android APK 的版本，可用同名 `.sha256` 校验文件。Linux 从源码安装。Windows 10/11 和 Linux 都需完整安装 Edge 或 Chrome 稳定版，仅有 WebView2 Runtime 不够。
 
 **升级或迁移前**，请先[备份实际数据目录](docs/guides/maintenance.md#备份升级与回退)（默认 `data/`）。回退旧版时恢复升级前的备份。
 
 ### Windows 便携包
 
-将 `terrarium-tavern-0.9.0-windows-x64.zip` 解压到可写的新目录，双击 `点击开始.cmd`。包内已含 Python、依赖和界面。
+将文件名以 `-windows-x64.zip` 结尾的便携包解压到可写的新目录，双击 `点击开始.cmd`。包内已含 Python、依赖和界面。
 
 ### 源码安装
 
-可下载 `v0.9.0` 标签源码，也可使用开发分支。两端都需 Git。Windows 还需 `python` 和 pip，Linux 需 uv 或带 venv、pip 的 Python 3。安装脚本会准备项目使用的 Python 3.13 和固定版本的 Node.js。
+可下载 `v0.9.5` 标签源码，也可使用开发分支。两端都需 Git。Windows 还需 `python` 和 pip，Linux 需 uv 或带 venv、pip 的 Python 3。安装脚本会准备项目使用的 Python 3.13 和固定版本的 Node.js。
 
 在项目根目录运行对应命令。
 
@@ -115,7 +115,7 @@ Windows 示例直连下载，省略 `-Proxy` 时与 Linux 一样沿用环境代�
 
 ### Android APK
 
-在 Android 9+、ARM64、4 KiB 内存页设备上安装 `terrarium-tavern-0.9.0-android-arm64-build10.apk`。APK 使用 debug 签名，覆盖升级需签名一致，更新前先在应用内导出个人备份。手机端模型与加速要求见 [Android 开发](docs/development/android.md#应用内本地模型)。
+在 Android 9+、ARM64、4 KiB 内存页设备上安装发布页提供的 Android ARM64 APK。APK 使用 debug 签名，覆盖升级需签名一致，更新前先在应用内导出个人备份。手机端模型与加速要求见 [Android 开发](docs/development/android.md#应用内本地模型)。
 
 ### 启动之后
 

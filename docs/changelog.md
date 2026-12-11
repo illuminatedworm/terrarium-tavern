@@ -1,6 +1,6 @@
 # 版本记录
 
-当前版本为 **v0.9.0（实验阶段）**。Windows、Linux 与 Android 共用应用版本；安装见[安装与维护](guides/maintenance.md)，发行检查见[开发验证与发行](development/validation.md)。
+当前源码版本为 **v0.9.5（实验阶段）**。Windows、Linux 与 Android 共用应用版本。安装见[安装与维护](guides/maintenance.md)，发行检查见[开发验证与发行](development/validation.md)。
 
 ## 标签与历史说明
 
@@ -12,6 +12,7 @@
 
 | 标签 | 里程碑日期 | 阶段 |
 |---|---|---|
+| [v0.9.5](https://github.com/illuminatedworm/terrarium-tavern/tree/v0.9.5) | 2026-12-01 | 多渠道配音与生图、动态世界书预览、运算与掷骰 |
 | [v0.9.0](https://github.com/illuminatedworm/terrarium-tavern/tree/v0.9.0) | 2026-11-20 | 统一游玩、剧情媒体、联网调查与制卡文档编辑 |
 | [v0.8.16](https://github.com/illuminatedworm/terrarium-tavern/tree/v0.8.16) | 2026-11-14 | 主提示词选项、阅读导航与调查计时 |
 | [v0.8.15](https://github.com/illuminatedworm/terrarium-tavern/tree/v0.8.15) | 2026-11-10 | 分段正文、交互图形与 OpenAI 官方接入 |
@@ -25,6 +26,22 @@
 | [v0.3.0](https://github.com/illuminatedworm/terrarium-tavern/tree/v0.3.0) | 2026-10-06 | 工具流程、数据迁移与 Linux 支持 |
 | [v0.2.0](https://github.com/illuminatedworm/terrarium-tavern/tree/v0.2.0) | 2026-09-28 | 剧情工具与失败续接 |
 | [v0.1.0](https://github.com/illuminatedworm/terrarium-tavern/tree/v0.1.0) | 2026-09-22 | 初始基线 |
+
+## v0.9.5 — 2026-12-01
+
+### 主要变化
+
+- 角色配音与剧情插图支持更多渠道，可分别跟随全局设置或在故事内自定义。配音支持云端音色 ID，插图支持 Chat Completions 生图协议。可以在全局设置中先试听或试生成。
+- 动态命中和主动召回的世界书条目先显示编号和可调长度的开头。剧情模型可按编号批量读取全文，工作记录中也能查看预览。
+- 剧情新增「运算与掷骰」工具，可用 JavaScript 计算、抽样或按骰式掷骰，工作记录会显示骰点、结果和模型备注。工具续答显示实际用量变化，交接笔记可引用本轮正文。
+- 新对话的开场初始化后若无 MVU 变量，变量工具默认关闭，可在工具页手动开启。分享对话可省略玩家发言，Windows 双击启动后会自动打开首页。
+- 加快长剧情、书架与回合工作记录的读取，修复制卡资料引用、保存角色卡后开场白选中项丢失，以及设置和书架同步问题。
+
+### 升级注意
+
+- 从 v0.9.0 升级，数据库由 **schema 33 升至 40**，设置文档由 **22 升至 27**，个人数据包由 **18 升至 26**。升级前请备份实际数据目录，回退时用旧版恢复升级前的备份。详见[安装与维护](guides/maintenance.md#备份升级与回退)。
+- 已有故事保留原配音与插图配置。新故事的两项配置分别跟随全局，配音、生图和看图的授权仍默认关闭。已登记的媒体任务保留原参数。
+- 剧情工具和上下文有变化，升级后首次请求可能重新建立缓存。源码安装请重新运行 `setup.ps1` 或 `setup.sh`，Windows 便携包解压到新目录后再选择原数据目录。
 
 ## v0.9.0 — 2026-11-20
 
