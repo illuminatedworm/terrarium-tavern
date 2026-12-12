@@ -14,7 +14,7 @@ from functools import lru_cache
 
 from tavern.character.cards import lore_title
 from tavern.search.japanese_dictionary import DictionaryUnavailable, JapaneseDictionary, dictionary_path
-from tavern.search.retrieval_text import continues, query_input, query_text
+from tavern.search.retrieval_text import continues, facets, plan_query, query_input
 
 _token_lock = threading.Lock()
 _keyword_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lore-keyword")
@@ -199,15 +199,17 @@ def fusion_scores(rankings, config):
     return dict(scores)
 
 
-def index_entries(document, state, persona):
+def index_entries(document, state, persona, *, rows=None):
     from tavern.character.cards import card_view, is_initvar, lore_entries
     from tavern.conversation.context import get_path, macros
 
     timeline = get_path(state, "世界.当前时间线", "")
     card = card_view(document)
+    if rows is None:
+        rows = lore_entries(document, "narrative")
     return [
         dict(e, content=macros(e.get("content", ""), card, persona, state))
-        for e in lore_entries(document, "narrative")
+        for e in rows
         if e["enabled"]
         and not e.get("constant")
         and not is_initvar(e)
@@ -217,6 +219,158 @@ def index_entries(document, state, persona):
             or timeline in ([e["timelines"]] if isinstance(e["timelines"], str) else e["timelines"])
         )
     ]
+
+
+class _Recall:
+    """One turn's immutable sources. Only the ranking query varies between direct passes."""
+
+    def __init__(self, document, history, user_input, snapshot, settings, session, seed, turn_number, story):
+        from tavern.character.cards import lore_entries
+        from tavern.conversation.context import get_path
+
+        self.document = document
+        self.input = user_input
+        self.settings = settings
+        self.config = cfg = settings.retrieval
+        self.seed = seed
+        self.lore = snapshot.get("lore", {})
+        self.retained = {r["id"] for r in snapshot.get("lore_injections", [])} | {
+            eid for eid, v in self.lore.items() if isinstance(v, dict) and v.get("present")
+        }
+        state = snapshot.get("state", {})
+        rows = lore_entries(document, "narrative")
+        self.gate_args = dict(
+            session_id=session.get("id", ""),
+            turn_number=turn_number,
+            timeline=get_path(state, "世界.当前时间线", ""),
+            retained=self.retained,
+            title_heading=cfg.title_in_retrieval,
+        )
+        self.rows = {e["id"]: e for e in rows}
+        self.entries = index_entries(document, state, session.get("persona", ""), rows=rows)
+        self.frequencies = Counter(k.casefold() for e in self.entries for k in set(e["keys"]))
+        self.by_id = {e["id"]: e for e in self.entries}
+        self.plan = plan_query(
+            history, user_input, cfg, story, self.entries, rerank=settings.local_models.reranker_enabled
+        )
+        # Keep positions for the author's scan depth. Source selection also applies
+        # to keyword scans, especially active recall with lookback disabled.
+        selected = set(self.plan.sources)
+        self.clues = [
+            {"id": m["id"], "role": m["role"], "model": m["retrieval_query"] if m["id"] in selected else ""}
+            for m in history
+        ]
+        if self.clues and self.plan.route == "follow" and not selected:
+            self.clues[-1]["model"] = self.plan.primary
+        self.sparse = None
+        self.keywords = None
+        self.examined = set()
+
+    def activate(self, ids=None):
+        from tavern.conversation.context import activate_lore
+
+        # A subquery must never change the input used to roll cooldown,
+        # satisfy a negative secondary condition, or change the parent message.
+        rows = self.rows.values() if ids is None else (self.rows[i] for i in ids)
+        found, notes, _ = activate_lore(
+            self.document,
+            self.clues,
+            self.input,
+            self.lore,
+            self.seed,
+            **self.gate_args,
+            prepared_entries=rows,
+            retrieval={"ids": ids} if ids is not None else None,
+            query=self.plan.query,
+        )
+        return found, notes
+
+    def gate(self, result):
+        ranks = result["rankings"]
+        ids = list(dict.fromkeys(i for group in ranks.values() for i in group))
+        eligible, notes = self.activate(ids)
+        allowed = {e["id"] for e in eligible}
+        result["diagnostics"].extend(n for n in notes if n["id"] not in allowed)
+        result["rankings"] = {
+            name: [i for i in group if i in allowed][: self.config.candidate_count]
+            for name, group in ranks.items()
+        }
+        self.examined.update(i for group in result["rankings"].values() for i in group)
+
+    def _keyword_scan(self):
+        from tavern.conversation.context import matches
+
+        start = time.perf_counter()
+        found, notes = self.activate()
+
+        def priority(entry):
+            heading = retrieval_title(entry, self.config) + " " + entry["content"].split("\n", 1)[0]
+            subject = any(matches(k, heading, entry) and matches(k, self.input, entry) for k in entry["keys"])
+            return (
+                not entry["direct_mention"],
+                not subject,
+                -max(map(len, entry["matched_keys"]), default=0),
+                entry_order(entry),
+            )
+
+        found = sorted(
+            (e for e in found if not e.get("constant") and e["id"] not in self.retained), key=priority
+        )
+        return [e["id"] for e in found], notes, round((time.perf_counter() - start) * 1000, 2)
+
+    def lexical(self, query, *, cached_only=False):
+        from tavern.search.lore_admission import keyword_evidence
+
+        cfg = self.config
+        lexical_ids, evidence = keyword_evidence(self.entries, query, self.input, cfg, self.frequencies)
+        ranks, notes, timings, scores = {}, [], {}, {}
+        future = _keyword_pool.submit(self._keyword_scan) if self.keywords is None else None
+        if "bm25" in cfg.channels:
+            bm_start = time.perf_counter()
+            try:
+                if self.sparse is None:
+                    if cached_only:
+                        key = sparse_key(self.entries, cfg)
+                        with _index_lock:
+                            self.sparse = _indexes.get(key)
+                        if self.sparse is None:
+                            raise ValueError("当前世界书索引未准备，只读预览不建立索引")
+                    else:
+                        _, self.sparse = sparse_index(self.entries, cfg)
+                ranks["bm25"], scores = self.sparse.search(query, cfg)
+            except DictionaryUnavailable:
+                raise
+            except Exception as exc:
+                notes.append({"reason": "BM25 召回降级", "detail": str(exc)})
+            timings["bm25"] = round((time.perf_counter() - bm_start) * 1000, 2)
+        if future is not None:
+            self.keywords = future.result()
+        found, keyword_notes, keyword_ms = self.keywords
+        keyword = [eid for eid in found if eid in lexical_ids]
+        if future is not None:
+            notes.extend(
+                {"id": eid, "reason": "关键词缺少明确主体或有效词汇证据，未注入"}
+                for eid in found
+                if eid not in lexical_ids and evidence[eid]["keyword_hits"]
+            )
+            included = set(keyword) | self.retained
+            notes.extend(n for n in keyword_notes if n["id"] not in included)
+        if "keyword" in cfg.channels:
+            ranks["keyword"] = keyword
+        timings["keyword"] = keyword_ms if future is not None else 0
+        return {
+            "query": query,
+            "rankings": ranks,
+            "entries": self.entries,
+            "keyword_only": cfg.channels == ["keyword"],
+            "evidence": evidence,
+            "bm25_scores": scores,
+            "lexical_ids": sorted(lexical_ids),
+            "channel_ms": timings,
+            "query_sources": list(self.plan.sources),
+            "keyword": keyword,
+            "diagnostics": notes,
+        }
 
 
 def lexical_recall(
@@ -232,126 +386,10 @@ def lexical_recall(
     turn_number=None,
     story=None,
 ):
-    from tavern.conversation.context import activate_lore, get_path, matches
-
-    config = settings.retrieval
-    timeline = get_path(snapshot.get("state", {}), "世界.当前时间线", "")
-    entries = index_entries(document, snapshot.get("state", {}), session.get("persona", ""))
-    clues = [{**m, "model": m.get("retrieval_query", ""), "raw": ""} for m in history]
-    visible_ids = {m["id"] for m in history}
-    injections = snapshot.get("lore_injections", [])
-    retained = {r["id"] for r in injections if r["anchor_id"] in visible_ids}
-    exiting = {
-        eid
-        for eid, old in snapshot.get("lore", {}).items()
-        if isinstance(old, dict) and old.get("present") and eid not in retained
-    }
-    suppressed = retained | exiting
-    query = query_text(history, user_input, config, story)
-    from tavern.search.lore_admission import keyword_evidence
-
-    lexical_ids, evidence = keyword_evidence(entries, query, user_input, config)
-    if (
-        clues
-        and not any(m.get("retrieval_query") for m in history)
-        and continues(user_input if story is None else story)
-    ):
-        clues[-1]["model"] = query
-
-    def keyword_channel():
-        start = time.perf_counter()
-        found, notes, _ = activate_lore(
-            document,
-            clues,
-            user_input,
-            snapshot.get("lore", {}),
-            seed,
-            session_id=session.get("id", ""),
-            timeline=timeline,
-            turn_number=turn_number,
-            title_heading=config.title_in_retrieval,
-        )
-        return found, notes, round((time.perf_counter() - start) * 1000, 2)
-
-    keyword_future = _keyword_pool.submit(keyword_channel)
-    ranks, diagnostics, timings, sparse_scores = {}, [], {}, {}
-    if "bm25" in config.channels:
-        bm25_started = time.perf_counter()
-        try:
-            if cached_only:
-                cache_key = sparse_key(entries, config)
-                with _index_lock:
-                    index = _indexes.get(cache_key)
-                if index is None:
-                    raise ValueError("当前世界书索引未准备，只读预览不建立索引")
-            else:
-                _, index = sparse_index(entries, config)
-            ranks["bm25"], sparse_scores = index.search(query, config)
-        except DictionaryUnavailable:
-            raise  # Missing Japanese evidence must never silently remove lore candidates.
-        except Exception as error:
-            diagnostics.append({"reason": "BM25 召回降级", "detail": str(error)})
-        timings["bm25"] = round((time.perf_counter() - bm25_started) * 1000, 2)
-    keyword, keyword_notes, timings["keyword"] = keyword_future.result()
-    keyword = [e for e in keyword if not e.get("constant") and e["id"] not in suppressed]
-    diagnostics.extend(
-        {"id": e["id"], "reason": "关键词缺少明确主体或有效词汇证据，未注入"}
-        for e in keyword
-        if e["id"] not in lexical_ids
-    )
-    keyword = [e for e in keyword if e["id"] in lexical_ids]
-
-    def keyword_order(entry):
-        heading = retrieval_title(entry, config) + " " + entry["content"].split("\n", 1)[0]
-        subject = any(
-            matches(k, heading, entry) and matches(k, user_input, entry) for k in entry.get("keys", [])
-        )
-        return (
-            not entry.get("direct_mention"),
-            not subject,
-            -max(map(len, entry.get("matched_keys", [])), default=0),
-            entry_order(entry),
-        )
-
-    keyword.sort(key=keyword_order)
-    diagnostics.extend(n for n in keyword_notes if n["id"] not in {e["id"] for e in keyword} | suppressed)
-    if "keyword" in config.channels:
-        ranks["keyword"] = [e["id"] for e in keyword][: config.candidate_count]
-    # Gate before per-channel truncation and fusion, including in read-only previews.
-    for channel in ("bm25",):
-        if channel in ranks:
-            eligible, notes, _ = activate_lore(
-                document,
-                clues,
-                user_input,
-                snapshot.get("lore", {}),
-                seed,
-                session_id=session.get("id", ""),
-                timeline=timeline,
-                turn_number=turn_number,
-                retained=retained | exiting,
-                retrieval={"ids": ranks[channel]},
-                query=query,
-                title_heading=config.title_in_retrieval,
-            )
-            allowed = {e["id"] for e in eligible}
-            ranks[channel] = [eid for eid in ranks[channel] if eid in allowed][: config.candidate_count]
-            diagnostics.extend(n for n in notes if n["id"] not in allowed)
-    return {
-        "query": query,
-        "rankings": ranks,
-        "entries": entries,
-        "keyword_only": config.channels == ["keyword"],
-        "evidence": evidence,
-        "bm25_scores": sparse_scores,
-        "lexical_ids": sorted(lexical_ids),
-        "channel_ms": timings,
-        "query_sources": [m["id"] for m in history if m.get("retrieval_query")][-config.query_lookback :]
-        if config.query_lookback
-        else [],
-        "keyword": [e["id"] for e in keyword],
-        "diagnostics": diagnostics,
-    }
+    recall = _Recall(document, history, user_input, snapshot, settings, session, seed, turn_number, story)
+    result = recall.lexical(recall.plan.query, cached_only=cached_only)
+    recall.gate(result)
+    return result
 
 
 class RetrievalEngine:
@@ -398,6 +436,279 @@ class RetrievalEngine:
             self.dense_cache.popitem(last=False)
         return vectors, missing
 
+    def _persist_sparse(self, key, entries, sparse):
+        # Only fragment contents matter. An extra query must not rewrite an index
+        # or replace the live collection with a different shortlist configuration.
+        with self.store.connection() as db:
+            if not db.execute("SELECT 1 FROM retrieval_indexes WHERE key=?", (key,)).fetchone():
+                db.execute(
+                    "INSERT OR IGNORE INTO retrieval_indexes VALUES (?,?)",
+                    (
+                        key,
+                        json.dumps(
+                            {"entries": [e["id"] for e in entries], "fragments": sparse.fragments},
+                            ensure_ascii=False,
+                        ),
+                    ),
+                )
+
+    def _vectors(self, entries, settings, sid, index_key, record_collection, notes):
+        config = settings.retrieval
+        use_vectors = "embedding" in config.channels
+        if use_vectors:
+            config_key = digest(
+                [
+                    settings.local_models.embedding.model_dump(),
+                    self.models.revision(settings),
+                    config.chunk_tokens,
+                    config.chunk_overlap,
+                    config.title_in_retrieval,
+                ]
+            )
+        if record_collection:
+            keys = [index_key]
+            if use_vectors:
+                keys.extend(digest([config_key, e]) for e in entries)
+            # A queued task can outlive its session. Check ownership in the write itself.
+            with self.store.connection() as db:
+                db.execute(
+                    """INSERT OR REPLACE INTO retrieval_collections(session,keys)
+                    SELECT ?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)""",
+                    (sid, json.dumps(keys), sid),
+                )
+        if not use_vectors:
+            return None
+        vectors, missing = self.dense_vectors(entries, config_key, sid)
+        if missing:
+            self.models.schedule_index(self, missing, settings)
+            notes.append(
+                {
+                    "reason": "世界书向量索引尚未完整就绪，该通道暂时降级；构建完成后原子切换",
+                    "missing": len(missing),
+                }
+            )
+            return None
+        return dict(vectors)
+
+    async def _embed(self, query, settings):
+        start = time.perf_counter()
+        try:
+            value = await self.models.infer(
+                "embedding",
+                "embed",
+                [query],
+                settings,
+                timeout=settings.retrieval.embedding_timeout,
+                query=True,
+            )
+            return value[0], None, round((time.perf_counter() - start) * 1000, 2)
+        except Exception as exc:
+            return None, exc, round((time.perf_counter() - start) * 1000, 2)
+
+    @staticmethod
+    def _similarity(result, recall, vectors, query):
+        import numpy as np
+
+        q = np.asarray(query)
+        similarities = {i: value["vectors"] @ q for i, value in vectors.items()}
+        scores = {i: float(v.max()) for i, v in similarities.items()}
+        scores = {i: s for i, s in scores.items() if s >= recall.config.embedding_min_similarity}
+        result["embedding_scores"] = scores
+        result["rankings"]["embedding"] = sorted(
+            scores, key=lambda i: (-scores[i], entry_order(recall.by_id[i]))
+        )
+        return similarities
+
+    async def _direct(self, recall: _Recall, query: str, vectors, *, supplement=False):
+        cfg = recall.config
+        settings = recall.settings
+        lexical = self.dictionary.run(recall.lexical, query)
+        similarities = None
+        if vectors:
+            result, (q, error, ms) = await asyncio.gather(lexical, self._embed(query, settings))
+            result["channel_ms"]["embedding_query"] = ms
+            try:
+                if error:
+                    raise error
+                similarities = self._similarity(result, recall, vectors, q)
+            except Exception as exc:
+                result["diagnostics"].append({"reason": "向量召回降级", "detail": str(exc)})
+        else:
+            result = await lexical
+        ranks = result["rankings"]
+        complete = set(ranks) == set(cfg.channels)
+        if not ranks:
+            ranks["keyword"] = result["keyword"]
+            result["diagnostics"].append({"reason": "选定通道不可用，使用关键词应急召回"})
+        recall.gate(result)
+        ranks = result["rankings"]
+        result["fusion_method"] = "single" if len(ranks) == 1 else "weighted_rrf"
+        if len(ranks) > 1:
+            result["fusion_scores"] = fusion_scores(ranks, cfg)
+        ids = fuse(ranks, recall.entries, cfg)
+        if supplement:
+            ids = ids[:4]
+        result["ids"] = ids
+
+        # Fragment selection is query-specific. Defer sorting until after eligibility
+        # and fusion: auxiliary passes need at most four documents, not the book.
+        if similarities is not None:
+            import numpy as np
+
+            take = settings.local_models.rerank_fragments
+            result["fragment_hits"] = {
+                i: [vectors[i]["fragments"][int(j)] for j in np.argsort(-similarities[i])[:take]] for i in ids
+            }
+        if settings.local_models.reranker_enabled and ids and (not supplement or complete):
+            start = time.perf_counter()
+            pairs = []
+            for i in ids:
+                e = recall.by_id[i]
+                document = result.get("fragment_hits", {}).get(i) or " ".join(
+                    [retrieval_title(e, cfg), *e.get("keys", []), e["content"]]
+                )
+                pairs.append([query, document])
+            try:
+                values = await self.models.infer(
+                    "reranker", "rerank", pairs, settings, timeout=cfg.rerank_timeout
+                )
+                scores = dict(zip(ids, values, strict=True))
+            except Exception as exc:
+                complete = False
+                supported = set(result["lexical_ids"]) | set(result["bm25_scores"])
+                result["ids"] = [i for i in ids if i in supported]
+                result["diagnostics"].append({"reason": "重排不可用，仅保留独立词法证据", "detail": str(exc)})
+            else:
+                result["rerank_scores"] = scores
+                ids.sort(key=lambda i: (-scores[i], entry_order(recall.by_id[i])))
+                result["ids"] = [i for i in ids if scores[i] >= cfg.rerank_min_score]
+                result["diagnostics"].extend(
+                    {"id": i, "reason": "重排相关性低于阈值，未注入", "score": scores[i]}
+                    for i in ids
+                    if scores[i] < cfg.rerank_min_score
+                )
+            result["channel_ms"]["reranker"] = round((time.perf_counter() - start) * 1000, 2)
+        return result, complete
+
+    async def _supplement(self, recall: _Recall, result, vectors):
+        plan = recall.plan
+        ids = result["ids"]
+        cap = min(recall.settings.lore_max_entries, recall.config.fusion_count)
+        if plan.route == "both":
+            if cap == 1 and ids:
+                return
+            queries = (plan.prior,)
+            source = "history"
+        elif plan.route in ("plain", "current") and recall.config.facet_rerank and len(ids) < cap:
+            queries = facets(plan.primary, len(ids))
+            source = "facet"
+        else:
+            return
+        # Evaluate all direct evidence before closing admission. The secondary
+        # floor can only be stricter than the user's configured rerank floor.
+        floor = max(0.85, recall.config.rerank_min_score)
+        for index, query in enumerate(queries, 1):
+            part, ok = await self._direct(recall, query, vectors, supplement=True)
+            scores = part.get("rerank_scores", {})
+            record = {"source": source, "query": query, "scores": scores, "channel_ms": part["channel_ms"]}
+            result.setdefault("supplements", []).append(record)
+            if not ok:
+                result["diagnostics"].append(
+                    {
+                        "reason": "补充检索通道降级，停止补充",
+                        "detail": [d for d in part["diagnostics"] if "id" not in d],
+                    }
+                )
+                break
+            candidates = part["ids"]
+            if not candidates:
+                continue
+            winner = candidates[0]
+            if scores[winner] < floor or (len(candidates) > 1 and scores[winner] == scores[candidates[1]]):
+                record["reason"] = "补充得分不足或首位并列"
+                continue
+            if winner in ids:
+                if source != "history" or winner == ids[0]:
+                    continue
+                # The old subject may already rank below the injection limit.
+                # Reserve its place immediately after the current top result.
+                ids.remove(winner)
+                record["prioritized"] = winner
+            else:
+                record["added"] = winner
+            if source == "history":
+                ids.insert(1, winner)
+                del ids[recall.config.fusion_count :]
+            else:
+                ids.append(winner)
+            # Keep the primary score as evidence, and report the score that
+            # actually earned admission in the final result.
+            rerank_scores = result.setdefault("rerank_scores", {})
+            result["evidence"][winner] = dict(
+                part["evidence"][winner],
+                query_source=source,
+                query_index=index,
+                admitted=True,
+                channels=[name for name, hits in part["rankings"].items() if winner in hits],
+                bm25_score=part["bm25_scores"].get(winner),
+                embedding_score=part.get("embedding_scores", {}).get(winner),
+                rerank_score=scores[winner],
+                primary_score=rerank_scores.get(winner),
+            )
+            rerank_scores[winner] = scores[winner]
+            result["keyword_only"] = False
+            result["diagnostics"] = [note for note in result["diagnostics"] if note.get("id") != winner]
+            if "fragment_hits" in part:
+                result.setdefault("fragment_hits", {})[winner] = part["fragment_hits"][winner]
+            if len(ids) >= cap:
+                break
+
+    async def _expand(self, recall: _Recall, result):
+        from tavern.search.lore_admission import recursive_candidates
+
+        settings = recall.settings
+        cfg = recall.config
+        frontier = result["ids"][:]
+        # A rejected candidate from any direct pass cannot return via recursion.
+        for depth in range(1, settings.lore_recursion_depth + 1):
+            if not frontier or len(result["ids"]) >= cfg.fusion_count:
+                break
+            expanded = recursive_candidates(recall.entries, frontier, recall.examined, depth)
+            ids = list(expanded)[: cfg.candidate_count]
+            if not ids:
+                break
+            recall.examined.update(ids)
+            eligible, notes = recall.activate(ids)
+            allowed = {e["id"] for e in eligible}
+            result["diagnostics"].extend(notes)
+            ids = [i for i in ids if i in allowed]
+            supported = set(result["lexical_ids"]) | set(result["bm25_scores"])
+            accepted = [i for i in ids if i in supported]
+            if settings.local_models.reranker_enabled and ids:
+                try:
+                    scores = await self.models.infer(
+                        "reranker",
+                        "rerank",
+                        [[recall.plan.query, recall.by_id[i]["content"]] for i in ids],
+                        settings,
+                        timeout=cfg.rerank_timeout,
+                    )
+                    scored = dict(zip(ids, scores, strict=True))
+                except Exception as exc:
+                    result["diagnostics"].append(
+                        {"reason": "递归重排不可用，仅保留独立词法证据", "detail": str(exc)}
+                    )
+                else:
+                    result.setdefault("rerank_scores", {}).update(scored)
+                    accepted = [i for i in ids if scored[i] >= cfg.rerank_min_score]
+                    accepted.sort(key=lambda i: -scored[i])
+            for i in ids:
+                result["evidence"][i].update(expanded[i])
+                if i not in accepted:
+                    result["diagnostics"].append({"id": i, "reason": "递归候选与原始查询相关性不足，未注入"})
+            frontier = accepted[: cfg.fusion_count - len(result["ids"])]
+            result["ids"].extend(frontier)
+
     async def prepare(
         self,
         document,
@@ -413,20 +724,16 @@ class RetrievalEngine:
         record_collection=True,
         ooc="",
     ):
-        """Recall lore. Only story and index operations record live cache references.
+        """Recall lore. Only story and index operations record live cache references."""
+        from tavern.search.lore_admission import direct_lookup
 
-        The user's ooc text joins the query like input text, but only the story
-        part decides whether an empty or "continue" input falls back to history.
-        """
         started = time.perf_counter()
+        cfg = settings.retrieval
+        sid = session.get("id", "")
         if index_only:
-            # A warm-up has no query: only macro/timeline-dependent index entries
-            # and the configured sparse/dense indexes are needed.
             entries = await self.dictionary.run(
                 index_entries, document, snapshot.get("state", {}), session.get("persona", "")
             )
-            result = {"diagnostics": [], "channel_ms": {}}
-            ranks = {}
         else:
             story, user_input = user_input, query_input(user_input, ooc)
             turn_number = (
@@ -436,12 +743,18 @@ class RetrievalEngine:
                 [
                     document,
                     [(m["id"], m.get("retrieval_query", "")) for m in history],
+                    history[-1].get("model", history[-1].get("raw", ""))
+                    if history and continues(story)
+                    else None,
                     user_input,
                     story,
                     snapshot,
-                    settings.retrieval.model_dump(),
+                    cfg.model_dump(),
                     settings.local_models.model_dump(),
-                    session.get("id"),
+                    settings.lore_recursive,
+                    settings.lore_recursion_depth,
+                    settings.lore_max_entries,
+                    sid,
                     session.get("persona"),
                     seed,
                     turn_number,
@@ -450,283 +763,61 @@ class RetrievalEngine:
             )
             if key in self.cache:
                 return self.cache[key]
-
-            async def embedding_query():
-                started_query = time.perf_counter()
-                if "embedding" not in settings.retrieval.channels:
-                    return None, None, 0
-                try:
-                    query = await self.dictionary.run(
-                        query_text, history, user_input, settings.retrieval, story
-                    )
-                    value = await self.models.infer(
-                        "embedding",
-                        "embed",
-                        [query],
-                        settings,
-                        timeout=settings.retrieval.embedding_timeout,
-                        query=True,
-                    )
-                    return value, None, (time.perf_counter() - started_query) * 1000
-                except Exception as error:
-                    return None, error, (time.perf_counter() - started_query) * 1000
-
-            result, (query_vectors, query_error, query_ms) = await asyncio.gather(
-                self.dictionary.run(
-                    lexical_recall,
-                    document,
-                    history,
-                    user_input,
-                    snapshot,
-                    settings,
-                    session,
-                    seed,
-                    turn_number=turn_number,
-                    story=story,
-                ),
-                embedding_query(),
+            recall = await self.dictionary.run(
+                _Recall, document, history, user_input, snapshot, settings, session, seed, turn_number, story
             )
-            ranks, entries = result["rankings"], result["entries"]
-            entry_by_id = {e["id"]: e for e in entries}
-        config = settings.retrieval
-        index_key = digest([entries, config.model_dump(), "jieba-sudachi-v1"])
-        with self.store.connection() as db:
-            exists = db.execute("SELECT 1 FROM retrieval_indexes WHERE key=?", (index_key,)).fetchone()
-        if (index_only and "bm25" in config.channels) or (not exists and "bm25" in ranks):
-            _, sparse = await self.dictionary.run(sparse_index, entries, config)
-            if not exists:
-                with self.store.connection() as db:
-                    db.execute(
-                        "INSERT OR IGNORE INTO retrieval_indexes VALUES (?,?)",
-                        (
-                            index_key,
-                            json.dumps(
-                                {"entries": [e["id"] for e in entries], "fragments": sparse.fragments},
-                                ensure_ascii=False,
-                            ),
-                        ),
-                    )
-        if "embedding" in config.channels:
-            if not index_only:
-                result["channel_ms"]["embedding_query"] = round(query_ms, 2)
-            try:
-                config_key = digest(
-                    [
-                        settings.local_models.embedding.model_dump(),
-                        self.models.revision(settings),
-                        config.chunk_tokens,
-                        config.chunk_overlap,
-                        config.title_in_retrieval,
-                    ]
-                )
-                sid = session.get("id", "")
-                if record_collection:
-                    # A queued index task may finish after its session was deleted.
-                    # Check ownership in the same write statement, not in a racy preflight.
-                    with self.store.connection() as db:
-                        db.execute(
-                            """INSERT OR REPLACE INTO retrieval_collections(session,keys)
-                            SELECT ?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)""",
-                            (
-                                sid,
-                                json.dumps([index_key] + [digest([config_key, e]) for e in entries]),
-                                sid,
-                            ),
-                        )
-                vectors, missing = self.dense_vectors(entries, config_key, sid)
-                if missing:
-                    self.models.schedule_index(self, missing, settings)
-                    result["diagnostics"].append(
-                        {
-                            "reason": "世界书向量索引尚未完整就绪，该通道暂时降级；构建完成后原子切换",
-                            "missing": len(missing),
-                        }
-                    )
-                elif vectors and not index_only:
-                    import numpy as np
-
-                    if query_error:
-                        raise query_error
-                    q = query_vectors
-                    scores = {}
-                    result["fragment_hits"] = {}
-                    for eid, value in vectors:
-                        similarities = np.asarray(value["vectors"], dtype=np.float32) @ np.asarray(q[0])
-                        scores[eid] = float(similarities.max())
-                        order = np.argsort(-similarities)[: settings.local_models.rerank_fragments]
-                        result["fragment_hits"][eid] = [value["fragments"][int(i)] for i in order]
-                    scores = {
-                        eid: score
-                        for eid, score in scores.items()
-                        if score >= config.embedding_min_similarity
-                    }
-                    result["embedding_scores"] = scores
-                    ranks["embedding"] = sorted(
-                        scores, key=lambda eid: (-scores[eid], entry_order(entry_by_id[eid]))
-                    )
-            except Exception as error:
-                if index_only:
-                    raise
-                result["diagnostics"].append({"reason": "向量召回降级", "detail": str(error)})
-        if record_collection and "embedding" not in config.channels:
-            with self.store.connection() as db:
-                db.execute(
-                    """INSERT OR REPLACE INTO retrieval_collections(session,keys)
-                    SELECT ?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)""",
-                    (session.get("id", ""), json.dumps([index_key]), session.get("id", "")),
-                )
+            entries = recall.entries
+        # A change to the optional query passes never invalidates an existing index.
+        index_key = digest([entries, cfg.model_dump(exclude={"facet_rerank"}), "jieba-sudachi-v1"])
+        notes = []
         if index_only:
-            return result
-        if not ranks:
-            ranks["keyword"] = result["keyword"][: config.candidate_count]
-            result["diagnostics"].append({"reason": "选定通道不可用，使用关键词应急召回"})
-        # Gate before fusion/truncation so excluded candidates do not occupy the shortlist.
-        from tavern.conversation.context import activate_lore
-
-        eligible, gate_notes, _ = activate_lore(
-            document,
-            history,
-            user_input,
-            snapshot.get("lore", {}),
-            seed,
-            session_id=session.get("id", ""),
-            turn_number=turn_number,
-            timeline=(snapshot.get("state", {}).get("世界", {}) or {}).get("当前时间线", ""),
-            retained=(
-                {r["id"] for r in snapshot.get("lore_injections", [])}
-                | {
-                    eid
-                    for eid, old in snapshot.get("lore", {}).items()
-                    if isinstance(old, dict) and old.get("present")
-                }
-            ),
-            retrieval={
-                "ids": list(dict.fromkeys(eid for ids in ranks.values() for eid in ids)),
-                "diagnostics": [],
-            },
-            query=result["query"],
-            title_heading=config.title_in_retrieval,
-        )
-        allowed = {e["id"] for e in eligible}
-        result["diagnostics"].extend(n for n in gate_notes if n["id"] not in allowed)
-        ranks = {
-            name: [eid for eid in ids if eid in allowed][: config.candidate_count]
-            for name, ids in ranks.items()
-        }
-        result["rankings"] = ranks
-        result["fusion_method"] = "single" if len(ranks) == 1 else "weighted_rrf"
-        if len(ranks) > 1:
-            result["fusion_scores"] = fusion_scores(ranks, config)
-        result["ids"] = fuse(ranks, entries, config)
-        if settings.local_models.reranker_enabled and result["ids"]:
-            rerank_started = time.perf_counter()
-            try:
-                by_id = {e["id"]: e for e in entries}
-                pairs = [
-                    [
-                        result["query"],
-                        result.get("fragment_hits", {}).get(eid)
-                        or " ".join(
-                            [
-                                retrieval_title(by_id[eid], config),
-                                *by_id[eid].get("keys", []),
-                                by_id[eid]["content"],
-                            ]
-                        ),
-                    ]
-                    for eid in result["ids"]
-                ]
-                scores = await self.models.infer(
-                    "reranker", "rerank", pairs, settings, timeout=config.rerank_timeout
-                )
-                result["rerank_scores"] = dict(zip(result["ids"], scores, strict=True))
-                result["ids"].sort(key=lambda eid: (-result["rerank_scores"][eid], entry_order(by_id[eid])))
-                result["diagnostics"].extend(
-                    {"id": eid, "reason": "重排相关性低于阈值，未注入", "score": result["rerank_scores"][eid]}
-                    for eid in result["ids"]
-                    if result["rerank_scores"][eid] < config.rerank_min_score
-                )
-                result["ids"] = [
-                    eid for eid in result["ids"] if result["rerank_scores"][eid] >= config.rerank_min_score
-                ]
-            except Exception as error:
-                # Failure must not turn an unverified semantic suggestion into an
-                # injection. Keep only independently supported lexical candidates.
-                supported = set(result["lexical_ids"]) | set(result["bm25_scores"])
-                result["ids"] = [eid for eid in result["ids"] if eid in supported]
-                result["diagnostics"].append(
-                    {"reason": "重排不可用，仅保留独立词法证据", "detail": str(error)}
-                )
-            result["channel_ms"]["reranker"] = round((time.perf_counter() - rerank_started) * 1000, 2)
-        # All expansion precedes compilation and passes the original-query gate.
-        # Examined IDs include rejected candidates: a rejection is final this turn.
-        from tavern.search.lore_admission import recursive_candidates
-
-        examined = set(eid for ids in ranks.values() for eid in ids)
-        frontier = list(result["ids"])
-        for depth in range(1, settings.lore_recursion_depth + 1 if settings.lore_recursive else 1):
-            if not frontier or len(result["ids"]) >= config.fusion_count:
-                break
-            expanded = recursive_candidates(entries, frontier, examined, depth)
-            candidate_ids = list(expanded)[: config.candidate_count]
-            examined.update(candidate_ids)
-            if not candidate_ids:
-                break
-            eligible, notes, _ = activate_lore(
-                document,
-                history,
-                user_input,
-                snapshot.get("lore", {}),
-                seed,
-                session_id=session.get("id", ""),
-                turn_number=turn_number,
-                timeline=(snapshot.get("state", {}).get("世界", {}) or {}).get("当前时间线", ""),
-                retained={r["id"] for r in snapshot.get("lore_injections", [])},
-                retrieval={"ids": candidate_ids},
-                query=result["query"],
-                title_heading=config.title_in_retrieval,
+            if "bm25" in cfg.channels:
+                _, sparse = await self.dictionary.run(sparse_index, entries, cfg)
+                self._persist_sparse(index_key, entries, sparse)
+            self._vectors(entries, settings, sid, index_key, record_collection, notes)
+            return {"diagnostics": notes, "channel_ms": {}}
+        try:
+            vectors = self._vectors(entries, settings, sid, index_key, record_collection, notes)
+        except Exception as exc:
+            if "embedding" not in cfg.channels:
+                raise
+            vectors = None
+            notes.append({"reason": "向量召回降级", "detail": str(exc)})
+        plan = recall.plan
+        result, complete = await self._direct(recall, plan.primary, vectors)
+        if recall.sparse is not None:
+            self._persist_sparse(index_key, entries, recall.sparse)
+        result["diagnostics"].extend(notes)
+        result["query"] = plan.query
+        result["query_route"] = plan.route
+        if plan.prior:
+            result["primary_query"] = plan.primary
+        focused = complete and plan.route in ("plain", "current") and direct_lookup(plan.primary, result)
+        if focused:
+            result["diagnostics"].extend(
+                {"id": i, "reason": "明确查档，仅保留指定主体"} for i in result["ids"][1:]
             )
-            allowed = {e["id"] for e in eligible}
-            result["diagnostics"].extend(notes)
-            candidate_ids = [eid for eid in candidate_ids if eid in allowed]
-            supported = set(result["lexical_ids"]) | set(result["bm25_scores"])
-            accepted = [eid for eid in candidate_ids if eid in supported]
-            if settings.local_models.reranker_enabled and candidate_ids:
-                try:
-                    scores = await self.models.infer(
-                        "reranker",
-                        "rerank",
-                        [[result["query"], entry_by_id[eid]["content"]] for eid in candidate_ids],
-                        settings,
-                        timeout=config.rerank_timeout,
-                    )
-                    scored = dict(zip(candidate_ids, scores, strict=True))
-                    result.setdefault("rerank_scores", {}).update(scored)
-                    accepted = [eid for eid in candidate_ids if scored[eid] >= config.rerank_min_score]
-                    accepted.sort(key=lambda eid: -scored[eid])
-                except Exception as error:
-                    result["diagnostics"].append(
-                        {"reason": "递归重排不可用，仅保留独立词法证据", "detail": str(error)}
-                    )
-            for eid in candidate_ids:
-                result["evidence"].setdefault(eid, {}).update(expanded[eid])
-                if eid not in accepted:
-                    result["diagnostics"].append(
-                        {"id": eid, "reason": "递归候选与原始查询相关性不足，未注入"}
-                    )
-            frontier = accepted[: max(0, config.fusion_count - len(result["ids"]))]
-            result["ids"].extend(frontier)
-        for eid in result["ids"]:
-            result["evidence"].setdefault(eid, {}).update(
-                channels=[name for name, ids in ranks.items() if eid in ids],
+            del result["ids"][1:]
+            result["evidence"][result["ids"][0]]["direct_lookup"] = True
+        else:
+            if complete and settings.local_models.reranker_enabled:
+                await self._supplement(recall, result, vectors)
+            if settings.lore_recursive:
+                await self._expand(recall, result)
+        for i in result["ids"]:
+            evidence = result["evidence"][i]
+            if evidence.get("admitted"):
+                continue
+            evidence.update(
+                channels=[n for n, hits in result["rankings"].items() if i in hits],
                 admitted=True,
-                bm25_score=result["bm25_scores"].get(eid),
-                embedding_score=result.get("embedding_scores", {}).get(eid),
-                rerank_score=result.get("rerank_scores", {}).get(eid),
+                bm25_score=result["bm25_scores"].get(i),
+                embedding_score=result.get("embedding_scores", {}).get(i),
+                rerank_score=result.get("rerank_scores", {}).get(i),
             )
         if "fragment_hits" in result:
             result["fragment_hits"] = {
-                eid: hits for eid, hits in result["fragment_hits"].items() if eid in result["ids"]
+                i: result["fragment_hits"][i] for i in result["ids"] if i in result["fragment_hits"]
             }
         result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
         self.cache[key] = result

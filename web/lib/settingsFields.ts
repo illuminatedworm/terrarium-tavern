@@ -147,8 +147,18 @@ export const retrievalFields: SettingField[] = [
   number('retrieval.bm25_min_coverage', '关键词最低覆盖率', 0, 1, 0.05),
   number('retrieval.bm25_min_score', '关键词最低相对得分', 0, 1, 0.05),
   number('retrieval.embedding_min_similarity', '向量最低相似度', -1, 1, 0.05),
-  number('retrieval.rerank_min_score', '重排最低相关性', 0, 1, 0.05),
+  {
+    ...number('retrieval.rerank_min_score', '重排最低相关性', 0, 1, 0.05),
+    help: '整问和递归使用此门槛。单独检索旧线索或子问时，最多重排前 4 条，只补入无并列的首项，最低分取 0.85 和此设置中的较高值。',
+  },
   { path: 'local_runtime.reranker_enabled', label: '启用本地重排', type: 'checkbox' },
+  {
+    path: 'retrieval.facet_rerank',
+    label: '分项重排',
+    type: 'checkbox',
+    disabled: (value) => !value.local_runtime.reranker_enabled,
+    help: '需启用本地重排。整问只命中一条时可拆分复合问题，零命中时仅拆分明确独立的两问。最多追加两次检索，可能增加等待时间。关闭不影响历史线索分流和查档。',
+  },
   number('local_runtime.rerank_fragments', '每条重排片段数', 1, 8),
 ];
 export const retrievalAdvanced: SettingField[] = [
@@ -158,7 +168,10 @@ export const retrievalAdvanced: SettingField[] = [
   number('retrieval.bm25_k1', 'BM25 k1', 0.01, 10, 0.1),
   number('retrieval.bm25_b', 'BM25 b', 0, 1, 0.05),
   number('retrieval.gram_weight', '字符二元组权重', 0, 1, 0.05),
-  number('retrieval.query_lookback', '线索回看数量', 0, 20),
+  {
+    ...number('retrieval.query_lookback', '线索回看数量', 0, 20),
+    help: '自动检索最多参考最近几条线索。接续时沿用，换题时只查当前输入，明确兼顾两件事时可分别检索。设为 0 不带入已存线索。',
+  },
   number('retrieval.query_chars', '线索超长提示阈值（字符）', 32, 4096),
   number('retrieval.chunk_tokens', '切片长度（分词单位）', 64, 4096),
   number('retrieval.chunk_overlap', '切片重叠（分词单位）', 0, 1024),

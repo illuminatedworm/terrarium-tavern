@@ -146,9 +146,10 @@ def activate_lore(
     retrieval=None,
     query=None,
     title_heading=True,
+    prepared_entries=None,
 ):
     """Apply entry admission once; RetrievalEngine owns recursive candidate discovery."""
-    entries = lore_entries(document, "narrative")
+    entries = prepared_entries if prepared_entries is not None else lore_entries(document, "narrative")
     retrieval_ids = {eid: i for i, eid in enumerate(retrieval["ids"])} if retrieval is not None else {}
     selected, notes, checked = {}, [], set()
     # Normalize a copy; only the final context compiler records actual usage.

@@ -190,7 +190,7 @@ class SharedSettings(StrictSettings):
 
 
 class SettingsDocument(StrictSettings):
-    version: Literal[28] = 28
+    version: Literal[29] = 29
     story: StorySettings = Field(default_factory=StorySettings)
     shared: SharedSettings = Field(default_factory=SharedSettings)
     revisions: dict[str, int] = Field(default_factory=lambda: {"story": 0, "shared": 0})
@@ -569,6 +569,10 @@ def migrate_settings(raw: dict) -> SettingsDocument:
                     advisor.setdefault("model_sources", {})[channel] = "independent"
             raw["version"] = 28
             changed_scopes.add("shared")
+        if raw["version"] == 28:
+            # Fill only a missing switch. Restoring a saved false must never enable it.
+            raw["version"] = 29
+            changed_scopes.add("story")
         doc = SettingsDocument.model_validate(raw)
         # Story and Advisor update the bundled default in slot 1.
         for scope, option, legacy_hashes, default in (

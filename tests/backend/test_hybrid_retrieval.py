@@ -1,10 +1,12 @@
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from tavern.application.api import create_app
 from tavern.core.models import Settings
-from tavern.search.retrieval import SparseIndex, fuse, lexical_recall, tokenize
+from tavern.search.retrieval import RetrievalEngine, SparseIndex, fuse, lexical_recall, tokenize
 from tavern.search.retrieval_config import RetrievalSettings
 from tavern.search.retrieval_text import query_text
 
@@ -22,6 +24,115 @@ def test_query_does_not_scan_whole_history_and_uses_current_input():
 def test_long_retrieval_input_keeps_its_tail():
     text = "开头" * 2000 + "尾部人物"
     assert query_text([], text, RetrievalSettings(input_chars=64)) == text
+
+
+@pytest.fixture
+def ranked_lookup(tmp_path):
+    with closing(sqlite3.connect(":memory:")) as db:
+        models = SimpleNamespace()
+        engine = RetrievalEngine(SimpleNamespace(root=tmp_path, connection=lambda: db), models)
+        cfg = Settings(local_models={"reranker_enabled": True}, retrieval={"channels": ["keyword"]})
+
+        async def search(entries, text, score, *, history=(), snapshot=None):
+            async def infer(purpose, action, pairs, settings, **kwargs):
+                assert action == "rerank"
+                return [score(query, body) for query, body in pairs]
+
+            models.infer = infer
+            return await engine.prepare(
+                {"character_book": {"entries": entries}},
+                history,
+                text,
+                snapshot or {},
+                cfg,
+                {"id": "story", "persona": "用户"},
+                "turn",
+                record_collection=False,
+            )
+
+        yield cfg, search
+
+
+async def test_clue_selection_is_shared_by_keyword_and_rerank(ranked_lookup):
+    cfg, search = ranked_lookup
+    entries = [
+        {"id": "old", "keys": ["朱雀桥"], "content": "朱雀桥在南门。"},
+        {"id": "new", "keys": ["青石街"], "content": "青石街在北门。"},
+    ]
+    history = [{"role": "assistant", "id": "last", "retrieval_query": "朱雀桥的位置"}]
+
+    def score(query, body):
+        return 0.96 if body.split()[0] in query else 0.1
+
+    follow = await search(entries, "建在哪座城门附近？", score, history=history)
+    assert follow["ids"] == ["old"]
+    switch = await search(entries, "先放下刚才的事，去青石街。", score, history=history)
+    assert switch["ids"] == ["new"] and switch["query_sources"] == []
+    assert "朱雀桥" not in switch["query"]
+    both = await search(entries, "原计划还在。也请你查查青石街。", score, history=history)
+    assert both["ids"] == ["new", "old"]
+    assert both["evidence"]["old"]["query_source"] == "history"
+    cfg.retrieval.query_lookback = 0
+    assert (await search(entries, "原计划还在。也请你查查青石街。", score, history=history))["ids"] == ["new"]
+
+
+async def test_facets_fill_missing_evidence_without_overriding_admission(ranked_lookup):
+    from tavern.storage.store import new_snapshot
+    from tavern.story.context import compile_window
+    from tavern.story.lore import inject_lore
+
+    cfg, search = ranked_lookup
+    entries = [
+        {"id": "tea", "keys": ["茶园"], "content": "茶园清明开门。"},
+        {"id": "shop", "keys": ["书铺"], "content": "书铺掌柜姓陆。"},
+        {
+            "id": "locked",
+            "keys": ["书铺"],
+            "secondary_keys": ["茶园"],
+            "selectiveLogic": 2,
+            "content": "禁止注入的书铺。",
+        },
+    ]
+    doc = {"character_book": {"entries": entries}}
+    session = {"id": "story", "messages": [], "persona": "用户"}
+    text = "茶园什么时候开放？\n书铺掌柜姓什么？"
+
+    def score(query, body):
+        assert "禁止注入" not in body
+        return 0.95 if "\n" not in query or "茶园" in body else 0.1
+
+    result = await search(entries, text, score)
+    assert result["ids"] == ["tea", "shop"]
+    assert result["evidence"]["shop"]["primary_score"] == 0.1
+    snap = new_snapshot()
+    inject_lore(doc, session, [], snap, text, cfg, "turn", "input", result, set())
+    compiled = compile_window(doc, session, [], snap, text, cfg, [], input_id="input")
+    messages = str(compiled["messages"])
+    assert "茶园清明开门" in messages and "书铺掌柜姓陆" in messages and "禁止注入" not in messages
+    assert (await search(entries, text, score, snapshot={"lore": {"shop": {"present": True}}}))["ids"] == [
+        "tea"
+    ]
+    cfg.retrieval.facet_rerank = False
+    assert (await search(entries, text, score))["ids"] == ["tea"]
+
+
+async def test_zero_hits_only_split_independent_questions_and_respect_higher_floor(ranked_lookup):
+    cfg, search = ranked_lookup
+    entries = [
+        {"id": "a", "keys": ["南桥"], "content": "南桥收过路费。"},
+        {"id": "b", "keys": ["旧街"], "content": "旧街有旅馆。"},
+    ]
+
+    def score(query, body):
+        if "南桥" in query and "旧街" in query:
+            return 0.05
+        return 0.98 if "南桥" in body else 0.87
+
+    cfg.retrieval.rerank_min_score = 0.9
+    pair = await search(entries, "南桥收多少钱？\n旧街有旅馆吗？", score)
+    assert pair["ids"] == ["a"]
+    scene = await search(entries, "我经过南桥拐进旧街。\n那里有旅馆吗？", score)
+    assert not scene["ids"] and not scene.get("supplements")
 
 
 def test_tokenizers_load_only_the_language_resources_needed(monkeypatch):

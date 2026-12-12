@@ -146,6 +146,7 @@ class RetrievalSettings(BaseModel):
     bm25_min_score: float = Field(0.35, ge=0, le=1)
     embedding_min_similarity: float = Field(0.5, ge=-1, le=1)
     rerank_min_score: float = Field(0.5, ge=0, le=1)
+    facet_rerank: bool = Field(default=True, strict=True)
     query_lookback: int = Field(1, ge=0, le=20)
     query_chars: int = Field(512, ge=32, le=4096)
     input_chars: int = Field(2000, ge=64, le=20000)
