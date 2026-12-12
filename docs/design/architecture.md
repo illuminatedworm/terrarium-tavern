@@ -1,6 +1,6 @@
 # 应用架构与职责
 
-游玩、咨询和制卡共用模型传输与存储，各自维护独立上下文。用户开启资料调查后，剧情模型可委派调查者查阅获授权的来源。设计说明见[剧情运行时](story.md)、[参谋 agent](advisor.md)、[制卡 agent](card-author.md)和[资料调查](novel-research.md)。
+[剧情运行时](story.md)管理故事的工作窗口。[参谋 agent](advisor.md)有自己的咨询记录，每次新提问带入当前分支已提交的剧情窗口，续答和恢复沿用这次快照。[制卡 agent](card-author.md)使用独立工作区。启用[资料调查](novel-research.md)后，剧情模型可以把问题与背景交给调查者，调查者无法直接查看剧情窗口。
 
 ```mermaid
 flowchart TD
@@ -10,6 +10,7 @@ flowchart TD
     API --> ADVISOR[参谋 agent]
     STORY -->|按授权委派| RESEARCH[资料调查者]
     RESEARCH -->|报告或提问| STORY
+    RESEARCH --> SHARED
     STORY --> SHARED[共享存储、检索、传输与脚本能力]
     EDIT --> SHARED
     ADVISOR --> SHARED
@@ -22,17 +23,17 @@ flowchart TD
 | 剧情模型 | 通过工具检索、维护笔记并生成正文 | [story/agent.py](../../src/tavern/story/agent.py)；独立模型循环 |
 | 制卡 agent | 新建角色卡，编辑或适配角色卡与世界书草稿 | [character/card_author.py](../../src/tavern/character/card_author.py)；用户审阅后保存角色卡与世界书。明确授权的用户角色修改随任务成功提交 |
 | 参谋 agent | 查阅故事、咨询与联网；按明确要求更新本轮偏好 | [advisor/runtime.py](../../src/tavern/advisor/runtime.py)；使用独立咨询记录和偏好草稿 |
-| 资料调查者 | 按委派查阅参考文件或公共网页，向剧情模型报告或提问 | [novel/worker.py](../../src/tavern/novel/worker.py)。使用独立额度，文件与联网权限随任务固定 |
+| 资料调查者 | 按委派查阅参考文件或公共网页，向剧情模型报告或提问 | [novel/worker.py](../../src/tavern/novel/worker.py) 使用独立额度，启动时确定可用来源，用户可中途撤权 |
 
 [application/service.py](../../src/tavern/application/service.py) 管理游玩服务和共享资源。[ScriptRuntime](../../src/tavern/scripting/runtime.py) 执行隔离卡片脚本，[StoryRuntime](../../src/tavern/story/runtime.py) 负责回合调度与提交。
 
 ## 数据所有权与事务
 
-SQLite 是剧情和状态的权威来源。消息通过父节点构成历史，快照保存状态、记忆、世界书注入、脚本变量与对话设定草稿。完成正文处理与回调后，消息、快照、会话 head/revision 和提交事件在同一事务中生效。
+SQLite 保存正式剧情和状态。消息通过父节点构成历史，快照保存状态、记忆、世界书注入、脚本变量与对话设定。回合先保存可恢复进度。正文处理、脚本回调和必要审核完成后，消息、快照、会话 `head` 与 `revision`、[媒体计划](../guides/media.md)和提交事件在同一事务中生效。配音和生图在提交后执行，失败不回滚正文。资料调查有独立的任务记录，单独停止剧情不会停止调查。
 
 | 机制 | 约束 |
 |---|---|
-| `operation_id` | 会话内幂等；相同操作及内容返回原结果，不重复执行 |
+| `operation_id` | 同一会话内重发相同请求返回原回合，复用编号却改变内容会报冲突 |
 | `expected_revision` | 乐观并发检查，拒绝覆盖已变化的会话 |
 | 回合互斥 | 一个会话只允许一个运行或待审核回合 |
 | SSE | 观察执行，不控制生命周期；断开不取消生成 |
@@ -44,7 +45,7 @@ SQLite 是剧情和状态的权威来源。消息通过父节点构成历史，�
 
 ## 设置与恢复
 
-设置文档按 `story` 和 `shared` 持久化，运行时读取当前操作的配置快照。剧情模型、参谋 agent 与制卡 agent 独立配置模型。Agent 工作记录按回合汇集运行时事件。
+设置文档按 `story` 和 `shared` 持久化。创建故事时固定模型渠道，复制该渠道的新故事[消息适配](../guides/message-adapter.md)默认值。之后可以在同一渠道内切换提供商和模型。参谋 agent 默认跟随剧情模型，也能在同渠道单独选择。制卡 agent 使用独立的模型设置。
 
 数据库格式版本、升级前备份与迁移规则见[设置 API](../reference/settings-api.md#数据库与设置迁移)；不支持的版本在写入前报错。
 
@@ -62,7 +63,7 @@ SQLite 是剧情和状态的权威来源。消息通过父节点构成历史，�
 
 ## 脚本与资源隔离
 
-角色 HTML 运行在不含 `allow-same-origin` 的 sandbox iframe 中，桥接检查来源窗口和随机通道。服务端脚本 realm 阻止网络、不接触 API 密钥、每回合重新建立；持久数据必须通过变量 API 保存。
+角色 HTML 运行在不含 `allow-same-origin` 的 sandbox iframe 中，桥接检查来源窗口和随机通道。阅读面板可以读取展示数据、请求填写输入框，不能直接写入变量、消息或世界书。获得脚本权限后，后台在每个回合独立的隔离环境（realm）中执行脚本和回调，获准的变更随回合提交。权限和接口见[兼容矩阵](../guides/compatibility.md)。
 
 卡片没有角色脚本、消息脚本、InitVar 且 MVU 数据为空时，回合先由 Runtime 按 SDK 语义在内存中维护镜像，遇到启用的正则、变量补丁或消息脚本时才建立 realm 并装入当前镜像。结果与始终建立 realm 一致，但不用 MVU 的对话因此不必启动后台浏览器。
 
@@ -75,7 +76,7 @@ CSP 与请求拦截之外，桌面 realm 在每个文档（含新建子 frame）
 - 页面拥有独立来源，网络请求只能由资源回调提供内容，不能访问主界面的 cookie、启动令牌或原生能力。
 - Android 脚本取消或超时会重置所在进程，进程内的环境随之失效，之后可重新启动新环境；另一类进程不受影响。
 
-解析卡片外部依赖时，优先复用卡级缓存或旧会话已落盘的内容，缺失项下载后按哈希缓存。解析结果回填卡级清单，每个故事保存自己的依赖清单。隔离页面中的 esbuild-wasm 只读取清单内的 ES 模块，离线打包；缺失模块直接报错。lodash、jquery、zod、yaml 映射到兼容 SDK 的全局对象，详见[兼容矩阵](../guides/compatibility.md)。`npm run build:sdk` 同时打包脚本工具及其许可，用户无需另装 Node.js；桌面使用 Playwright 自带的 Node 驱动。
+解析卡片外部依赖时，优先复用卡级缓存或旧会话已落盘的内容，缺失项下载后按哈希缓存。每个故事保存自己的依赖清单，同一个 URL 的不同内容按清单中的哈希区分。隔离页面中的 esbuild-wasm 只读取清单内的 ES 模块，离线打包，缺少模块会报错。lodash、jquery、zod、yaml 映射到兼容 SDK 的全局对象。`npm run build:sdk` 同时打包脚本工具及其许可。桌面运行已构建的应用时使用 Playwright 自带的 Node 驱动。
 
 服务只监听 loopback，并校验 Host/Origin。API 密钥保存在后端配置，设置响应只提供配置状态；完整备份包含这些密钥，需按私有数据保存。ChatGPT 凭据单独绑定当前安装，迁移后重新连接。窗口、日志、索引和模型权重有不同生命周期。
 

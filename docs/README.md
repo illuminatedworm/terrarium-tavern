@@ -1,6 +1,6 @@
 # 文档导航
 
-按安装、使用、角色卡制作和开发任务查阅。游玩、制卡和咨询分别使用自己的模型与上下文。
+先按任务找使用指南。需要核对数据归属或调用顺序时，再读设计和接口参考。参谋 agent 默认跟随剧情模型，每次新咨询会带入本分支已提交的剧情窗口。
 
 当前源码版本为 **v0.9.5（实验阶段）**。Windows x64 便携包和 Android ARM64 APK 见 [GitHub 发布页](https://github.com/illuminatedworm/terrarium-tavern/releases)。历史里程碑、版本变化与升级注意事项见[版本记录](changelog.md)。
 
@@ -15,6 +15,7 @@
 | 阅读旧剧情、编辑、重生成和创建分支 | [阅读、编辑与分支](guides/story-history.md) |
 | 配置媒体服务、试听音色和准备参考图 | [配音与生图设置](guides/media.md) |
 | 咨询剧情、查资料、调整参谋 agent 模型和上下文 | [参谋 agent 聊天](guides/advisor.md) |
+| 导入参考文件、授权联网并跟踪调查任务 | [资料调查](design/novel-research.md) |
 | 配置世界书检索或排查未命中 | [世界书检索](guides/retrieval.md) |
 | 管理独立世界书、挂载到对话和设置新建对话默认项 | [世界书库与挂载](guides/worldbooks.md) |
 | 移除已经注入的世界书内容 | [中途注入移除](guides/lore-removal.md) |
@@ -30,7 +31,7 @@
 |---|---|
 | 参考文件、联网调查与报告送达 | [资料调查](design/novel-research.md) |
 | 剧情窗口、笔记与恢复 | [剧情架构](design/story.md) |
-| 独立参谋 agent 上下文、工具与偏好提交 | [参谋 agent 设计](design/advisor.md) |
+| 参谋 agent 的剧情快照、咨询记录与偏好提交 | [参谋 agent 设计](design/advisor.md) |
 | 编辑草稿、连续上下文与保存 | [制卡 agent 设计](design/card-author.md) |
 | 制卡工具、引用与续接接口 | [制卡 agent 工具协议](reference/card-author-tools.md) |
 | 外部搜索限量、网页分页与来源完整性 | [联网工具协议](reference/web-tools.md) |

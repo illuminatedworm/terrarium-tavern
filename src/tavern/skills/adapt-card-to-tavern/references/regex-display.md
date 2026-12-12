@@ -7,9 +7,9 @@
 1. Runtime 把 `patch_state` 的 JSON Patch 应用到 `stat_data`，保存完整变量快照。补丁日志不进入消息正文，也不是正则输入。
 2. 正则处理消息文本，分别得到模型文本与展示文本；开场和助手回复用 `placement: [2]`，用户输入用 1。展示正则负责挂载前端，前端读取已提交的快照。
 3. 展示文本被拆成消息内内容块与独立面板，每个 HTML 界面在各自的 iframe 中隔离，前、中、后的正文都保留。脚本引用 `stat_data`、`getMvuData` 或 `getAllVariables` 的面板放到右侧 MVU 区并读取最新对话快照；普通 HTML 和无脚本状态栏留在消息原位置。
-4. iframe 已注入兼容 SDK。右侧面板用 `Mvu.getMvuData({type:'chat'}).stat_data` 读取快照；`getMvuData` 只能通过 `Mvu` 调用。历史楼层用 `Mvu.getMvuData({type:'message',message_id:getCurrentMessageId()})`。当前 JS API 同时提供全局函数与 `TavernHelper` 命名空间；`getChatMessages().data` 是旧变量读取别名。通过公开的 `Mvu` API 访问变量，执行核心在调用 `Mvu.parseMessage` 时按需加载，内部的 `MVUReference` 不作为接口。
+4. 带脚本的 iframe 由宿主注入兼容 SDK。右侧面板用 `Mvu.getMvuData({type:'chat'}).stat_data` 读取最新快照。历史楼层用 `Mvu.getMvuData({type:'message',message_id:getCurrentMessageId()})`。`getChatMessages` 返回数组，`getChatMessages(getCurrentMessageId())[0].data` 是该楼层变量的旧别名。调用 `Mvu.parseMessage` 时按需加载执行核心，不直接依赖内部的 `MVUReference`。
 
-前端只读取变量，不调用模型。网络请求和未缓存的 CDN 不可用，必要依赖须按项目资源流程缓存。文字与 Markdown 展示可直接用变量宏（见 `runtime-guide.md`），不必改成 JavaScript 面板。
+展示面板只能读取已有快照，不能直接改写变量、消息或世界书，也不提供完整世界书或模型调用。独立保存表单输入等界面状态。必要依赖须按项目资源流程缓存。文字与 Markdown 可直接用变量宏（见 `runtime-guide.md`）。
 
 ## 写入卡片字段
 
@@ -49,7 +49,7 @@
 - 面板能力声明写在 `<meta name="tavern-capabilities" content="…">` 中，是本项目扩展，原生酒馆不识别：
   - `display-only`：面板只展示，后台不重演其脚本。已有卡确认不存在服务端回调和初始化副作用后才可添加，不根据代码关键词猜测。
   - `live-state`：模板不变时复用 iframe，快照更新后触发 `eventOn('tavern_state_updated', (state, previous) => …)`，处理器重新读取变量并更新 DOM。新建纯展示面板使用 `display-only live-state`，启动时绘制一次并监听该事件。
-  - `suspend`：离屏时可销毁 iframe，须实现 `window.TavernPanel.save()` / `restore(saved)`，保存全部临时表单与界面状态；持久变量仍通过原 API 提交。
+  - `suspend`：离屏时可销毁 iframe，须实现 `window.TavernPanel.save()` / `restore(saved)`，保存全部临时表单与界面状态。持久变量由获授权的剧情回合提交。
   - `shared-assets`：允许复用资源，不依赖匿名 style 节点或内联 URL 身份。
   - 未声明的旧卡保留完整的执行与交互生命周期。
 - 带脚本的面板需要对话开启脚本权限；关闭时显示“面板已暂停”，纯 HTML/CSS 仍在禁用脚本的 iframe 中展示。

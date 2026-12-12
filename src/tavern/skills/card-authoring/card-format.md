@@ -1,6 +1,6 @@
 # 角色卡数据格式
 
-本项目按 Character Card V2 读取角色卡：`spec` 为 `chara_card_v2`，正文字段在 `data` 下。新草稿使用 V2；旧卡可能是未包装对象，以 `overview` 返回的根路径为准。
+新草稿使用 Character Card V2，`spec` 为 `chara_card_v2`，正文字段在 `data` 下。导入的 V3 卡也可使用 `data` 包装。未包装的卡从根对象读取，不能仅凭存在 `data` 字段判断。编辑路径以 `overview` 返回的根路径为准。
 
 ## 路径与编辑
 

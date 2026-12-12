@@ -18,7 +18,7 @@
 - 切换提供商时，原提供商的当前值移入记录，再取出目标提供商的记录作为当前值；没有记录时使用空模型、空路径和 `chat_completions`（官方渠道固定为 Responses）。
 - 该映射整体 PATCH（如 `model.provider_connections`），与当前提供商及三个字段在一次请求中保存，支持页面撤回和设置导入导出。
 
-游玩、制卡和参谋 agent 的对话级 `model_selection` 包含当前 `provider_id/model`，以及可选的 `provider_models`（其他提供商在此对话中上次选择的模型名）。后者由服务器在切换时更新，不改变全局模型名。对话所选的协议和路径通过相应角色的 `provider_connections` 查找，不从另一提供商继承。游玩和制卡允许 `model: ""`，表示所选提供商尚未配置模型，此时禁止发送。现有对话与分支继承这些记录。
+游玩、制卡 agent 和参谋 agent 的对话级 `model_selection` 保存当前 `provider_id` 和 `model`。可选的 `provider_models` 记录这次对话在其他提供商上用过的模型名。切换提供商时服务器更新这份记录，全局设置不变。协议和路径按本角色、当前提供商的配置读取。游玩和制卡 agent 允许保存 `model: ""`，此时需先选模型才能发送。
 
 `GET /api/sessions/{sid}` 返回的 `story_connection_missing` 表示对话指定的剧情提供商在当前渠道不可用。读取仍保留原选择，用户可以在输入区重新选择连接。剧情生成必须通过连接校验。
 
@@ -30,7 +30,7 @@
 
 ## 读取与写入
 
-`GET /api/settings` 返回 `version`、两个配置范围、`revisions`、设置页面目录 `pages` 和提示词目录 `prompt_definitions`。提供商只返回 `has_api_key`，不返回密钥原文。
+`GET /api/settings` 返回 `version`、两个配置范围、`revisions`、设置页面目录 `pages` 和提示词目录 `prompt_definitions`。提供商不返回密钥原文。`has_api_key` 表示已保存专用密钥，`uses_env_api_key` 表示普通 API 的文本生成和连接检查当前使用后端环境变量 `TAVERN_API_KEY`。这两个状态由后端计算。
 
 已持有完整设置的客户端可传 `story_revision` 和 `shared_revision` 两个查询参数。响应包含最新 `revisions` 和按范围分组的 `changes`。两者均已是最新时，`changes` 为 `{}`。读取时只补回修订号不同的范围，页面和提示词目录沿用初次读取的内容。
 
@@ -62,8 +62,8 @@ Content-Type: application/json
 - 下一次修改使用成功响应中的修订号。上例省略了 `known_revisions`，会收到完整的公开设置文档。
 - 自定义缓存字段和请求参数保留 JSON 值的类型。将数字 `1` 改成布尔值 `true` 会更新修订号，增量回执返回布尔值。
 - 字段路径使用点分形式，如 `model.reply_tokens`。提供商引用、预算关联和字段类型整体校验后写入。
-- 更新 `shared.providers` 时应带上其余提供商。已有提供商的 `api_key` 留空或省略表示保留密钥，不能用空字符串清空。
-- `capability` 与 `capability_key` 由连接检查维护，不能通过 PATCH 写入。
+- 整体更新 `shared.providers` 时应带上其余提供商。已有提供商的 `api_key` 留空或省略表示保留密钥。按字段路径更新也遵循相同规则。连接创建后不能更换 `auth_mode`，也不能单独修改 `id`。
+- `capability` 与 `capability_key` 由连接检查维护，不能通过 PATCH 写入。更换模型、接入或凭据时清除关联的检查结果。保存检查结果前，服务端核对实际连接，SIWC 还会核对本次授权。
 
 常用偏好保存在 `shared.preference_presets`，默认为空数组。每项包含唯一的 `id`、`name`（最多 80 个字符）和 `content`，三者都不能只含空白，偏好原文保留换行和空格。通过 `PATCH /api/settings/shared` 整体更新列表；设置页标识为 `shared.preference_presets`，支持修订检查和页级撤回。常用偏好只是可复用内容，不会自动关联或更新会话的 `turn_preference`。
 
@@ -73,7 +73,7 @@ Content-Type: application/json
 
 **主提示词选项**。剧情模型的 `system_prompt`、 `shared.advisor.system_prompt` 和 `shared.card_author_config.system_prompt` 使用同一种结构。每项包含 `active`（整数 1～4，初始 1）及四个按编号排列的 `options`。每个选项保存 `text` 和 `name` 字符串，空名称显示编号。可通过相对路径 `system_prompt.options.1.text` 或 `system_prompt.options.1.name` 单独更新第二项，索引从 0 开始。通过 `system_prompt.active` 切换生效项，运行时读取对应的完整文本，包含显式空白。提示词目录中这三项的 `choices` 为 `true`，`default` 给出第一项的内置文本。
 
-**`story.tools.parallel_tool_calls`**：严格布尔值，默认 `true`，旧设置缺少时按开启处理。对应“工具与记忆”页的“单次允许多个工具调用”，只控制剧情模型。关闭示例：`PATCH /api/settings/story`，`changes` 为 `{"tools.parallel_tool_calls":false}`。
+**`story.tools.parallel_tool_calls`** 对应「工具与记忆」中的「单次允许多个工具调用」，只控制剧情模型。默认 `true`，仅接受布尔值。关闭时向 `PATCH /api/settings/story` 提交 `"changes":{"tools.parallel_tool_calls":false}` 和当前修订号。
 
 **`shared.model_request_mode`**：`auto`（默认，保持各调用方原有方式）、`stream`（普通 API 统一流式）或 `non_stream`（普通 API 统一非流式）。通过 `PATCH /api/settings/shared` 写入，如 `{"model_request_mode":"stream"}`；属于 `shared.web` 页面（“联网与代理”），支持该页撤回。配置进入每次操作的运行时快照，覆盖各角色的模型生成请求。OpenAI 官方渠道始终流式；独立的 compact、向量、目录和缓存管理端点使用各自的请求方式。
 
@@ -81,6 +81,7 @@ Content-Type: application/json
 
 - `GET /api/debug/failed-requests?offset=0` 按时间倒序分页返回 HTTP 信息（每页最多 100 条）和记录总数。`offset` 是从 0 开始的记录偏移条数，默认 0，无固定上界，越过末尾返回空列表。
 - `GET /api/debug/failed-requests/{UUID}` 下载对应 ZIP，不提供任意路径访问。
+- `DELETE /api/debug/failed-requests` 清除允许删除的记录，返回删除数 `removed` 和受保护数 `protected`。列表和清理只处理请求日志目录中按程序编号命名的文件。
 - 记录格式、正文限额、脱敏和清理规则见[杂项设置](../guides/settings.md#杂项)。
 
 **`shared.debug_story_prefix`**：严格布尔值，默认 `false`，属于 `shared.misc` 页，支持自动保存、页面撤回和个人设置导入导出，从下一次剧情运行生效。只在运行时内存中保留最近两次 SDK 序列化后的生成请求正文，比较结果通过 `story_prefix_debug` 回合事件返回，不包含参数原文：
@@ -93,7 +94,7 @@ Content-Type: application/json
 
 **`shared.unicode_story_enabled`** 是「杂项」页的局部 Unicode 码点传输总开关，接受严格布尔值，默认 `false`。`PUT /api/sessions/{sid}/story/tools` 接收可选布尔 `unicode_story`，省略时保留当前对话值，与工具设置共用 `expected_revision` 及会话互斥检查。新回合在两个值均为 `true` 时采用局部码点格式，失败续接沿用原回合的格式。 [设置指南](../guides/settings.md#unicode-码点传输)
 
-**`shared.kemini`**：属于 `shared.misc` 页面，包含默认关闭的 `enabled`、`normal_disclaimer_enabled` 及十三项可编辑文本，复用共享设置的 PATCH、修订检查和页面撤回。
+**`shared.kemini`** 位于 `shared.misc` 页面，提供 `enabled` 和 `normal_disclaimer_enabled` 两个开关（默认都关闭）与十项可编辑文本。保存、修订检查和撤回沿用共享设置。
 
 - `enabled` 只允许创建并继续 Kemini 实验对话，本身不改变任何对话。为 `false` 时，`POST /api/sessions` 拒绝 `kemini: true`，已有 Kemini 实验对话的生成回合也被拒绝。
 - 免责声明只在 Kemini 实验对话中、且 `normal_disclaimer_enabled` 为 `true` 时生效。主开关关闭时保留其保存值，界面置灰。
@@ -104,7 +105,20 @@ Content-Type: application/json
 
 `PUT /api/sessions/{sid}/options` 接受 `expected_revision` 及需修改的会话字段，省略的字段保持原值。`update_variables` 是对话级布尔偏好，默认 `false`，在输入框勾选时立即保存，分支和个人数据包保留；回合请求仍显式传入当轮的 `update_variables`。
 
-`POST /api/sessions` 和 `POST /api/sessions/{sid}/turns` 收到未定义的字段时返回 422。
+`POST /api/sessions` 和 `POST /api/sessions/{sid}/turns` 收到未定义的字段时返回 422。常用操作如下。
+
+| 操作 | 请求与返回 |
+|---|---|
+| `POST /api/turns/{tid}/review` | `accept` 必须是 JSON 布尔值。`true` 提交整轮，`false` 拒绝并终止该草稿。缺失、数字或字符串返回 422，保留待审核状态 |
+| `PUT /api/cards/{cid}/permission` | `enabled` 必须是布尔值。建议带 `expected_revision`，过期返回 409。只修改书架卡，已有故事不受影响 |
+| `PUT /api/sessions/{sid}/script-permission` | 必填 `enabled` 和 `expected_revision`，仅修改当前故事。`changes_only=true` 返回新修订号和权限 |
+| `DELETE /api/personas/{pid}` | 查询参数 `expected_version` 可选。界面传入确认删除时的版本，版本过期返回 409。保留已有故事的身份快照 |
+| `POST /api/sessions/{sid}/fork` | `message_id` 必须指向本故事的 AI 回复。传入 `expected_revision`，存在活跃调查时需 `confirm_novel=true`。`changes_only=true` 仅返回新故事的 `id` |
+| `PUT /api/sessions/{sid}/cache-breakpoint` | `changes_only=true` 仅返回 `revision` 和断点的 `auto`、`message`、`follow`、`effective_id`、`reason` 五个 `cache_breakpoint_` 字段 |
+| `PUT /api/sessions/{sid}/messages/{mid}/version` | 指定目标 `head` 与 `expected_revision`。仅允许切换最新回复的同轮版本 |
+| `DELETE /api/sessions/{sid}/lore-injections/{anchor_id}/{entry_id}` | 请求体传 `expected_revision`。条目编号作为 URL 路径末段编码，可包含斜杠 |
+
+切换版本和移除注入时，查询参数 `reader=true` 返回与 `GET /api/sessions/{sid}?reader=true` 相同的[阅读数据](../design/story.md)。顶层 `snapshot` 保留完整当前状态，单条历史消息仅带展示所需字段。省略这些可选查询参数时沿用完整响应。
 
 会话的 `kemini` 是创建时固定的布尔值（`POST /api/sessions` 的可选字段，默认 `false`），只允许 `channel_origin` 为 `standard`。会话更新接口不能修改它；分支与数据包原样继承，导入时按同样约束校验。剧情消息的 `auxiliary` 为 `{kind: thinking|disclaimer|extra, text: string}[]`，旧消息为空列表；`kemini_auxiliary` SSE 事件的 `items` 替换当前响应的辅助记录，沿用事件序号去重。
 
@@ -114,7 +128,7 @@ Content-Type: application/json
 
 ## SIWC 账号接口
 
-提供商保存 `auth_mode: api_key | chatgpt_subscription`（缺省为 `api_key`）及可空的 `chatgpt_account_id`。账号引用可以随设置迁移，但账号元数据、Client ID、host ID 和令牌不进入设置数据库及导出包。没有本地注册记录的引用显示为需要重新连接。
+提供商的 `auth_mode` 可取 `api_key`（默认，普通 API）、`openai_api_key`（官方 API）或 `chatgpt_subscription`（SIWC）。SIWC 通过可空的 `chatgpt_account_id` 引用本机账号。设置迁移可携带引用，不携带账号元数据、Client ID、host ID 或令牌。目标设备没有对应注册记录时需重新连接。
 
 以下接口受本地访问／跨来源边界保护。账号操作立即生效，不属于设置修订或撤回。
 
@@ -144,6 +158,7 @@ API 不返回授权 URL、state、nonce、PKCE verifier 或令牌。OAuth 回调
 | `GET /api/worldbooks` | 摘要数组：`id`、`name`、`revision`、`created`、`entries`（条目数） |
 | `POST /api/worldbooks` | `{name, book}`，新建或导入，返回完整记录 |
 | `POST /api/worldbooks/prepare-import` | multipart `file`，返回经校验和用途转换的世界书 JSON，供编辑器加入草稿 |
+| `POST /api/cards/{cid}/lorebook` | multipart `file`，把世界书条目追加到书架角色卡。与上一个接口一样，文件上限为 32 MiB，超限拒绝整个文件 |
 | `GET /api/worldbooks/{id}` | 完整记录，含 `book` |
 | `PUT /api/worldbooks/{id}` | `{name, book, expected_revision}`；修订号不一致返回 409 |
 | `DELETE /api/worldbooks/{id}` | 删除书库记录；已挂载的对话保留各自副本 |
@@ -151,6 +166,11 @@ API 不返回授权 URL、state、nonce、PKCE verifier 或令牌。OAuth 回调
 | `GET /api/cards/{cid}/defaults` | `{persona_id, worldbook_ids, version}`，未设置时 `version` 为 0。新故事向导使用 `setup=true` 同时取得 `settings`，带两个设置修订号时只返回对应设置增量 |
 | `PUT /api/cards/{cid}/defaults` | `{persona_id, worldbook_ids, expected_version}`；只影响新建对话的预选项 |
 | `PUT /api/sessions/{sid}/worldbooks` | `{worldbook_ids, reload, expected_revision, operation_id}`；按顺序设定挂载，`reload` 只能包含仍挂载的书 |
+| `PUT /api/sessions/{sid}/lorebook` | `{document, expected_revision, operation_id}`，只取提交文档的 `character_book` |
+| `GET /api/sessions/{sid}/card-sync` | 返回书架卡的名称、ID、修订号和可选差异项 |
+| `POST /api/sessions/{sid}/card-sync` | `{keys, card_revision, expected_revision, operation_id}`，按所选差异项同步。书架版本不符返回 409 |
+
+以上三种对话设定写入默认返回完整会话，加 `?reader=true` 时返回阅读视图。编辑只需读取当前回复及其快照。当前进度没有开场白或角色回复时，不能创建设定版本。
 
 `POST /api/sessions` 可选 `worldbook_ids`（按挂载顺序，不可重复）。挂载把书库条目复制进对话级角色卡的 `character_book`，每个副本获得新的条目 ID；`card_data` 保持书架副本。剧情快照的可选字段 `worldbooks` 记录 `[{id, name, revision, entries}]`：书库 ID、挂载时的名称与修订号，以及该书在本对话中的条目 ID；缺少该字段表示没有挂载。这份记录不在卡片文档里，因此不会进入模型输入。
 
@@ -166,7 +186,7 @@ API 不返回授权 URL、state、nonce、PKCE verifier 或令牌。OAuth 回调
 | 接口 | 请求与响应 |
 |---|---|
 | `GET /api/data-transfer` | 返回可导出的用户角色、世界书、角色卡（含 `defaults`）和对话简表 |
-| `POST /api/data-transfer/export` | JSON：`settings`、`include_api_keys`、`include_novel_files`（默认 `true`）、`personas`、`worldbooks`、`cards`、`sessions`、`browser_preferences`；四组条目为 ID 数组，响应为 ZIP 附件 |
+| `POST /api/data-transfer/export` | 布尔字段 `settings`、`include_api_keys`、`include_novel_files` 分别默认 `true`、`false`、`true`。`personas`、`worldbooks`、`cards`、`sessions` 是 ID 数组，`browser_preferences` 是阅读偏好对象。响应为 ZIP 附件 |
 | `POST /api/data-transfer/preview` | multipart `file`；返回类别和条目预览、`sha256`、`settings_revisions` |
 | `POST /api/data-transfer/import` | multipart `file` 与 JSON 字符串 `options`；包含预览的 `sha256`、`restore_settings`，恢复设置时还需 `settings_revisions` |
 
@@ -174,13 +194,14 @@ API 不返回授权 URL、state、nonce、PKCE verifier 或令牌。OAuth 回调
 
 对话、角色卡和世界书按各自的原列表顺序导出。导入后的新条目保留数据包中的相对顺序，导入响应中的对应 ID 数组也按此顺序返回。
 
-角色卡记录附带 `defaults`（`persona_id`、`worldbook_ids`），导出时只保留同一包中的用户角色和世界书，导入时随新身份重映射。对话快照中的挂载记录同样重映射到包内世界书；未随包的世界书保留原名称，显示为“书库中已删除”。
+角色卡的 `defaults`（`persona_id`、`worldbook_ids`）只保留同包中的用户角色和世界书，导入时改用新 ID。对话中已经挂载的副本始终保留。原书在包内时挂载记录指向新导入的书，未随包时保留原书名和来源 ID。只有目标书库中存在相同来源 ID，才能重新载入该书。
 
 ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-tavern-personal-data`。导入支持从版本 1 到[当前导出版本](#当前格式与旧剧情)的所有格式。旧版程序拒绝读取新版包。
 
 | 版本 | 新增 |
 |---|---|
 | 1–3 | 视为没有世界书库；旧剧情的兼容限制见[数据库与设置迁移](#数据库与设置迁移) |
+| 4 | 独立世界书库、角色卡默认项和故事挂载记录 |
 | 5 | 普通正文响应及原生结束轨迹 |
 | 6 | 开场白的永久锁定状态 |
 | 7 | 参考文件与调查记录 |
@@ -201,11 +222,12 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 | 24 | 已提交的世界书入选记录和原剧情锚点 |
 | 25 | Gemini 3.8 和 OpenAI Realtime 的默认音色、角色绑定与配音任务可携带云端音色 ID |
 | 26 | Chat Completions 生图配置和任务 |
+| 27 | 参谋 agent 按渠道保存默认模型来源，移除近期剧情轮数。旧包导入时同步移除该选项 |
 
 - 限额：上传最多 256 MiB，解压最多 512 MiB，清单最多 64 MiB、文件最多 20000 个。
-- 导入校验资源哈希、记录类型和完整分支图，再在单一数据库事务中创建新身份、重映射消息和状态引用。附件写入失败时回滚数据及本次新建的文件。
+- 导入时先核对文件与预览的 `sha256`，再校验资源哈希、记录类型和分支图。一次数据库事务创建新身份，只改写运行时持有的引用。即使变量键、正文或工具原文恰好等于旧 ID，原值也保留。导入失败时回滚数据库写入。若磁盘故障已使数据库自动回滚，可能留下未被引用的文件。
 - 运行中的所选对话不能导出；恢复设置时还校验全局修订号，并拒绝覆盖运行中的任务。
-- 导出 API Key 默认关闭；导入时只有提供商地址和标识完全一致才保留本地已有密钥。恢复后的模型能力检查结果清空。
+- 导出 API Key 默认关闭。从不含密钥的包恢复设置时，只有提供商地址、标识和连接方式都相同才沿用本地密钥。Exa 和 Tavily 沿用当前密钥。恢复后清空模型能力检查结果。
 - 对话包保留会话自己的角色资源和上下文轨迹，排除可重建的索引、模型权重、未提交回合以及制卡 agent 对话/草稿。完整目录迁移使用 CLI 完整备份。
 
 ## 消息适配
@@ -214,11 +236,14 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 
 `GET /api/message-adapter/types?lane=story` 返回该调用链的类型目录、标签和四种协议的默认规则；`lane` 也可为 `card_author` 或 `advisor`。
 
-`story` 的 `novel_research`（资料调查消息）和 `novel_status`（资料调查运行状态）允许配置发送角色：Google GenAI（`gemini`）默认 `user`，其他协议默认 `system`，显式设置的映射优先。全局「资料调查」页的“消息适配”只展示这两个类型，直接编辑 `story.model.message_adapter`，与“模型与生成 → 普通 API”共用配置。该页的撤回范围同时包含 `novel_research` 和 `model.message_adapter`；撤回共享映射时两处入口同步更新。
+「资料调查」页只展示 `novel_research`（资料调查消息）和 `novel_status`（运行状态）。它们发给剧情模型，`gemini` 默认用 `user`，其他协议默认用 `system`。这里和「模型与生成」编辑同一份渠道设置。
+
+- 普通 API 对应 `story.model.message_adapter`，官方渠道对应 `story.official_model.message_adapter`。官方剧情模型尚未配置时，新故事使用协议默认映射。
+- 「撤回本页修改」同时撤回 `novel_research` 和两个渠道的消息适配。若本次打开设置后才创建官方配置，撤回保留该模型，适配恢复为打开设置时普通渠道的映射副本。
 
 对话配置使用 `GET/PUT /api/sessions/{sid}/message-adapter`，制卡使用 `GET/PUT /api/card-author/conversations/{wid}/message-adapter`。GET 返回 `revision`、按调用链组织的 `config` 和 `lanes` 类型目录。PUT 提交 `{"expected_adapter_revision":0,"config":{...}}`，成功返回完整新值。这个修订号独立于剧情／草稿修订号，运行中也可保存；下一次模型调用读取新值，同一次调用的重试保持原快照。
 
-全局 adapter 默认值只在创建对话时复制，分支复制父对话的当前设置；全局修改不影响已有对话。持久化保存在 `message_adapter_configs`，随对话删除和备份管理。
+新建故事按所选渠道复制默认映射，制卡 agent 使用 `shared.card_author.message_adapter`。已有对话保留各自副本，分支复制父对话的当前设置。`lanes[].api_mode` 按该对话选择的提供商返回，官方渠道固定 `responses`。副本保存在 `message_adapter_configs`，随对话删除和备份。
 
 ## 页级撤回
 
@@ -381,6 +406,7 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 | [core/settings.py](../../src/tavern/core/settings.py) | 设置模型、迁移、运行时投影 |
 | [application/settings_api.py](../../src/tavern/application/settings_api.py) | 修订校验、保存和页级撤回 |
 | [application/settings_view.py](../../src/tavern/application/settings_view.py) | 页面和提示词目录、密钥脱敏与增量回执 |
-| [storage/store.py](../../src/tavern/storage/store.py) | 数据库版本检查、备份与持久化 |
+| [storage/schema.py](../../src/tavern/storage/schema.py) | 数据库版本检查、迁移前备份和升级顺序 |
+| [storage/store.py](../../src/tavern/storage/store.py) | 事务、会话与设置持久化 |
 | [useSettingsEditor.ts](../../web/composables/useSettingsEditor.ts) | 保存队列、草稿与响应合并 |
 | [test_settings_document.py](../../tests/backend/test_settings_document.py) | 设置范围、迁移、密钥保护与并发行为 |

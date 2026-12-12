@@ -1,48 +1,77 @@
 # 配音与生图设置
 
+配音、生图和让剧情模型看图是三个独立开关，**新故事默认都关闭**。先配好服务，再到需要的故事里授权。配音和生图在正文提交后才开始，拒绝审核不会发起生成。
+
 ## 选择渠道与生效范围
 
-1. 在「设置 → 游玩 → 配音与生图」选择「角色配音」或「剧情插图」。普通 API 与 OpenAI 官方各有一套配置，连接和密钥在「管理提供商」维护。
-2. 选择提供商和模型，也可以手动填写模型名。普通 API 默认使用兼容 HTTP 接口，在「高级设置」可改协议、API 路径、生成参数和每轮额度。切回同一提供商时会恢复上次配置。
-3. 切换标签可编辑或试用渠道，点击「使用此渠道」才切换生效渠道。「试听」和「试生成图片」允许修改样例。点「生成试听」或「生成测试图」会使用面板所示提供商和模型的额度，结果只在面板临时展示。**豆包尚未转正的后付费复刻音色 `custom_speaker_id` 首次合成即转正并收取音色槽位费，试听也算首次合成。** [火山引擎声音复刻 API](https://docs.volcengine.com/docs/doubao-voice/sound-replica-api-v3?lang=zh)
+1. 在「设置 → 游玩 → 配音与生图」选择「角色配音」或「剧情插图」。两项可各自使用普通 API 或 OpenAI 官方 API。连接与密钥在「管理提供商」维护。ChatGPT 登录订阅不能用于媒体生成。
+2. 选择提供商和模型，也可手填模型名。在「高级设置」指定接口协议、API 路径、超时、生成参数和每轮额度。切回同一提供商会恢复上次配置。
+3. 切换渠道标签可分别编辑、试用。要切换实际使用的渠道，点「使用此渠道」并保存。
+4. 打开故事右栏「配音与生图」，按需勾选「允许模型安排角色配音」「允许模型安排生图」或「允许剧情模型查看授权图片」，点「保存媒体设置」。
 
-新故事的配音和插图分别跟随全局，旧故事保留原配置。在故事右栏「配音与生图」可为任一项选择「跟随全局设置」，或选「本故事自定义」从当前生效参数开始编辑，点击「保存媒体设置」生效。分支继承所选来源；只导入故事时，跟随全局的项目使用目标设备的设置。跟随全局时，修改在故事下一轮或「按当前设置重新生成」时生效。已登记任务保留原参数。
+「渠道与生成设置 → 设置来源」可为配音和插图分别选择「跟随全局设置」或「本故事自定义」。自定义从当前生效参数开始编辑。改回跟随全局并保存会移除该项的故事自定义配置。新故事默认跟随全局，已有故事保留原选择。分支继承后各自修改。仅导入故事时，跟随全局的项目使用目标设备的设置。
+
+全局修改会影响跟随该设置的下一轮和「按当前设置重新生成」。已登记的任务保留创建时的协议与参数。角色音色表、授权开关和参考图库始终按故事保存。
+
+| 限制 | 默认值 | 可设范围 |
+|---|---|---|
+| 每轮配音片段 | 20 段 | 1–100 段 |
+| 每轮配音总长度 | 2,000 个 Unicode 字符，含空格和标点 | 1–100,000 个字符 |
+| 每轮插图 | 1 张 | 1–20 张 |
+| 单次媒体请求超时 | 900 秒 | 5–3,600 秒 |
+
+超过额度时，程序拒绝本次登记，保留已登记的计划，不截短台词。
+
+**试听和测试图会消耗所选渠道的额度。** 修改样例后点「生成试听」或「生成测试图」，结果只在面板临时展示。试听豆包后付费复刻音色前，请留意界面关于首次合成转正和音色槽位费的提示。费用以[火山引擎声音复刻说明](https://docs.volcengine.com/docs/doubao-voice/sound-replica-api-v3?lang=zh)和账号配置为准。
 
 ## 协议与接入示例
 
-| 用途与协议 | 连接与 API 路径 | 可调参数 |
+| 用途 | 连接与 API 路径 | 设置 |
 |---|---|---|
-| 配音 · Speech HTTP | 普通兼容服务或 OpenAI API Key，通常为 `v1`，调用 `/audio/speech` | 默认音色和自定义音色 ID、显示名称、语速、可选演绎指令，返回 PCM WAV |
-| 配音 · OpenAI Realtime | OpenAI API Key 或兼容服务，通常为 `v1` | 预设音色、云端音色 ID、语音基础指令 |
-| 配音 · Gemini TTS | Google AI Studio 或本地反代，通常为 `v1beta` | 3.8 支持预设音色、同项目保存的云端音色和独立演绎样式。2.5 / 3.1 使用预设音色和提示词。可指定语言、温度和演绎指令格式 |
-| 配音 · 豆包语音 2.0 | `https://openspeech.bytedance.com`。Agent Plan 专属密钥使用 `api/v3/plan`，按量语音服务密钥使用 `api/v3` | 角色声线、语音指令、语速、音量、采样率 |
-| 插图 · OpenAI Images | OpenAI API Key 或兼容服务，通常为 `v1` | 画质、固定尺寸或剧情选图幅、PNG/JPEG/WebP |
-| 插图 · Chat Completions | 普通 API，通常为 `v1`，调用 `/chat/completions` | 支持文生图和参考图。可在提示词中描述画幅，输出尺寸和格式由模型决定 |
-| 插图 · Gemini | Google AI Studio 或本地反代，通常为 `v1beta` | 分辨率、宽高比，可固定画幅或交给剧情模型 |
-| 插图 · Seedream | `https://ark.cn-beijing.volces.com`，路径 `api/v3` | 分辨率档位或固定宽高、输出格式、AI 生成水印 |
+| 配音 · Speech HTTP | 兼容服务或 OpenAI API Key，通常填 `v1`，调用 `/audio/speech` | 预设或自定义音色、显示名称、语速、可选演绎指令。服务须返回 PCM WAV |
+| 配音 · OpenAI Realtime | OpenAI API Key 或兼容服务，通常填 `v1` | 预设或云端音色 ID、语音基础指令 |
+| 配音 · Gemini TTS | Google AI Studio 或本地反代，通常填 `v1beta` | 音色、语言、温度、演绎指令格式 |
+| 配音 · 豆包语音 2.0 | `https://openspeech.bytedance.com`，套餐密钥填 `api/v3/plan`，按量语音密钥填 `api/v3` | 语音资源 ID、声线、语速、音量与采样率 |
+| 插图 · OpenAI Images | OpenAI API Key 或兼容服务，通常填 `v1` | 画质、固定尺寸或剧情模型选择、PNG／JPEG／WebP |
+| 插图 · Chat Completions | 兼容服务，通常填 `v1`，调用 `/chat/completions` | 支持文生图与参考图，画幅可写入提示词，输出尺寸与格式由模型决定 |
+| 插图 · Gemini | Google AI Studio 或本地反代，通常填 `v1beta` | 分辨率和宽高比，可固定画幅或交给剧情模型 |
+| 插图 · Seedream | `https://ark.cn-beijing.volces.com`，填 `api/v3` | 分辨率档位或固定宽高、输出格式与生成水印 |
 
-- **本地 AI Studio** 可填反代地址（如 `http://127.0.0.1:2048`），按需留空密钥并关闭该连接的接口代理。[Gemini 配音](https://ai.google.dev/gemini-api/docs/speech-generation) · [Gemini 生图](https://ai.google.dev/gemini-api/docs/image-generation)
-- **火山方舟**的 Seedream 生图需推理密钥，套餐配音需另建语音连接。使用接入点 ID 或自定义模型别名时，每张插图最多用 10 张参考图；已识别的 4.0、4.5 和 5.0 lite 型号最多 14 张。支持的分辨率和格式以服务为准，任务详情会显示接口错误。[Seedream 参数](https://docs.volcengine.com/docs/ark/image-generation-api?lang=zh) · [方舟套餐语音](https://docs.volcengine.com/docs/ark/agent-plan-personal-voice-model?lang=zh)
-- **Vercel AI Gateway** 在「管理提供商」填写 `https://ai-gateway.vercel.sh` 和网关密钥，在「剧情插图 → 普通 API → 高级设置」选择 Chat Completions，路径填 `v1`。使用完整模型名，如 Nano Banana 2 的 `google/gemini-3.1-flash-image`。可用「请生成一张黄昏灯塔的插图」试生成。网关从 `choices[0].message.images` 返回图片，仅返回文字时任务会提示失败。[Vercel 聊天生图文档](https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions/image-generation)
+- **本机反代。** 以 `http://127.0.0.1:2048` 为例，本机免密的 Gemini、Speech HTTP、OpenAI Images 和 Chat Completions 生图服务可留空密钥，按需关闭该连接的接口代理。另见 [Gemini 配音](https://ai.google.dev/gemini-api/docs/speech-generation)和[生图](https://ai.google.dev/gemini-api/docs/image-generation)。
+- **火山方舟。** Seedream 生图与套餐配音需要分别配置连接和密钥。接入点 ID 或模型别名无法判断能力时，应用按 10 张参考图限制。服务支持的尺寸与格式请核对 [Seedream 参数](https://docs.volcengine.com/docs/ark/image-generation-api?lang=zh)。
+- **Vercel AI Gateway。** 提供商地址填 `https://ai-gateway.vercel.sh`，配网关密钥。在「剧情插图 → 普通 API → 高级设置」选择 Chat Completions，路径填 `v1`。使用完整模型名，如 `google/gemini-3.1-flash-image`。试用可写「请生成一张黄昏灯塔的插图」。程序读取 `choices[0].message.images`，只返回文字会提示失败。见[Vercel 聊天生图说明](https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-chat-completions/image-generation)。
 
-兼容 Images 服务返回下载地址时，应用只向生成服务的同源地址发送该服务的凭据。
+生图接口返回下载地址时，应用只向与生成服务同源的地址发送该服务的凭据。
 
 ## 云端音色与角色绑定
 
-在提供商处制作并保存音色，复制返回的 ID。在「默认音色」「试听音色」或「角色音色表」的搜索框粘贴 ID，选择「使用此音色 ID」。角色表保存原始 ID，由当前配音连接调用。
+在提供商处保存音色后，复制音色 ID，粘贴到「默认音色」「试听音色」或「角色音色表」的搜索框，选择「使用此音色 ID」。显示名称便于辨认，调用仍使用原始 ID。
 
-- **Google AI Studio** 的 Gemini 3.8 Flash TTS 和 Flash-Lite TTS 可以调用同项目保存的 `voice_…`，包括设计音色和复刻音色。本地反代需要将请求转给有权使用该音色的 Google 项目。使用 2.5 或 3.1 的模型别名时，在「演绎指令格式」选择「台词前的提示词」，音色菜单会使用旧版预设。3.8 的别名选「独立样式」即可使用项目音色。[Google 云端音色](https://aistudio.google.com/docs/voice-design)
-- **OpenAI 官方**的 Speech 和 Realtime 可使用有权限的项目中由录音创建的 `voice_…`。通过「普通 API」直连 `api.openai.com` 时也使用官方音色格式。第三方普通兼容接口按字符串接收提供商自己的音色 ID。文字设计的音色适用于 GPT-Live。[OpenAI 自定义音色](https://developers.openai.com/api/docs/guides/custom-voices)
-- **豆包声音复刻 2.0** 使用已开通复刻的语音服务连接，API 路径填 `api/v3`，语音资源选 `seed-icl-2.0`。切换资源后，请将默认音色和该资源下仍使用普通音色的角色绑定改为复刻音色 ID。此资源默认使用复刻标准版，服务会忽略演绎指令。方舟 Agent Plan 文档列出的合成资源为 `seed-tts-2.0`。[豆包 HTTP 合成协议](https://docs.volcengine.com/docs/doubao-voice/http-chunked-sse-unidirectional-streaming-v3?lang=zh) · [方舟套餐接入](https://docs.volcengine.com/docs/ark/agent-plan-personal-voice-model?lang=zh)
+- **Gemini TTS。** 应用对已识别的 2.5 和 3.1 模型使用旧版预设音色，默认把指令放在台词前。3.8 默认使用「独立样式」，可填同项目的 `voice_…` 音色 ID。使用模型别名时，请按反代实际接入的模型选择指令格式。旧版别名选「台词前的提示词」，支持项目音色的别名选「独立样式」。见 [Google 云端音色](https://aistudio.google.com/docs/voice-design)。
+- **OpenAI。** Speech 与 Realtime 可填有权限使用的项目音色 `voice_…`。通过普通 API 直连 `api.openai.com` 时也采用官方格式。第三方兼容服务按字符串接收其音色 ID。见 [OpenAI 自定义音色](https://developers.openai.com/api/docs/guides/custom-voices)。
+- **豆包声音复刻 2.0。** 选择已开通复刻的按量语音连接，路径填 `api/v3`，语音资源选 `seed-icl-2.0`。将默认音色和该资源下仍绑定普通音色的角色改为复刻音色 ID。复刻标准版忽略演绎指令，语速和音量仍可调。方舟 Agent Plan 配音使用 `seed-tts-2.0`。见[豆包合成协议](https://docs.volcengine.com/docs/doubao-voice/http-chunked-sse-unidirectional-streaming-v3?lang=zh)和[方舟套餐接入](https://docs.volcengine.com/docs/ark/agent-plan-personal-voice-model?lang=zh)。
 
-角色音色表按故事、剧情模型和配音模型分别保存，每个模型以提供商和模型名区分。新角色在配音计划首次提交时绑定当时的默认音色。可预设或编辑绑定，切回原模型组合会恢复该表。分支继承后独立保存。剧情模型选择台词、角色与演绎要求，任务详情可查看实际文本、声线和完整语音指令。台词直接交给配音服务，不按正文编号或逐字核对。
+角色音色表按**故事、剧情模型、配音模型**分别保存，每个模型由提供商和模型名共同确定。可提前设定角色音色。未绑定的角色在首个配音计划提交时绑定当时的默认音色。切回原模型组合会恢复对应角色表。
+
+剧情模型选择说话人、台词和演绎要求。配音服务直接接收所给台词，运行时不与正文逐字比对。回复下方可展开「实际配音文本与设置」核对内容。
 
 ## 参考图与重新生成
 
-- **准备参考图**。在故事图库选择当前角色卡的图片、上传 PNG/JPEG/静态 WebP（单张最多 32 MiB），或把已有插图设为常驻参考。标题显示总数和常驻数。改名或改用途后点「保存名称与说明」，常驻状态单独保存。
-- **让剧情模型看图**。开启看图或生图后，剧情模型先收到图片目录，列出 I 编号、名称和用途。新生成的插图也先以目录项出现。开启「允许剧情模型查看授权图片」后，支持视觉的剧情模型可调用 `view_image` 选图。运行时会在本批工具调用结束后将所选原图发给剧情模型。取消常驻后，先前已发送的画面仍保留在相应的对话记录中。
-- **向独立参谋模型展示原图**。参谋 agent 的接收模型、端点或凭据与剧情不同时，本次咨询默认只带入图号。发送前可在参谋栏核对接收方和图片数量并勾选原图。[参谋 agent 的资料范围](advisor.md#自动带入与按需查阅)
-- **用参考图生图**。剧情模型通过 `generate_image` 选择提示词、参考图编号和允许的尺寸。正文提交后，生图服务收到所选参考图的完整画面。看图和生图都会在发送前移除 PNG 内嵌的角色卡资料。画质由用户设定。超出配音或生图额度时，运行时拒绝整项登记。
-- **按当前设置重做**。配音使用原片段所属剧情模型与当前配音模型的角色表；旧片段未记录剧情模型时，使用故事当前模型。插图优先采用当前固定画幅；允许剧情选图幅时，沿用原宽高比和当前分辨率档位，原请求仅指定分辨率时仍由服务决定画幅。
+在「参考图库」上传 PNG、JPEG 或静态 WebP（单张最多 32 MiB），也可以从当前卡片选图，或把已有插图设为常驻参考。修改名称或用途后点「保存名称与说明」。常驻状态单独保存。
 
-配音保存为 WAV，图片保留服务返回的 PNG、JPEG 或静态 WebP。产物随回复版本保存，清理普通缓存会保留。个人数据包可携带这些文件，压缩后上限 256 MiB，展开后上限 512 MiB。播放、查看与重试操作见[游玩指南](story.md#角色配音与剧情插图)。
+| 操作 | 接收方与时机 |
+|---|---|
+| 开启看图或生图 | 剧情模型先收到图片目录，包括常驻参考和当前窗口中的插图。目录只列 I 编号、名称和说明 |
+| 剧情模型调用 `view_image` | 需单独开启看图，模型须支持图片输入。整批工具执行完后才向剧情模型发送所选原图，消耗剧情模型额度 |
+| 剧情模型调用 `generate_image` | 需开启生图。正文提交后，生图服务才收到提示词、所选参考图和允许的画幅。仅生图时无需把原图送给剧情模型 |
+| 向独立的参谋 agent 展示图片 | 接收模型、端点或凭据与剧情不同时，咨询默认只带图号。发送前可核对接收方和数量，再勾选原图。见[参谋 agent 的资料范围](advisor.md#自动带入与按需查阅) |
+
+看图和生图都会先移除 PNG 内嵌的角色卡资料。取消常驻不会清除已发送的图片记录，当前剧情进度中的已生成图片仍可查看。单次生图最多选择 16 张参考图，Gemini 和 Chat Completions 最多 14 张。Seedream 通常最多 10 张，应用识别的部分 4.0、4.5 和 5.0 lite 型号最多 14 张。
+
+任务失败或中断时，先核对服务端是否已生成或计费。远端结果不明时不会自动重发。关闭本故事的生成功能会取消排队任务并停止本地处理，已发出请求仍可能产生费用。
+
+- 「按原参数重试」复用原任务和生成参数。若原连接已删除、地址或认证方式已改变，请使用当前设置重新生成。
+- 「按当前设置重新生成」新增一个任务，保留原产物。配音查找原片段所属剧情模型与当前配音模型的角色表。旧片段没有剧情模型记录时使用故事当前模型。
+- 插图优先采用当前固定尺寸或画幅。允许选择画幅时，尽量沿用原宽高比和当前分辨率档位。若当前协议无法表示原画幅，先设置固定尺寸再重做。
+
+配音保存为 WAV，插图保存为 PNG、JPEG 或静态 WebP。产物随回复版本保留，清理普通缓存不会移除。个人数据包可携带这些文件，压缩后上限 256 MiB，展开后上限 512 MiB。播放、查看与重试见[游玩指南](story.md#角色配音与剧情插图)。

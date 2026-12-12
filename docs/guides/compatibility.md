@@ -1,155 +1,145 @@
 # 兼容矩阵
 
-“可导入”表示数据可解析。下表分别说明导入、显示和脚本宿主能力。脚本与变量边界见 [剧情执行约定](../design/story.md#权限与执行边界)。社区卡按实际使用的接口逐项确认。
+一张卡能导入，只说明格式可解析。排查时分开检查卡片原文、模型实际收到的内容、界面显示和脚本回调。脚本与变量的提交规则见[剧情执行约定](../design/story.md#权限与执行边界)。
 
-| 能力 | 实现与边界 |
+| 能力 | 支持范围与限制 |
 |---|---|
-| V1/V2/V3 JSON | 保留原对象与未知字段；按原容器格式导出，四个世界书开关按下述规则统一字段名 |
-| PNG | chara / ccv3 tEXt，优先 V3；CRC 检查，保留其他 PNG chunks |
-| CHARX | card.json 与内嵌资源，路径/大小限制，资源保真导出 |
-| 世界书 | 内嵌、独立 JSON（可存入[世界书库](worldbooks.md)）；保守关键词准入、辅助逻辑、常驻、概率、受原始查询约束的递归、深度、滚动注入及离开请求后概率冷却（旧持续字段保留但不执行） |
-| 正则 | 原生 JavaScript RegExp；显示/模型阶段、placement 与 min/max depth |
-| 原始提示词 | 角色描述、system、post history 与示例进入剧情上下文，开场作为首条剧情消息 |
-| 宏 | 模型文本保留 char、user、getvar / getglobalvar 读取；Helper 的 get / format / format_quoted 变量宏支持 message、chat、character、preset、global，用于模型上下文和文字、Markdown、HTML 展示；未知宏保留 |
-| 剧情 Markdown | 使用 GFM，并参考 [CommonMark 东亚文字提案](https://github.com/commonmark/commonmark-spec/pull/839) 扩展星号强调。星号紧邻符合条件的东亚字符时，可跨标点开启或闭合斜体、粗体和粗斜体，如 `他说**找到了！**随后起身`、`語**(ABC)**語` 和 `**(Markdown)**을`。星号内侧仍须紧贴内容，下划线沿用 GFM。剧情阅读和「分享对话」共用此规则，角色卡编辑预览使用标准 GFM，故事数据导出使用原文。 |
-| HTML 美化 | 原始 HTML 和代码块共用结构解析器，统一为正文／面板内容块，保留多个 HTML 界面及前、中、后的剧情；完整 head/body 按 HTML 文档处理；每个界面独立 sandbox iframe；CSS 的 url()/@import 和字体递归缓存后离线使用 |
-| 角色脚本 | 固定 SDK、无宿主密钥；按回合重新建立，变量持久化 |
-| 消息变量回调 | 在服务端重建消息 DOM realm，顺序执行 MVU 回调并等待完成 |
-| MVU | 使用固定提交的上游更新和 Schema 核心；InitVar、stat_data、更新事件、旧事件名别名；分别保留直接值、嵌套对象、普通数组及旧式 [值, 描述] |
-| MVU 命令 | 上游 set/add/insert/delete/move 与 JSON Patch 解析；上游错误通知提升为回合失败 |
-| 变量 API | 全局函数及 TavernHelper 命名空间；chat、message、character、script、global、preset、extension 镜像；getAllVariables 按顶层键覆盖作用域，数组赋值整体替换，避免复活旧字段；所有 scope 隔离在会话分支中 |
-| 消息读取 | 楼层号、负索引、latest、简单范围；返回角色、正文、variables 和 ID，旧 HTML 示例的 data 读取别名保留；message_id 省略时为 latest，取当前界面楼层需显式传 getCurrentMessageId() |
-| 消息写入 | 仅修改回合脚本镜像；HTML 界面不能直接写入剧情消息 |
-| 世界书写入 | 回合脚本修改受本轮设定修改授权控制，保存为当前分支的内容草稿；HTML 界面不能直接提交修改 |
-| generate / generateRaw | 游玩脚本调用会返回不支持模型请求的错误 |
-| 外部模块 | 下载和哈希缓存，离线 esbuild 打包静态可解析的浏览器模块 |
-| 中途 system | 普通请求保留适配后的角色；Google GenAI 仅接受开头连续的 system，正文中的不支持角色在发送前报错。Kemini 剧情请求按独立保序规则将中途 system 转为 user，见[消息适配](message-adapter.md) |
+| V1／V2／V3 JSON | 保留原对象与未知字段。名称须为非空文本，候选开场须为文本数组 |
+| PNG | 校验 CRC。读取 `tEXt` 中的 `chara` 或 `ccv3`，两者同时存在时优先 `ccv3`。导出写入本卡文档与 `chara-ext-asset_:` 资源，保留无关 PNG 数据块 |
+| CHARX | 读取根目录的 `card.json` 与内嵌资源。检查文件路径、重复路径、条目数与解压大小 |
+| 世界书 | 支持卡内世界书与[独立 JSON 世界书](worldbooks.md)。常驻叙事条目完整注入，动态条目先给带编号的开头，按需读取冻结全文。支持关键词、次级条件、概率、递归与冷却，旧持续字段保留但不执行 |
+| 正则 | 使用 JavaScript `RegExp`。按顺序处理，支持 `placement`、`minDepth`、`maxDepth` 和显示／模型通道 |
+| 角色提示词 | 角色资料、角色系统提示、历史后提示和示例按剧情上下文规则处理。开场是首条剧情消息 |
+| 宏 | 支持 `{{char}}`、`{{user}}`、`getvar`、`getglobalvar`，以及 Helper 的 `get`、`format`、`format_quoted` 变量宏。未知宏保留 |
+| Markdown | 剧情阅读与「分享对话」使用 GFM 和东亚文字强调扩展。角色卡编辑预览使用标准 GFM，故事导出保留原文 |
+| HTML | 原始 HTML 和代码块共用结构解析。多个界面及前后、夹在中间的正文分别保留，完整 head／body 按 HTML 文档处理。每个界面使用独立沙箱 iframe |
+| 角色脚本与消息回调 | 后台按回合重建脚本和需要回调的消息页面，按顺序等待回调完成。脚本不能取得宿主密钥，`generate` 和 `generateRaw` 会报错 |
+| MVU | 使用固定版本的变量更新与 Schema 核心。支持 `stat_data`、初始化、变量事件与旧事件名别名，以及 `set/add/insert/delete/move` 和 JSON Patch。上游更新错误会阻止提交 |
+| 外部模块 | 下载后按哈希缓存，使用 esbuild 离线打包能静态解析的浏览器模块。CSS 的 `url()`、`@import` 和字体可递归缓存 |
+| 中途系统指令 | 普通请求保留适配后的角色。Google GenAI 只接受开头连续的 `system`，不支持的中途角色在发送前报错。Kemini 实验剧情另按保序规则处理，见[消息适配](message-adapter.md) |
 
-角色卡导出（JSON、PNG、CHARX）会把世界书的 `matchWholeWords`、`excludeRecursion`、`preventRecursion`、`caseSensitive` 统一为 `extensions` 下的 `match_whole_words`、`exclude_recursion`、`prevent_recursion`、`case_sensitive`，清除顶层及扩展中的重复同义字段。值沿用[运行时读取优先级](retrieval.md#候选如何进入上下文)，包括明确的 `false`／`null`；缺失字段不补默认值，本地已保存原稿和其他字段不变。读取仍兼容两种拼写。
+## 导入与导出
+
+单个角色卡文件上限为 32 MiB。CHARX 解压后总大小也不得超过 32 MiB，最多 2,048 个条目。编辑后的文档还要通过 JSON 大小和结构校验。
+
+- 世界书 `entries` 可用数组或对象。每条须为对象，若有 `extensions` 也须为对象。生效的 `keys`、`secondary_keys`（兼容 `key`、`keysecondary`）须为数组，`content` 须为文本。单个关键词也要写成 `["雾港"]`。这三项中的 `null` 视为未填，所有来源都未填时取空数组或空文本。详见[条目字段的兼容读取](retrieval.md#条目字段的兼容读取)。
+- `extensions.tavern_helper` 接受对象或键值对列表。`scripts`、分组内的 `scripts` 和旧版 `TavernHelper_scripts` 使用数组。有新旧两套字段时，优先采用 `tavern_helper.scripts`。
+- 导出会把 `matchWholeWords`、`excludeRecursion`、`preventRecursion`、`caseSensitive` 统一写为 `extensions` 下的 `match_whole_words`、`exclude_recursion`、`prevent_recursion`、`case_sensitive`。读取时优先驼峰拼写，同一拼写优先取扩展字段。导出保留生效的 `false` 或 `null`，去掉重复同义字段，缺失项不补默认值。本地原稿不变。
+- 在制卡对话更换 PNG 头像时，新图附带的角色卡资料不会带入草稿。导出的 PNG 使用正在编辑的卡片及其资源。移除头像则改用 JSON，CHARX 卡的头像仍由内嵌资源声明。
+
+## 东亚文字强调
+
+剧情 Markdown 参考 [CommonMark 提案](https://github.com/commonmark/commonmark-spec/pull/839)。星号紧邻符合条件的东亚字符时，可跨标点开启或闭合斜体、粗体和粗斜体，如 `他说**找到了！**随后起身`、`語**(ABC)**語`、`**(Markdown)**을`。星号内侧仍须紧贴内容，下划线沿用 GFM。
 
 ## 脚本权限
 
-书架角色的脚本权限用于新建对话，含角色脚本的卡未授权时，开局页会提示并可直接启用；已有对话保存自己的脚本权限，前端面板和后端执行器均以该记录为准。可以在右侧 MVU 页启用，或在会话设置中开启、关闭；操作即时保存，不重演初始化、不改写剧情与变量。关闭时带脚本的界面显示“面板已暂停”；纯 HTML/CSS 仍可在禁止脚本的 iframe 中展示，文字与 Markdown 状态栏也不需要开启脚本。继承进度时复制当前权限，之后各对话独立修改。制卡 agent 另存副本时继承源卡当前的脚本权限。
+书架卡的脚本权限用于新建对话。含角色脚本的卡未授权时，开局页会提示启用。已有对话单独保存权限，可在右侧 MVU 页启用，或在会话设置中开启、关闭。修改立即保存，不重演初始化，也不改写剧情与变量。分支继承后各自调整。制卡 agent 另存副本时，若原卡仍在书架，沿用原卡当前的脚本权限。
 
-**WebRTC 与来源隔离**
+关闭权限后，带脚本的界面显示「面板已暂停」。纯 HTML／CSS、文字和 Markdown 状态栏仍可展示。需要执行角色脚本的操作可能提示先启用权限。
 
-- 可选的受控桌面窗口，以及支持文档起始注入的 Android WebView，会在文档及子文档执行脚本前禁用 WebRTC。嵌套 `srcdoc`、Blob/Data 文档自身的脚本也由这层起始注入保护。普通桌面浏览器没有这层注入，带脚本的面板照常运行。
-- 卡片面板使用不透明来源沙箱；Android 后台脚本通过响应 CSP 的 `sandbox allow-scripts` 同样使用不透明来源。新建的空白子窗口尚未执行起始注入时，父脚本也无法跨来源取得其原生构造器。
-- Android WebView 缺少所需能力时，暂停带脚本的面板并提示更新。这不会关闭已保存的会话脚本权限：后台回调仍使用隔离运行时，静态 HTML/CSS、文字与 Markdown 照常可用。
-- 顶层 JavaScript 或单独的 CSP 网络指令都不能代替这些边界。
+**展示页面和后台回调使用不同的执行环境。** 同一段 HTML 的展示脚本与后台消息脚本各自运行，不能依赖两边共享变量或 DOM。
+
+| 接口 | 前端展示 iframe | 后台回合脚本 |
+|---|---|---|
+| `getVariables`、`getAllVariables`、`Mvu.getMvuData` | 读取展示快照与楼层变量 | 读取本次操作的变量镜像 |
+| `getChatMessages` | 可同步读取该页面持有的历史 | 历史页面按需读取楼层。本轮收尾时新建的消息页面还可读取待提交的最新楼层 |
+| `getWorldbook`、`getLorebookEntries` | 不下发完整世界书，读取结果为空数组。拿到书名不代表能读取条目 | 读取本次操作的世界书镜像 |
+| 变量、消息和世界书写入 | `replaceVariables`、`Mvu.replaceMvuData`、`setChatMessages`、`replaceWorldbook`、`setLorebookEntries` 等会在改动本地镜像前拒绝 | 在回合镜像中处理。消息接口不直接改写已提交正文。世界书改动受本轮设定授权与提交校验约束 |
+
+变量 API 同时提供全局函数和 `TavernHelper` 命名空间。`chat`、`message`、`character`、`script`、`global`、`preset`、`extension` 等作用域都隔离在当前会话分支。`getAllVariables` 按顶层键覆盖，后来的同名对象或数组整体替换旧值。
+
+楼层从 0 开始。`getChatMessages` 支持数字、负索引、`latest` 和简单范围，返回角色、原文、变量和标识。旧示例中的 `data` 仍可读取消息变量。省略 `message_id` 时默认取最后一层，读取当前界面所属楼层请显式传 `getCurrentMessageId()`。
+
+### WebRTC 与来源隔离
+
+- 受控桌面窗口及支持文档起始注入的 Android WebView 在文档和子文档执行脚本前禁用 WebRTC，覆盖嵌套的 `srcdoc` 和 Blob／Data 文档。普通桌面浏览器没有这层起始注入。
+- 卡片面板使用不透明来源沙箱。Android 后台页面也通过响应 CSP 的 `sandbox allow-scripts` 使用不透明来源，限制跨来源访问。
+- **Android System WebView 缺少 `DOCUMENT_START_SCRIPT` 时，请先更新 WebView。** 前端会暂停脚本面板，后台也不能创建需要这一能力的隔离页面。后台还要求 `WEB_MESSAGE_LISTENER`。已保存的脚本开关不会被改写。静态展示仍可用，涉及脚本、正则或 MVU 的操作若需要打开后台页面，可能在执行时报错。
 
 ## MVU 数据与显示的分工
 
-MVU 管理 `stat_data`，HTML 只是可选的展示方式。文字或 Markdown 可直接写 `生命：{{format_message_variable::stat_data.hp.0}}`；此例针对 `[45, "生命说明"]`，直接值用 `stat_data.hp`。访问数组整体会得到完整数组，不会猜测它是说明对还是物品列表。JSON Patch 对说明对中的数值使用 `/hp/0`；说明保留，数值类型仍校验。
+MVU 管理 `stat_data`。展示可用普通文字、Markdown 或 HTML。若 `hp` 为 `[45, "生命说明"]`，可写 `生命：{{format_message_variable::stat_data.hp.0}}`，JSON Patch 用 `/hp/0` 改数值。若 `hp` 直接存数字，路径改为 `stat_data.hp` 和 `/hp`。读取数组整体会得到完整数组，程序不猜测它是说明对还是物品列表。
 
-`get_*_variable` 对字符串直接返回原文，其他值输出 JSON；`format_*_variable` 对字符串直接返回原文，其他值输出 YAML，并保留所在行的缩进前缀。支持点路径与带引号的方括号路径；缺失值为 `null`，`0`、`false` 和空数组不会被当成缺失。宏递归隐藏 `$` 前缀字段，模型侧额外过滤初始化账本、schema 和内部缓存。界面宏读取该消息的快照，右侧独立面板读取最新快照；原始数据与宏模板不改写。
+`get_*_variable` 保留字符串原文，其他值输出 JSON。`format_*_variable` 保留字符串原文，其他值输出 YAML，并沿用行首缩进。支持 `message`、`chat`、`character`、`preset`、`global` 作用域及带引号的方括号路径。缺失值为 `null`，`0`、`false` 和空数组仍是有效值。宏递归隐藏 `$` 前缀字段，模型侧还过滤初始化记录、Schema 和内部缓存。
 
-普通文字、Markdown 和无 MVU 读取脚本的 HTML 留在消息原位置。含已识别 MVU 读取脚本的界面放到右栏，其他文字与 Markdown 状态展示沿原位置保留；整条消息都被移走且右栏未显示 MVU 页时，原位置显示打开该页的按钮。实际页面、消息回调和制卡 `test_draft` 共用内容拆分规则。
+消息中的宏读取该消息快照，独立侧栏面板读取最新快照。含已识别 MVU 读取脚本的界面移到右栏，其他文字、Markdown 和 HTML 留在原位。若整条消息都移入右栏且 MVU 页未打开，原位会显示入口。实际页面、消息回调和制卡 agent 的 `test_draft` 共用内容拆分规则。
 
-剧情模型用工具提交变量 JSON Patch，并用 `submit_story` 追加 1–3 段并合成一条正文。开场初始化和受支持的脚本回调由 Runtime 校验，并与剧情原子提交。 [正文兜底条件](../design/story.md#正文交付submit_story)
+剧情模型通过变量工具提交补丁，通过 `submit_story` 交付 1–3 段正文，合成一条回复。非空变量补丁触发 MVU 事件。`MESSAGE_RECEIVED` 只在正文和变量草稿就绪、开始收尾时触发一次。正文交付、过程说明、网络结束和预览重放不触发该事件。异步回调完成后才提交。依赖旧触发时机的卡片，请把变量专用逻辑改挂 MVU 事件，按消息计次的逻辑继续使用 `MESSAGE_RECEIVED`。详见[正文交付](../design/story.md#正文交付submit_story)。
 
-剧情模型的非空变量补丁只触发 MVU 变量事件；`MESSAGE_RECEIVED` 在正文及变量草稿就绪、开始收尾时触发一次，异步处理完成后才保存。依赖旧版“补丁阶段也触发 MESSAGE_RECEIVED”的卡片需把变量专用逻辑改挂 MVU 事件；按消息计次的逻辑保留在 MESSAGE_RECEIVED。正文交付本身、过程说明、网络结束和预览重放都不触发该消息事件。
-
-接口依据：[MVU 教程](https://github.com/MagicalAstrogy/MagVarUpdate/blob/master/doc/tutorial.md)、[酒馆助手变量 API](https://github.com/N0VI028/JS-Slash-Runner/blob/c0196caee03955aa39e00db1a2623b2591bd3c6f/src/function/variables.ts)、[变量宏契约](https://github.com/N0VI028/JS-Slash-Runner/blob/c0196caee03955aa39e00db1a2623b2591bd3c6f/src/function/macro_like.ts)。上述接口由项目独立适配；EJS、父页面 DOM 依赖和未编译框架源码需按本宿主调整。
+接口参考有 [MVU 教程](https://github.com/MagicalAstrogy/MagVarUpdate/blob/master/doc/tutorial.md)、[酒馆助手变量 API](https://github.com/N0VI028/JS-Slash-Runner/blob/c0196caee03955aa39e00db1a2623b2591bd3c6f/src/function/variables.ts)和[变量宏](https://github.com/N0VI028/JS-Slash-Runner/blob/c0196caee03955aa39e00db1a2623b2591bd3c6f/src/function/macro_like.ts)。本项目独立适配这些接口，依赖父页 DOM、ST 内部模块、STscript、完整 `getContext()` 或未编译框架源码的卡片需另行改写。
 
 ## 运行环境限制
 
 ### 面板资源与生命周期
 
-纯 HTML/CSS 面板始终使用禁用脚本的沙箱，不加载兼容 SDK 或 MVU 核心。脚本面板先加载共享 SDK，调用异步 `Mvu.parseMessage` 时才加载固定上游核心；后端主运行时仍使用完整核心。面板通过公开 `Mvu` API 工作，不应直接依赖内部 `MVUReference` 全局对象。
+纯 HTML／CSS 面板禁用脚本，不加载 SDK 或 MVU 核心。脚本面板先加载兼容 SDK，调用异步 `Mvu.parseMessage` 时才加载固定核心。请通过公开 `Mvu` API 调用。前端共享不可变历史并按需解析。前端展示解析和后台 HTML 拆分各缓存最多 128 项、16 MiB，前者按字符串估算，后者按 UTF-8 大小计。权威状态保存在快照中。
 
-完整历史可同步查询。后端脚本按需读取当前操作的历史，前端共享不可变历史源并延迟解析；各环境独立管理写入与回滚。`getAllVariables` 直接读取按楼层覆盖的变量视图。展示解析缓存最多 128 项、16 MiB 估算字符串，后端 HTML 拆分缓存最多 128 项、16 MiB UTF-8 源文；缓存内容限于派生展示数据，权威状态保存在快照中。
-
-复杂面板可在 HTML 中明确声明项目扩展能力，各项独立生效：
+复杂面板可以用以下项目扩展逐项声明能力。
 
 ```html
 <meta name="tavern-capabilities" content="display-only live-state suspend shared-assets">
 ```
 
-- `display-only`：该文档只负责前端显示和用户交互，不参与服务端变量回调、初始化或其他副作用；后台无需重建它。包含业务回调的旧卡不能添加此项。
-- `live-state`：模板不变时复用 iframe，快照更新后触发 `eventOn('tavern_state_updated', (state, previous) => ...)`。处理器应重新读取变量并更新界面，不能再依赖每轮重跑顶层脚本。宏展开后 HTML 改变、切换会话或更新处理器失败时仍重建文档。
-- `suspend`：离开阅读区域一段距离并稳定后，可销毁 iframe。必须提供 `window.TavernPanel.save()` 和 `restore(saved)`，保存／恢复完整的临时 UI 状态；支持返回 Promise。`save` 应停止不应继续运行的后台活动，不发起新的宿主操作；`restore` 在同步脚本与 jQuery-ready 初始化后调用。保存结果须为可 JSON 序列化数据。聚焦或有宿主请求未完成时不挂起；全局临时状态预算为 4 MiB，超限保留运行实例，不丢弃输入。恢复数据只在当前页面生命周期内保存，不代替正式存档。
-- `shared-assets`：允许把匿名样式块和较大的内联图片／字体变为共享 Blob 资源。不得依赖原始 `src` 字符串、匿名 `<style>` 元素或其 CSSOM 身份。带属性的样式元素保留。Blob 对象共享底层内容，各沙箱自行生成本地 URL，仍无父页面 DOM 或网络访问权限。
-
-旧卡沿用完整回调语义：后台按回合重建脚本环境，前端保留已访问的交互面板及其闭包、定时器和未提交输入。基础历史读取、按需核心和解析缓存仍生效，资源占用取决于卡片行为。
-
-其他宿主约束：
-
-| 项目 | 使用方式 |
+| 声明 | 适用条件 |
 |---|---|
-| ST DOM、内部模块、完整 `getContext()`、STscript、EJS 与插件机制 | 需要改写为本项目支持的接口和展示方式；EJS 见下文“ST-Prompt-Template（EJS）” |
-| `global`、`character`、`preset` 等变量 | 作为当前会话分支内的命名空间保存 |
-| 脚本持久状态 | 通过变量 API 保存，后台脚本按回合重新加载 |
-| 世界书位置 | 常驻条目集中在固定前缀，中途条目由检索确定并随剧情锚定。复杂 JavaScript 正则需适配 Python 检索环境 |
-| HTML 中的 ES module | 将模块放入角色脚本，或预先适配为可执行的浏览器脚本 |
-| 外部资源 | 静态依赖下载并固定缓存；图片的正则捕获组、变量宏与 JavaScript 模板在展开后加载，支持动态 `src`、`srcset`、SVG 图片引用、视频封面与内联背景图；特殊 CDN 加载器和 ST 相对导入仍需适配 |
-| MVU/Zod 扩展 | 按具体接口检查固定核心与本项目宿主的组合行为 |
+| `display-only` | 页面只负责显示与交互，后台跳过该页面。需要初始化、变量回调或其他后台副作用的页面不可声明 |
+| `live-state` | 模板不变时复用 iframe。收到 `eventOn('tavern_state_updated', (state, previous) => ...)` 后重新读取变量并更新界面。宏展开结果改变、切换会话或处理失败时仍会重建 |
+| `suspend` | 离开阅读区域后允许暂停。须提供 `window.TavernPanel.save()` 和 `restore(saved)`，可返回 Promise。保存可 JSON 序列化的临时界面状态，停止后台活动，避免新宿主请求。恢复发生在同步脚本与 jQuery-ready 初始化后。聚焦、有未完成宿主请求或超过全局 4 MiB 暂存预算时保留实例。临时状态只在当前页面有效 |
+| `shared-assets` | 允许把匿名样式和较大的内联图片、字体变为共享 Blob。各沙箱独立创建 URL。不要依赖原始 `src`、匿名 `style` 元素或其 CSSOM 身份。带属性的样式元素保留 |
 
-模型接口、思考强度及缓存参数见[模型接入参考](../reference/model-api.md)。
+未声明这些能力的旧卡保留原回调方式。后台按回合重建，前端保留已访问的交互面板及其闭包、定时器和未提交输入。实际资源占用取决于卡片行为。
+
+HTML 中的 ES module 请移至角色脚本，或预先打包为可执行的浏览器脚本。静态依赖按卡缓存。特殊 CDN 加载器、ST 相对导入及额外 MVU／Zod 扩展需逐项确认。模型接入和缓存设置见[接入参考](../reference/model-api.md)。
 
 ### 动态图片
 
-图片模板中的 `$1`、`$<name>`、`${...}` 和 `{{...}}` 不当作真实地址预下载：正文正则先展开捕获组，阅读器再按所属消息的快照展开变量宏。普通 Markdown 插图、单独的 `<img>` 和无脚本 HTML 也在挂载前准备好真实图片。脚本通过 `new Image()`、属性赋值、`setAttribute` 或插入 HTML 产生的图片，由宿主图片桥读取；iframe 的通用网络访问仍被禁止。动态图片是否可用不影响剧情生成与提交，加载失败时正文照常可读。原始卡片、剧情与模板不会因适配而改写。
+正则先展开 `$1` 和 `$<name>` 等捕获组，阅读器再按消息快照展开变量宏。含捕获组、JavaScript 模板或 `{{...}}` 的地址不直接作为下载地址。支持 Markdown 插图、`img`、`srcset`、SVG 图片引用、视频封面和内联背景图。脚本通过 `new Image()`、属性、`setAttribute` 或动态 HTML 添加的图片由宿主图片桥加载。
 
-**图片桥的范围与安全**
-
-- 只接受当前分支消息所用卡片中声明的 HTTPS 图片、图片模板或目录下的地址。目录按路径边界匹配，拒绝路径穿越；逐跳检查重定向和是否为公开网络地址。
-- 直连时与[联网工具](../reference/web-tools.md)相同：每次建连只解析一次 DNS，只连接已校验的公共 IP，Host 与 TLS 验证保留原域名。下载遵循设置中的资源代理；启用代理时由代理解析目标，应用只做本地 DNS 预检。连接在进程内复用。
-
-**加载方式与限额**
-
-- 正文中的远程图片按阅读顺序逐张流式返回：先显示文字和占位，每张就绪即显示，单张失败不影响其他图片。脚本面板与无脚本 HTML 面板只挂载一次，因此仍在挂载前准备全部图片。
-- 单张最多 8 MiB，返回前验证确为图片；同一内容块一次最多准备 128 张、合计 32 MiB 原始数据，超限明确报错。
-- 动态图片不写入静态依赖清单，而是放进进程内共享缓存（最多 128 项、32 MiB），最多同时下载 4 张；缓存淘汰或重启后按需重新下载。
-- 失败时显示原因，可重试图片或重新加载面板；离开或重建面板会撤销旧请求，旧结果不会覆盖新视图。
+- 只接受当前分支消息所用卡片中声明的 HTTPS 图片、模板或目录内地址。目录按路径边界匹配，逐跳校验重定向和公共网络地址。直连只连接本次校验通过的地址，保留原域名的 Host 和 TLS 校验。启用资源代理时由代理解析目标，应用先做本地 DNS 检查。
+- 正文先显示文字与占位，图片按阅读顺序逐张返回。HTML 面板在挂载前准备所需图片。单张最多 8 MiB，每个内容块最多 128 张、合计 32 MiB。返回前校验图片内容。
+- 动态图片使用进程内共享缓存，最多 128 项、32 MiB，同时最多下载 4 张。缓存淘汰或重启后按需重新下载，不写入静态依赖清单。
+- 加载失败时可重试图片或重新加载面板，正文仍可读。离开或重建面板会撤销旧请求。图片加载不影响剧情提交，也不改写原卡、剧情或模板。
 
 ## 可复现样本
 
-- `samples/雾港来信.json`：原创文本卡、中文世界书、角色提示词与未知扩展。
-- `samples/星航状态卡.json`：原创美化卡、InitVar、能量变量与修正回调。
-- 测试动态构造 PNG 和 CHARX，检查导入/导出；浏览器测试运行真实 Chromium 与 KohakuTerrarium。
-- 上游差分测试比较固定输入下的 MVU 核心与适配流程输出。
-
-样本覆盖对应的导入、运行和保存流程。排查其他社区卡时，可提供具体接口、错误记录和可复现卡片片段。
+- `samples/雾港来信.json` 覆盖中文世界书、角色提示词和未知扩展。
+- `samples/星航状态卡.json` 演示 InitVar、能量变量和修正回调。
+- 测试动态构造 PNG 和 CHARX 验证导入导出。浏览器用例使用 Chromium，差分用例比较固定 MVU 核心与适配结果。排查其他社区卡时，建议附上出错的接口、错误记录和可复现片段。
 
 ## ST-Prompt-Template（EJS）
 
-[ST-Prompt-Template](https://github.com/zonde306/ST-Prompt-Template) 是 SillyTavern 扩展，在生成前和楼层渲染后执行提示词、世界书、角色字段与消息中的 `<% … %>` JavaScript，并通过世界书标题前缀（`[GENERATE:…]`、`[RENDER:…]`、`@INJECT`、`[InitialVariables]`、`[Preprocessing]`）和条目开头的 `@@` 装饰器控制注入。本项目**不执行**这些语法，也不做代码或语义层面的逐项兼容：未改写时，它们作为普通文本进入模型请求或界面。
+[ST-Prompt-Template](https://github.com/zonde306/ST-Prompt-Template) 在 SillyTavern 中执行 `<% … %>` 并处理特殊标题和装饰器。本项目不执行这些语法，未改写的内容可能作为普通文本进入模型请求或界面。
 
-`validate_draft` 会按字段、世界书序号和正则序号列出含这类语法的位置；关闭的世界书条目也会检查，因为插件有一项兼容设置会让特殊条目只在关闭时生效。制卡 agent 按内置指引 [prompt-template.md](../../src/tavern/skills/adapt-card-to-tavern/references/prompt-template.md) 改写，原卡在差异页审阅后才保存。改写按可靠性分为四级：
+`validate_draft` 会按字段、世界书序号和正则序号定位相关语法，包括 `[GENERATE:…]`、`[RENDER:…]`、`@INJECT`、`[InitialVariables]`、`[Preprocessing]` 和条目开头的 `@@` 装饰器。关闭的条目也检查，因为原插件可能只在条目关闭时处理它们。制卡 agent 可按[内置适配指引](../../src/tavern/skills/adapt-card-to-tavern/references/prompt-template.md)改写，保存前请审阅差异。
 
-| 等级 | 典型用法 | 说明 |
-|---|---|---|
-| 等价 | 变量插值、`[InitialVariables]`、`activateRegex` 字符串替换、`[RENDER]`/`@@iframe` 面板、启停类装饰器 | 改为变量宏、`[InitVar]`（路径补 `stat_data.`）、`regex_scripts` 与展示正则 |
-| 近似 | 位置注入、`[GENERATE:REGEX]`、模型输出 `setvar` | 改写为有明确触发条件的世界书条目、展示正则或 `mvu_rules` 变量规则，说明注入与更新时机的变化 |
-| 降级（低可靠） | `@@if`、`<% if %>` 条件段与多分支文本、`getwi`/`activewi`/`@@preprocessing` 按状态激活 | 插件在条件为假时不发送文本；改写后文本常驻，写明适用条件，由模型按当前变量判断，可能误用并多占 tokens。剧情模型的变量需按需读取，可靠性更低 |
-| 未转换 | 见下 | 保留原文并列为待处理项，适配报告为部分适配 |
+| 可靠性 | 如何判断 |
+|---|---|
+| 等价 | 只读变量插值、标准初值和简单字符串替换可分别改为变量宏、`[InitVar]` 和展示正则。核对变量路径是否需要补 `stat_data.` |
+| 近似 | 渲染面板、关键词正则、位置注入或模型输出变量命令可改用展示正则、世界书或 `mvu_rules`。须说明时机、位置和授权差异 |
+| 降级 | 将 `@@if`、多分支条件、`getwi` 等改为模型自行判断时，原本不发送的文字也可能进入请求，增加用量并有误用风险 |
+| 未转换 | 无可靠对应机制时保留原文并标明影响，按部分适配处理 |
 
-目前未实现、无法通过改写获得等价行为的能力：
+无法等价复现的行为包括按变量确定性拦截文本、生成时执行循环或随机计算、预加载和跨条目共享函数、渲染时写入变量、STscript、读取预设或快速回复、函数式正则替换模型文本、永久改写消息原文、按位置插入独立角色消息以及插件的 token 计数变量。
 
-- 按变量确定性门控（条件为假时文本不进入请求）；
-- 生成时计算：循环拼接、数值公式、随机（`faker`、`Math.random`）、时间、lodash 运算结果写入提示词；
-- 生成或渲染时的变量副作用（每次生成的 `setvar/incvar`、预加载 `define`）及跨条目共享函数；
-- `execute()` 执行 STscript、`SillyTavern.getContext()`、读取预设与快速回复；
-- `activateRegex` 函数式替换作用于模型文本；
-- “处理原始消息内容”永久改写楼层原文；
-- 把独立 `role` 消息插到第 N 条或按内容匹配的位置，只能以深度近似；
-- 插件的 token 统计变量。
-
-只影响显示的计算可移到展示面板脚本；需要进入模型的判断可改为由剧情模型维护的变量。两者都属于重新设计，需用户确认。要求模型按条件输出状态栏的段落，按状态栏迁移处理，不涉及条件转换。
+仅影响显示的计算可移到面板脚本。影响剧情的条件或数据可另行设计为由剧情模型维护的变量，改动前应与用户确认。逐轮输出状态栏的要求按[状态栏迁移](card-author.md#世界书用途与初始化)处理。
 
 ## MVU 与 Schema 适配
 
-支持 StageDog registerMvuSchema 依赖链、getAllVariables、klona、errorCatched，以及带 transform 的界面 Schema 导出。原卡导入 MVU artifact 时使用宿主已有的固定核心，避免启动第二份 ST 框架。远程辅助模块仍按卡缓存和记录哈希；具体接口由隔离夹具检查，其他扩展按实际调用另行适配。
+支持 StageDog `registerMvuSchema` 依赖链、`getAllVariables`、`klona`、`errorCatched` 和带 transform 的界面 Schema 导出。导入 MVU artifact 时复用宿主固定核心。远程辅助模块仍按卡缓存并记录哈希，其他扩展按实际调用确认。
 
-初始化遵循固定上游版本的覆盖语义：开场含 `<initvar>` 时，其完整对象替换角色卡世界书初值，未写字段不会从条目递归补齐；后续打开运行时不重演已处理的开场，也不补回被忽略的默认字段。没有开场 `<initvar>` 时，读取名字含 `[InitVar]` 的条目，大小写不敏感，条目即使关闭也参与初始化，并继续排除在常规模型提示之外。条目内容支持 YAML 对象及其可选的 `<initvar>`、代码块包裹。
+1. **先读开场原文。** 若含 `<initvar>`，其中的完整对象替换本卡世界书初值，遗漏的字段不会从世界书补齐。再次打开运行时不重演已处理的开场。
+2. **没有开场初值时读世界书。** 标题含 `[InitVar]` 的条目参与初始化，大小写不敏感，优先取 `comment`，空时用 `name`。即使条目关闭也会读取。内容须为 YAML 对象，可用 `<initvar>` 或代码块包裹。
+3. **合并同一来源的多个片段。** 按顺序合并，后写数组整体替换前面的数组。世界书初值与已有状态合并时只处理根字段，保留已有根对象和数组，不递归补缺。
+4. **再执行开场正则。** `promptOnly` 影响模型通道，`markdownOnly` 影响显示通道。两项都勾选或都不勾选时，规则作用于两个通道。原始开场保留。开场中的 `UpdateVariable` 或 JSON Patch 增量不会自动执行，需要由卡片脚本处理并验证。
 
-初始化读取开场原文后，卡内正则再生成 model/display；`promptOnly` 控制模型提示通道，`markdownOnly` 控制界面通道，两者均启用时同时处理。首次模型任务前[编辑开场白](story-history.md)会清空旧开场的变量、脚本状态及初始化标记，再按新原文初始化；全部成功后与文本原子保存。已经正确初始化并从模型文本剥离的内联数据应保留，不因状态栏迁移而删除。MVU 上游还支持初始化后执行开场增量指令；本项目目前不自动执行原文中的 UpdateVariable/JSONPatch 增量，需已有脚本处理，并验证实际结果。初始化只读取世界书与开场原文，不支持扩展字段中的隐藏初值覆盖。
+`[InitVar]` 决定初始化，条目用途决定提供给哪类任务。普通叙事不会注入初值条目。授权变量更新时读取全部启用的 `mvu_rules`，以及已关闭但标题含 `[InitVar]` 的 `mvu_rules`。单独标记 `mvu_rules` 不会把普通规则变成初值。
 
-同一世界书或开场中的多个初始化片段按顺序合并，后面的数组完整替换前面的数组；与已有状态合并时只处理根字段，已有根对象或数组完整保留，不递归补缺。`[InitVar]` 初始化不受条目用途限制，标记 `mvu_rules` 的条目也参与初始化；变量任务以 `mvu_rules` 为依据，读取全部启用条目，以及关闭但标题含 `[InitVar]` 的条目。普通变量规则不因 `mvu_rules` 用途自动成为初值。已有对话快照不会因修改初值自动重置。
+首次模型任务被接受前，[编辑开场白](story-history.md)会重新初始化变量与脚本状态。所有步骤成功后，正文、模型文本、展示文本和快照一起保存。此后修改书架或初值不会自动重置既有故事。
 
 ## 剧情修改与世界书行为
 
-关键词命中须通过准入过滤；单字／泛词及被重排拒绝的条目不能经递归重新进入。中途注入的条目与剧情一起计入窗口。最新用户输入的修改即为本轮重试，从本轮处理前快照重新执行获准的变量、设定与记忆任务；提交成功后保存整轮新版本。AI 回复与更早输入不可编辑，见[历史操作](story-history.md)。
+常驻条目集中在固定前缀。动态命中须通过准入过滤，递归不能绕过已拒绝的结论。已注入的资料随剧情锚定并计入窗口。复杂 JavaScript 关键词正则需要适配 Python 检索环境。详见[候选如何进入上下文](retrieval.md#候选如何进入上下文)。
 
-导入或保存含旧 `extensions.terrarium.workflow` 扩展的卡片时会报错。迁移前核对其中的有效初值，手工保存到世界书 `[InitVar]` 或开场 `<initvar>`，再移除旧扩展。初始化只读取这些可见原文，已有故事继续保留已提交状态。
+修改最新用户输入会从本轮处理前的快照重试，成功后保存整轮新版本。AI 回复与更早输入不可编辑，见[历史操作](story-history.md)。
+
+旧 `extensions.terrarium.workflow` 会导致导入或保存失败。请先核对有效初值，移到世界书 `[InitVar]` 或对应开场的 `<initvar>` 后再移除旧扩展。初始化只读取可见的世界书与开场原文。

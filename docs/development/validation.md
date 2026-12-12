@@ -14,11 +14,13 @@
 
 卡片 UI 的浏览器验收在导航前安装 `tavern.scripting.network_guard.NETWORK_GUARD`，模拟受控宿主。`browser_mvu_panel` 默认单视口，覆盖宿主隔离、嵌套文档 WebRTC 回环探针、普通桌面浏览器照常运行面板与缺少隔离的 Android 宿主暂停；布局变更时使用 `--all-viewports`。
 
-端口 51273 提供最近一次构建的静态页面。构建更新 `dist/` 和 `src/tavern/static/web/`。Vue 运行时单独打包为共享分块，入口与按需页面共用。设置、角色卡编辑器和制卡界面按需加载，调整加载边界后应分别打开这些页面，检查分块与样式。
+端口 51273 提供最近一次构建的静态页面。构建更新 `dist/` 和 `src/tavern/static/web/`。入口与按需页面共用一个 Vue 运行时分块。[App.vue](../../web/App.vue) 的 `onDemand` 统一处理设置、编辑器、新故事向导、工作记录、上下文预览等界面的加载和报错。调整加载边界时，先核对产物中入口的直接依赖，再按受影响的界面选择检查。
 
 `npm run dev` 的包脚本调用 Windows PowerShell，Linux 使用上表的 Bash 入口。
 
 ## 按改动选择验证
+
+按[项目指引](../../AGENTS.md#测试执行纪律)选取与改动直接相关的用例。下表列出可选入口。浏览器检查只选与受影响界面最相关的一项，布局改动才需要多视口。纯文档、注释、文案和样式微调无需运行测试。
 
 | 改动 | 主要检查 |
 |---|---|
@@ -29,6 +31,7 @@
 | 制卡、脚本与变量 | `test_card_authoring.py`、`test_card_author.py`、`test_runtime.py`、`test_script_permissions.py`、`test_mvu_compatibility.py`；浏览器 `browser_card_author`、`browser_mvu_panel`、`browser_mvu_formats` |
 | 缓存和模型协议 | `test_unified_cache.py`、`test_cache_follow.py`、`test_sent_cache_breakpoints.py`、`test_model_api_modes.py`、`test_genai_transport.py`；Gemini 设置浏览器 `browser_genai` |
 | 历史阅读 | `storyHistory.test.ts`；浏览器 `browser_history_navigation`、`browser_history_rendering` |
+| 面板与脚本资源 | 历史读取、回滚与分支见 `test_script_resources.py`。前端资源与通信见 `storyResources.test.ts`、`storyRuntime.test.ts`。iframe 复用与离屏恢复见 `browser_story_resources --desktop-only`（布局验收时省略参数） |
 | 存储、备份和发行 | `test_backup.py`、`test_session_fork.py`、`test_repository_hygiene.py`、`test_release_quality.py` |
 | 剧情工具文档 | `test_story_documentation.py`；`tools/export_story_tools.py --check` |
 
@@ -44,7 +47,7 @@ Linux 使用 `.venv/bin/python` 和 `npm`，下文命令同理。
 
 回归重点是协议、事务、权限、版本冲突、取消、重生成、分支和资源生命周期。优先补充已有场景，参数化覆盖确实影响行为的维度；纯工具检查使用内存数据，存储和完整回合检查使用独立数据库。测试成本同时看覆盖范围和实际耗时。
 
-面板资源改动还应检查 `test_script_resources.py`、`storyResources.test.ts`、`storyRuntime.test.ts` 和 `browser_story_resources`。这些用例覆盖历史读取、回滚、分支、iframe 复用及离屏恢复。角色卡顶层字段改动应检查 `test_card_context_blocks.py` 和剧情模型的上下文用例，核对最终请求中的顺序、标签、宏展开和完整原文。
+角色卡顶层字段改动可从 `test_card_context_blocks.py` 或剧情模型的上下文用例入手，核对最终请求中的顺序、标签、宏展开和完整原文。
 
 ## 完整验证
 

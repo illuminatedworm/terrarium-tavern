@@ -1,10 +1,19 @@
 # 安装、备份与维护
 
-Terrarium Tavern 在本机运行，提供 Windows PowerShell 和 Linux Bash 脚本。运行数据默认位于 `data/`；自定义目录时，备份、恢复和启动应使用同一路径。
+默认数据目录是程序目录下的 `data/`。**备份时选正在使用的数据目录，恢复时另选空目录，恢复后从新目录启动。** 换端口或换程序目录不会自动迁移数据。
 
 ## 安装与启动
 
-两端均需 Git 和系统 Edge/Chrome 稳定版。Windows 还需可运行的 `python` 和 pip；Linux 可用 uv，或带 venv 和 pip 的 Python 3。即使从源码 ZIP 安装也需要 Git。在源码根目录运行以下命令。
+| 安装方式 | 需要准备 | 启动 |
+|---|---|---|
+| Windows x64 便携包 | 系统 Edge 或 Chrome 稳定版，解压到可写的新目录 | 双击 `点击开始.cmd` |
+| Windows 源码 | 同上，另装 Git、可运行的 `python` 和 pip | 在项目目录执行下方 PowerShell 命令 |
+| Linux 源码 | 系统 Chrome 或 Edge 稳定版、Git、uv 或带 venv 与 pip 的 Python 3 | 在项目目录执行下方 Bash 命令 |
+| Android ARM64 APK | Android 9 或更新系统、4 KiB 内存页 | 安装后从应用图标启动 |
+
+[发布页](https://github.com/illuminatedworm/terrarium-tavern/releases)的 `-windows-x64.zip` 是便携包，带 `-android-arm64-build` 的 `.apk` 是 Android 包。同名 `.sha256` 可校验下载。GitHub 自动生成的 Source code 压缩包需要按源码安装，仍需 Git。
+
+### 从源码安装
 
 **Windows（PowerShell）**
 
@@ -32,11 +41,13 @@ Linux 安装沿用环境代理，也可通过 `--proxy '<完整的 HTTP(S) 代�
 
 Windows 双击 `点击开始.cmd` 后，服务就绪时会在系统默认浏览器中打开首页。使用 `.\点击开始.cmd -Port 8001` 时，页面也会使用指定端口。直接运行 `.\start.ps1` 或 `./start.sh` 时，可手动访问 [http://127.0.0.1:51273](http://127.0.0.1:51273)。
 
-**便携包**已附带 Python、锁定依赖（含 Playwright 自带的 Node 驱动）和界面，使用系统的 Edge/Chrome 稳定版。准备好浏览器后，解压并运行 `点击开始.cmd` / `start.ps1` 或 `./start.sh` 即可，无需运行源码安装脚本。基础包不含 CUDA 检索依赖或模型权重。Windows 包使用 embeddable Python，Linux 包要求 glibc x64。构建、系统要求和验证见[便携包说明](../development/desktop.md#便携包)。
+### 便携包与 Android
 
-从 [GitHub 发布页](https://github.com/illuminatedworm/terrarium-tavern/releases) 选择带安装包的版本。文件名以 `-windows-x64.zip` 结尾的是 Windows 基础包，带 `-android-arm64-build` 的 `.apk` 是 Android 安装包。同名 `.sha256` 用于校验下载完整性。GitHub 自动生成的 Source code 归档需要按源码安装步骤准备环境。Linux 可按源码安装。
+桌面便携包已带 Python、运行依赖和界面，跳过源码安装脚本。基础包不含 CUDA 检索依赖或模型权重。自行构建的 Linux x64 便携包需要 glibc，使用 `./start.sh` 启动。详见[便携包说明](../development/desktop.md#便携包)。
 
-Android APK 使用 debug 签名，要求 Android 9+、ARM64 和 4 KiB 内存页，不支持 16 KiB 内存页设备。同签名可保留数据覆盖安装；更新前先导出备份，不要为处理签名冲突直接卸载旧应用。模型权重需单独导入，详见[Android 开发与设备范围](../development/android.md)。
+Android APK 使用 debug 签名，不支持 16 KiB 内存页设备。更新前先在应用内导出个人数据包。同签名可覆盖安装，遇到签名冲突请保留旧应用，避免卸载丢失数据。模型权重需单独导入，详见[Android 开发与设备范围](../development/android.md)。
+
+### 桌面启动选项
 
 **浏览器选择**：Windows 默认优先 Edge、其次 Chrome，Linux 优先 Chrome、其次 Edge，启动时输出实际路径。可用 `TAVERN_BROWSER=msedge` 或 `TAVERN_BROWSER=chrome` 明确指定，`auto` 恢复默认。缺少所选浏览器时安装和启动都会报错，WebView2 Runtime 不能代替。设置方法见[系统浏览器](../development/desktop.md#系统浏览器)。
 
@@ -67,19 +78,31 @@ Android APK 使用 debug 签名，要求 Android 9+、ARM64 和 4 KiB 内存页�
 
 ## 备份、升级与回退
 
-完成或停止故事生成、参谋 agent 和制卡 agent 任务后，创建完整备份：
+| 目的 | 选择 |
+|---|---|
+| 只带走选中的故事、角色卡、世界书、用户角色或设置 | 「设置 → 通用 → 数据与存储」中的[个人数据包](../reference/settings-api.md#个人数据包)，导入前先预览 |
+| 桌面版升级、回退，或保留制卡 agent 对话、撤销历史和待续任务 | 用旧版程序创建下述完整备份，保留原目录直到确认新版本可用 |
+| 完整备份超出恢复上限 | 停止服务后，完整复制实际数据目录并保留副本 |
+
+先结束生成、参谋 agent 咨询和制卡 agent 任务。建议停止服务再备份，以免复制时附件或依赖文件发生变化。在程序目录运行以下 Windows 源码版命令。
 
 ```powershell
 .venv/Scripts/python.exe -m tavern --data data --backup backups/story.zip
 ```
 
-上述命令适用于 Windows 源码安装。Linux 源码安装使用 `.venv/bin/python`，Windows 便携包使用 `.\runtime\python\python.exe`，Linux 便携包使用 `./runtime/python/bin/python3`。请在程序目录运行，将 `--data` 指向实际数据目录，每次备份使用新文件名。下文恢复命令使用同一解释器。
+将 `--data` 指向实际数据目录。目录下找不到 `tavern.sqlite3` 时，备份命令会报错。每次使用新文件名，备份和恢复选项不能同时传入。其他安装方式替换命令中的 Python 路径即可。
 
-备份包含数据库、角色资源、已缓存依赖和运行文件，包括剧情、API 密钥、编辑草稿、撤销记录和参谋咨询，应作为私有数据保存。模型权重单独管理；SIWC 登录凭据绑定当前安装，恢复或换机后重新连接账号。
+| 安装方式 | 解释器 |
+|---|---|
+| Linux 源码 | `.venv/bin/python` |
+| Windows 便携包 | `.\runtime\python\python.exe` |
+| Linux 便携包 | `./runtime/python/bin/python3` |
 
-CLI 在恢复时才检查 ZIP 的容量。包括备份清单在内，所有条目的展开大小合计最多 4 GiB，条目数最多 100,000。超过任一上限时，请在升级前停止酒馆服务，完整复制实际数据目录并保留这份副本供回退。
+**请将完整备份作为私有数据保管。** ZIP 包含数据库、角色资源、参考文件、已缓存依赖和运行文件，可能含有 API 密钥、剧情、编辑草稿、撤销记录和参谋 agent 咨询。模型权重和浏览器资料另行管理。SIWC 登录凭据绑定当前安装，恢复或换机后需重新连接账号。
 
-恢复 ZIP 时指定新的空目录，程序核验清单与哈希后写入。
+`--restore` 只接受展开后合计不超过 4 GiB、条目数不超过 100,000 的 ZIP，清单也计入。超出任一上限时，`--backup` 仍生成 ZIP 并提示无法通过该命令恢复。此时请改用完整目录副本。
+
+恢复时，程序先检查 ZIP 条目与清单是否一致，再校验文件哈希。请指定一个空目录或尚未创建的目录。
 
 ```powershell
 .venv/Scripts/python.exe -m tavern --data restored-data --restore backups/story.zip
@@ -128,11 +151,15 @@ Linux 使用 `.venv/bin/python clear-conversations.py --data '/path/to/My Storie
 | 模型逐次用量与上下文实测快照 | 随所属会话或工作区保存；详细日志清理保留累计缓存命中率所需记录及上下文实测快照 |
 | 检索索引 | 上限 256 MiB；先清无引用旧集合，再淘汰可重建缓存 |
 | 模型权重 | 在本地模型设置中手动管理 |
-| 编辑草稿与撤销历史 | 随制卡对话保存 |
+| 编辑草稿与撤销历史 | 随制卡 agent 对话保存 |
 
-日志清理将详细请求和过程压缩为紧凑活动记录。受保护内容可能使实际占用暂时高于限额；手动清理可在空闲时收缩数据库文件。参谋 agent 和制卡 agent 运行期间需要先完成或停止任务。
+程序启动后和运行期间每小时尝试一次空闲清理。详细请求和过程会缩为活动记录，重复的流式正文片段会移除。各类日志分别使用自己的限额，受保护的内容可能使实际占用暂时超限。
 
-角色资源由角色卡、故事副本和编辑草稿共同引用。删除对象时，仅回收失去全部引用的资源；删除会话会一并清除其正文、回合、工具轨迹及独占索引。
+只改了会话设置、剧情进度仍相同时，最近一次失败回合可能只能从原输入重新开始。清理会保留识别和显示这条输入所需的记录。重新开始会按当前设置重新执行，不能沿用已失效的模型进度。
+
+手动清理前，先完成或停止生成、上下文整理、参谋 agent 咨询、制卡 agent 和本地模型任务，并处理待审核回合。需要把 SQLite 空闲页归还给文件系统时，再选择收缩数据库。
+
+删除故事会清除该故事的正文、回合、工具轨迹和独占索引。已分出的故事保留。角色资源只在角色卡、故事、编辑草稿和撤销记录都不再引用时回收。导入的参考文件副本随最后一个引用它的故事删除，用户最初选择的原文件不受影响。单独解绑、替换或清理缓存都保留已有故事的历史副本。
 
 ## 常见问题
 

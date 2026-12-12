@@ -4,21 +4,22 @@
 
 ## 后端
 
-CLI 入口为 [__main__.py](../../src/tavern/__main__.py)。模块直接导入所属包：
+命令行入口为 [`__main__.py`](../../src/tavern/__main__.py)。下表路径相对 `src/tavern/`。
 
 | 目录 | 职责与主要入口 |
 |---|---|
 | `application/` | [api.py](../../src/tavern/application/api.py) 注册通用 API，[service.py](../../src/tavern/application/service.py) 管理游玩服务和共享资源 |
 | `core/` | 数据模型、设置、提示词、模型视图、token 和缓存策略 |
 | `character/` | 角色卡格式与资源、制卡 agent 及其工作区和 API |
-| `conversation/` | 世界书注入、云端 compact、重生成、回合审核和缓存断点 |
+| `conversation/` | 世界书注入、[对话设定编辑与同步](../../src/tavern/conversation/card_edits.py)、云端 compact、重生成、回合审核和缓存断点 |
 | `story/` | 剧情模型循环、窗口、笔记、工具、检索仲裁与失败恢复 |
 | `novel/` | 参考文件导入与索引、资料调查者、联网调查、消息送达与任务生命周期 |
 | `advisor/` | 参谋 agent 聊天、独立上下文、只读工具、联网与偏好提交 |
 | `chatgpt/` | SIWC 账号授权、凭据存储、模型目录与 OpenAI 官方 Responses 传输 |
-| `web/` | 参谋 agent 与制卡 agent 共用的联网服务、分页和来源记录 |
+| `web/` | 参谋 agent、制卡 agent 与资料调查者共用的联网服务、分页和来源记录 |
+| `media/` | 配音、插图、角色声线与参考图，包含生成任务、存储和导入导出 |
 | `search/` | 召回、准入、文本解析、本地模型进程和索引 |
-| `storage/` | [schema.py](../../src/tavern/storage/schema.py) 负责 SQLite 建表和升级顺序，[store.py](../../src/tavern/storage/store.py) 负责读写、事务和分支，同目录另有备份与存储清理 |
+| `storage/` | [schema.py](../../src/tavern/storage/schema.py) 负责 SQLite 建表和升级顺序，[store.py](../../src/tavern/storage/store.py) 负责事务与提交，[branch_history.py](../../src/tavern/storage/branch_history.py) 按用途读取分支历史。同目录另有备份与存储清理 |
 | `scripting/` | 共享模型传输、原生回复、隔离脚本、依赖和 MVU 处理 |
 | `android/` | Android 专属的本地模型、文档解析与启动；桌面只导入其中的平台判断 `platform.py`，分叉点见 [Android 开发](android.md#与桌面的边界) |
 
@@ -26,20 +27,22 @@ CLI 入口为 [__main__.py](../../src/tavern/__main__.py)。模块直接导入�
 
 ## 前端与生成资源
 
-[App.vue](../../web/App.vue) 和 [main.ts](../../web/main.ts) 组装应用，App.vue 持有页面切换与共享状态。其余界面各自成组件：
+[main.ts](../../web/main.ts) 启动应用，[App.vue](../../web/App.vue) 组装页面、侧栏和弹窗。故事 API 的响应类型见 [types.ts](../../web/lib/types.ts)。
 
-- 首页：[HomeView.vue](../../web/components/story/HomeView.vue)。
-- 侧栏列表：[SessionList.vue](../../web/components/story/SessionList.vue)、[CardList.vue](../../web/components/character/CardList.vue)、[WorldbookList.vue](../../web/components/character/WorldbookList.vue)、[CardConversationList.vue](../../web/components/character/CardConversationList.vue)；[阅读排版](../../web/components/settings/ReadingLayoutPanel.vue)。
-- 右侧栏：MVU 变量、场景、配音与生图和会话设置页（[MvuInspector.vue](../../web/components/story/MvuInspector.vue)、[SceneInspector.vue](../../web/components/story/SceneInspector.vue)、[MediaSettings.vue](../../web/components/story/MediaSettings.vue)、[SessionOptions.vue](../../web/components/story/SessionOptions.vue)；媒体设置与会话设置各自编辑本地草稿，保存后才写回）。
-- 弹窗：变量与记忆、分支、删除角色卡和关于面板。
-
-故事 API 的响应类型集中在 [types.ts](../../web/lib/types.ts)。`components/` 按 `common`、`story`、`settings`、`character`、`records` 分类；`lib/` 保存请求与业务辅助逻辑，`composables/` 保存组合式函数。
+| 要查的行为 | 入口 |
+|---|---|
+| 会话切换、未发送输入与异步响应归属 | [sessionController.ts](../../web/lib/sessionController.ts)、[App.vue](../../web/App.vue) |
+| 首页与侧栏列表 | [HomeView.vue](../../web/components/story/HomeView.vue)、[SessionList.vue](../../web/components/story/SessionList.vue)、[CardList.vue](../../web/components/character/CardList.vue)、[WorldbookList.vue](../../web/components/character/WorldbookList.vue) |
+| 全局设置、页面保存与撤销 | [SettingsPanel.vue](../../web/components/settings/SettingsPanel.vue)、[useSettingsEditor.ts](../../web/composables/useSettingsEditor.ts) |
+| 会话设置、媒体与变量 | [SessionOptions.vue](../../web/components/story/SessionOptions.vue)、[MediaSettings.vue](../../web/components/story/MediaSettings.vue)、[MvuInspector.vue](../../web/components/story/MvuInspector.vue) |
+| 参谋 agent、资料调查与工具开关 | [AdvisorPanel.vue](../../web/components/story/AdvisorPanel.vue)、[NovelPanel.vue](../../web/components/story/NovelPanel.vue)、[StoryTools.vue](../../web/components/story/StoryTools.vue) |
+| 制卡 agent、角色卡与编辑草稿恢复 | [CardWorkspace.vue](../../web/components/character/CardWorkspace.vue)、[CharacterEditor.vue](../../web/components/character/CharacterEditor.vue)、[formDraft.ts](../../web/lib/formDraft.ts) |
 
 世界书条目的列表、筛选、导入与条目弹窗集中在 [LoreBookEditor.vue](../../web/components/character/LoreBookEditor.vue)，角色卡编辑页与世界书库编辑页（[WorldbookEditor.vue](../../web/components/character/WorldbookEditor.vue)）共用。
 
 [StoryDialogue.vue](../../web/components/story/StoryDialogue.vue) 管理游玩对话流及工具活动，[DialogueMessage.vue](../../web/components/story/DialogueMessage.vue) 渲染正文、编辑、分支和版本操作。
 
-[StoryHistory.vue](../../web/components/story/StoryHistory.vue) 与 [storyHistory.ts](../../web/lib/storyHistory.ts) 管理动态高度虚拟列表；[ConversationRail.vue](../../web/components/story/ConversationRail.vue) 管理历史刻度导航。脚本交互实例保留到退出会话视图，避免因虚拟列表滚动而重复运行或丢失草稿。界面渲染范围不影响模型窗口。
+[StoryHistory.vue](../../web/components/story/StoryHistory.vue) 与 [storyHistory.ts](../../web/lib/storyHistory.ts) 管理动态高度虚拟列表，[ConversationRail.vue](../../web/components/story/ConversationRail.vue) 管理历史刻度导航。滚动不改变模型窗口。脚本面板通常保留实例，主动声明支持挂起的面板可在离屏后交还状态，回到视口时由 [StoryFrame.vue](../../web/components/story/StoryFrame.vue) 恢复。
 
 引号字体源产物为 [quote-marks.ttf](../../web/assets/quote-marks.ttf)，只覆盖中文单引号 U+2018/U+2019 和双引号 U+201C/U+201D，以一枚或两枚弯曲引号区分，不覆盖角括号。使用 [build-quote-font.py](../../tools/build-quote-font.py) 与 fonttools 4.61.1 重新生成；fonttools 不属于应用运行依赖。用户可见行为见[历史阅读](../guides/story-history.md#世界书与文字显示)。
 

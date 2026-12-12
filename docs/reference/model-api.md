@@ -13,7 +13,7 @@
 | `anthropic` | `v1` | `/messages` |
 | `gemini` | `v1beta` | `/models/{model}:generateContent`；流式使用 `:streamGenerateContent` |
 
-显式填写的 API 路径按原值拼接。
+填写 API 路径时只写相对路径，如 `gateway/v1`。保存时去掉首尾空白和斜杠，拒绝域名、查询参数及 `.`、`..` 路径段。主域名填在提供商设置里。
 
 模型列表从本地持久缓存读取，只有点击“更新模型列表”或模型选单内的“获取模型列表”才请求提供商。同一提供商的所有 agent 共用一份列表缓存，不因协议或 API 路径不同而拆分；提供商身份、主域名或密钥不同则分开。刷新使用发起处的协议和路径，成功后替换共享列表，失败时保留原列表。共享的只是候选目录，各 agent 的模型选择、连接参数和生成设置各自独立。旧版按连接保存的缓存，会以其中最近一次成功更新的列表初始化共享缓存，不修改连接设置。
 
@@ -27,7 +27,7 @@ Chat Completions 的原生结束原因不封闭流式内容接收：在 HTTP 响
 
 普通 API 的 HTTP 失败（包括 HTTP 200 流中的错误）会在回合错误与后台工作记录中保留状态码、服务端错误码及说明，无需开启失败请求 Debug。JSON 响应读取 `error` 对象／字符串或顶层的错误说明，非 JSON 响应显示文本。说明先脱敏当前请求的密钥和 Bearer 凭据，最多显示 4000 字符，超出时标明为片段；后台错误行的悬停提示保留该说明。完整的 HTTP 原始证据按失败请求 Debug 设置保存。
 
-请求使用提供商的密钥；缺少密钥时可从 `TAVERN_API_KEY` 读取。本地免密端点也需要非空占位值，例如 `local`。HTTP 客户端使用应用内 API 代理配置，不继承 shell 的代理环境变量。
+普通 API 用于文本生成和连接检查时优先使用提供商保存的密钥，未保存时读取后端环境变量 `TAVERN_API_KEY`。提供商页会标明环境变量是否生效。模型列表、配音和生图不使用这项回退。本地免密的文本生成端点仍需填写非空占位值，如 `local`。请求使用应用内的 API 代理配置，不继承终端的代理变量。
 
 Chat Completions 的非流式响应同样必须提供有效的 `finish_reason`；HTTP 200 但结束原因缺失、为空或不受支持时整轮失败，不把部分正文或工具调用当作完整回复提交。
 
@@ -41,7 +41,7 @@ Chat Completions 的非流式响应同样必须提供有效的 `finish_reason`�
 - 函数工具放入 `tavern` namespace，工具调用及结果保留命名空间；仅接收本轮允许的工具。指定单个工具时只暴露它，并使用 `tool_choice=required`。
 - SIWC 按允许字段构建请求体，不发送普通采样、最大输出 token、显式缓存及其他通道自定义参数。缓存由服务端管理，仅使用稳定的 `prompt_cache_key`；不发送 `session-id`、`thread-id` 或 `x-codex-turn-state`。
 - 官方渠道的剧情云端 compact（触发条件与重建规则见 [剧情架构](../design/story.md#官方云端-compact)）：独立整理请求发送 `context_management` 与 `compact_threshold`，正文与工具续答不携带自动压缩配置；支持完整加密项续接，不使用独立的 `/responses/compact`。切回本地且需要换窗时，使用专用的 `prepare_handoff` 结构化调用，验证后再更新本地状态，不执行剧情工具。
-- 原生回复归属由账号注册、授权会话代次和模型确定。正常刷新保持归属，重新授权／退出和切换账号会隔离旧的原生状态；操作内固定授权代次，不能中途切换到新登录。
+- 原生回复按账号、授权代次和模型隔离。正常刷新保留代次，退出或重新授权会使旧代次失效。接收首个事件和确认完成时会核对账号，流中发现本地凭据文件被替换时也会重新核对。运行中的请求不会改用新登录。
 - 模型目录使用相同账号的 OAuth 凭据请求 `/v1/models`，读取 `models` 中 `visibility=list` 的 `slug/display_name`，保留服务端顺序。缓存按账号和授权代次隔离。
 - 目录附带 `supported_reasoning_levels`、`default_reasoning_level` 和接口不支持的 `unavailable_reasoning_levels`。SIWC 的档位按模型能力过滤，`xhigh` 与 `max` 各自原样发送；当前直连接口不接受的 `ultra` 标为不可用。已载入目录时，“模型默认”发送目录声明的默认档位；未知能力时省略字段，由接口决定。
 
@@ -49,11 +49,11 @@ Chat Completions 的非流式响应同样必须提供有效的 `finish_reason`�
 
 ## OpenAI 官方 API 模式
 
-`auth_mode=openai_api_key` 与 SIWC 同属 OpenAI 官方渠道，已有 `api_key` 配置保持普通渠道归属。提供商只配置 Base URL（默认 `https://api.openai.com`）与 API Key；主机可自定义，协议固定 Responses、路径固定 `/v1`。保存或导入与固定协议冲突的模型连接会报错。设置格式为 17，升级前沿用整库备份机制。
+`auth_mode=openai_api_key` 与 SIWC 同属 OpenAI 官方渠道。已有 `api_key` 连接仍属普通渠道。官方 API 可自定义主机（默认 `https://api.openai.com`），固定使用 Responses 和 `/v1`。保存或导入与固定协议冲突的连接会报错。当前格式见[设置 API](settings-api.md#当前格式与旧剧情)。
 
 - 使用填写的 API Key，不回退到 `TAVERN_API_KEY`。共享官方流式完成校验、完整原生回放和授权校验；API 使用标准扁平函数列表，SIWC 保留 `tavern` 命名空间；发送 `store:false`，不依赖服务端保存的 response ID，不发送兼容路线的会话路由头。
 - 保留实际 `max_output_tokens`、可选采样及思考参数，始终请求加密推理项。模型目录显式刷新 `/v1/models`，解析 `data[].id`；目录没有声明的能力不推断为已支持。
-- 缓存复用 Responses 编译与已发送断点记录，默认隐式且不指定时效。支持新协议的 Responses 模型可选择 `30m` 或 `12h` 最低保留时长；12 小时写入价格更高。切模型后保留已保存值，不支持则在请求前报错。设置页与缓存侧栏读写同一角色、同一渠道的 `cache.retention`。
+- 默认使用隐式缓存，不指定时效。匹配新协议的 Responses 模型可选 `30m` 或 `12h` 最低保留时长。切模型后保留已保存值，不支持时会在请求前提示重选。设置页和缓存侧栏读写同一角色、同一渠道的 `cache.retention`。计费以所选服务为准。
 - 附加缓存 JSON 仅在本地控制模式生效：支持 `prompt_cache_key` 和 `prompt_cache_options.mode`（`implicit` / `explicit`）；请求时效只由 `cache.retention` 控制，JSON 中重复的 `ttl` / `prompt_cache_retention` 明确报错并保留原值供修正。自定义断点固定使用 `prompt_cache_breakpoint`，值为 `mode:explicit`；时效统一由选择器控制，不支持在断点 JSON 中另设 TTL，以免恢复旧断点时重新带回旧时效。生成请求不接受 `prewarm` 或缓存诊断参数。云端默认不读取此前保存的附加 JSON（包括缓存 key）。
 - 强制指定工具时保留完整函数定义、顺序和 schema，通过 `allowed_tools` / `required` 限制可调用集合；Runtime 再次拒绝集合外的调用。未声明 `strict` 的函数显式发送 `strict:false`，保留“省略参数使用本地默认值”的语义；显式声明的 strict schema 保持其选择，不把可选字段偷偷改为必填或 null。
 - 思考档位使用官方文档中的已知模型规则，匹配准确模型名及其日期快照；未知别名明确提示能力未知并交由服务端判断。已知不支持的档位在请求前报错，不换档。设置页和输入区共用此规则，普通渠道与 SIWC 目录的处理保持独立。
@@ -73,7 +73,7 @@ Responses 的 `x-codex-turn-state` 只在同一逻辑操作内回传；新操作
 
 ## 思考强度
 
-“默认”表示不发送思考控制字段。其他选项由 [reasoning.py](../../src/tavern/scripting/reasoning.py) 按协议及模型匹配规则编译。
+普通 API 选择「默认」时省略思考控制字段。SIWC 已取得模型目录时使用目录声明的默认档位。其余选项由 [reasoning.py](../../src/tavern/scripting/reasoning.py) 和各渠道的请求编译器处理。
 
 普通 API 的设置页与输入框从同一套后端规则读取可选档位，切换接口或模型后立即重新匹配。已选但不适用的档位保留显示并禁用，提示重选，不自动改写设置。规则只在本机读取，不向服务商请求能力目录。
 
