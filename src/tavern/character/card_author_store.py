@@ -80,12 +80,27 @@ class EditorStore(Conversations):
         row = db.execute("SELECT payload FROM card_edit_contexts WHERE workspace=?", (wid,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def event(self, rid, kind, payload):
+    def event(self, rid, kind, payload, *, db=None):
+        if db is None:
+            with self.store.connection() as connection:
+                return self.event(rid, kind, payload, db=connection)
+        db.execute(
+            "INSERT INTO card_edit_events(run,kind,payload,created) VALUES (?,?,?,?)",
+            (rid, kind, dump(payload), time.time()),
+        )
+
+    def stop_run(self, rid: str, status: str, error: str) -> None:
+        """Publish a terminal state and its final SSE event as one fact."""
         with self.store.connection() as db:
-            db.execute(
-                "INSERT INTO card_edit_events(run,kind,payload,created) VALUES (?,?,?,?)",
-                (rid, kind, dump(payload), time.time()),
-            )
+            changed = db.execute(
+                "UPDATE card_edit_runs SET status=?,error=? WHERE id=? AND status IN ('queued','running')",
+                (status, error, rid),
+            ).rowcount
+            if changed:
+                if status == "cancelled":
+                    self.event(rid, "cancelled", {}, db=db)
+                else:
+                    self.event(rid, "error", {"message": error}, db=db)
 
     def events(self, rid, after=0, *, reader=False):
         kinds = (*PUBLIC_KINDS, "context_stats", "context_warning") if reader else ()

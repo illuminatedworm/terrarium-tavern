@@ -3,8 +3,11 @@
 import asyncio
 import io
 import json
+from weakref import WeakValueDictionary
 
-_conversion_lock = asyncio.Lock()
+# HostService restarts its event loop in the same interpreter. A contended
+# lock stays bound to its original loop, so share it only within that loop.
+_conversion_locks: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakValueDictionary()
 
 
 class ConversionLimit(ValueError):
@@ -78,7 +81,8 @@ async def read_document(path: str, offset: int, limit: int, timeout: float) -> d
 
     # The service is deliberately single-use. Serializing conversions prevents cancellation
     # of one model tool call from terminating a different call's parser process.
-    async with _conversion_lock:
+    lock = _conversion_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+    async with lock:
         context = jclass("com.chaquo.python.Python").getPlatform().getApplication()
         client = jclass("com.terrarium.tavern.DocumentClient")(
             context, json.dumps({"path": path, "offset": offset, "limit": limit})

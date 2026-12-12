@@ -5,27 +5,58 @@ by known turn IDs and confined to runs/, never inferred from arbitrary payloads.
 """
 
 import json
+import stat
 import time
 from collections import defaultdict
 from pathlib import Path
 
+from tavern.storage.session_deletion import run_owner, runs_directory
 from tavern.storage.store import Conflict, dump
+from tavern.storage.turn_retry import RETRY_HEAD
+
+# The preview and cleanup must account for exactly the same events. Streaming
+# chunks are removed outright, so they never carry an expiry marker.
+_DETAIL = """kind NOT IN ('usage','error','committed','cancelled','started')
+    AND (kind IN ('text','text_reset') OR coalesce(json_extract(payload,'$.detail_expired'),0)=0)"""
+# Preserve input_ready for a failed turn that the UI can still restart
+# after a settings change. Rank the branch once, not once per failed turn.
+_PROTECTED = f"""CASE
+    WHEN t.status IN ('queued','running','awaiting_review') THEN 1
+    WHEN t.status NOT IN ('error','cancelled','interrupted') THEN 0
+    WHEN json_extract(t.request,'$.expected_revision')=s.revision THEN 1
+    WHEN s.head IS NOT NULL AND t.rowid IN (
+        SELECT rid FROM (
+            SELECT rowid AS rid, row_number() OVER (PARTITION BY session ORDER BY created DESC,rowid DESC) AS n
+            FROM turns
+        ) WHERE n=1
+    ) THEN s.head IS ({RETRY_HEAD})
+    ELSE 0 END"""
 
 
 def _files(root: Path):
-    if not root.exists():
-        return []
     resolved = root.resolve()
-    return [
-        p
-        for p in root.rglob("*")
-        if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(resolved)
-    ]
+    for path in root.rglob("*"):
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            # A download or debug archive can be published by renaming its
+            # temporary file while a storage preview is enumerating it.
+            continue
+        if stat.S_ISREG(info.st_mode) and path.resolve().is_relative_to(resolved):
+            yield path, info.st_size
 
 
-def _debug_protected(db, turns):
-    protected = {turn["id"] for turn in turns if turn["protected"]}
+def _debug_protected(db):
+    protected = {
+        row[0]
+        for row in db.execute(
+            f"SELECT t.id FROM turns t JOIN sessions s ON s.id=t.session WHERE {_PROTECTED}"
+        )
+    }
     protected.update(r[0] for r in db.execute("SELECT run FROM card_author_progress"))
+    protected.update(
+        r[0] for r in db.execute("SELECT id FROM card_edit_runs WHERE status IN ('queued','running')")
+    )
     protected.update(r[0] for r in db.execute("SELECT id FROM novel_jobs WHERE status!='destroyed'"))
     protected.update(
         r[0]
@@ -36,10 +67,10 @@ def _debug_protected(db, turns):
     return protected
 
 
-def _debug_plan(store, db, turns):
+def _debug_plan(store, db, settings):
     from tavern.storage.request_debug import RequestDebugLog
 
-    return RequestDebugLog(store.root, store.settings()).plan(_debug_protected(db, turns))
+    return RequestDebugLog(store.root, settings).plan(_debug_protected(db))
 
 
 def clear_request_debug(store):
@@ -49,52 +80,38 @@ def clear_request_debug(store):
     with store.connection() as db:
         # Hold the write lock so no owner leaves the protected set mid-deletion.
         db.execute("BEGIN IMMEDIATE")
-        turns = _plan(store, db, time.time())[0]
-        return RequestDebugLog(store.root, store.settings()).clear(_debug_protected(db, turns))
+        settings = store.settings_document(db=db).shared
+        return RequestDebugLog(store.root, settings).clear(_debug_protected(db))
 
 
-def _plan(store, db, now):
-    settings = store.settings()
-    rows = db.execute("""SELECT t.id,t.status,t.created,s.revision,
-        json_extract(t.request,'$.expected_revision') AS expected_revision,
+def _plan(store, db, now, settings):
+    rows = db.execute(f"""SELECT t.id,t.status,t.created,({_PROTECTED}) AS protected,
         length(CAST(coalesce(t.preview,'') AS BLOB)) AS preview_bytes,
         length(CAST(t.draft AS BLOB)) AS draft_bytes,
+        (SELECT coalesce(sum(length(CAST(payload AS BLOB))),0)
+         FROM events WHERE turn=t.id AND {_DETAIL}) AS event_bytes,
         (SELECT coalesce(sum(length(CAST(a.title AS BLOB))+length(CAST(a.text AS BLOB))),0)
          FROM story_lore_admissions a WHERE a.turn=t.id) AS admission_bytes
         FROM turns t JOIN sessions s ON s.id=t.session ORDER BY t.created""").fetchall()
-    run_files = _files(store.root / "runs")
+    runs = runs_directory(store.root)
     run_groups = defaultdict(list)
-    for path in run_files:
-        owner = path.relative_to(store.root / "runs").parts[0].split(".", 1)[0].removesuffix("-maintenance")
-        run_groups[owner].append(path)
+    for path, size in _files(runs):
+        owner = run_owner(path.relative_to(runs).parts[0])
+        run_groups[owner].append((path, size))
     turns = []
     for row in rows:
-        protected = row["status"] in ("queued", "running", "awaiting_review") or (
-            row["status"] in ("error", "cancelled", "interrupted")
-            and row["expected_revision"] == row["revision"]
-        )
         files = run_groups[row["id"]]
-        events = db.execute(
-            """SELECT seq,kind,length(CAST(payload AS BLOB)) AS bytes
-            FROM events WHERE turn=? AND coalesce(json_extract(payload,'$.detail_expired'),0)=0""",
-            (row["id"],),
-        ).fetchall()
-        detailed = [
-            e for e in events if e["kind"] not in ("usage", "error", "committed", "cancelled", "started")
-        ]
-        size = sum(p.stat().st_size for p in files)
-        size += sum(e["bytes"] for e in detailed)
-        size += row["preview_bytes"] + row["admission_bytes"]
+        size = sum(size for _, size in files)
+        size += row["event_bytes"] + row["preview_bytes"] + row["admission_bytes"]
         if row["status"] == "committed":
             size += row["draft_bytes"]
         turns.append(
             {
                 "id": row["id"],
                 "created": row["created"],
-                "protected": protected,
+                "protected": row["protected"],
                 "bytes": size,
-                "files": files,
-                "events": detailed,
+                "files": [path for path, _ in files],
             }
         )
     total = sum(t["bytes"] for t in turns)
@@ -130,7 +147,6 @@ def _plan(store, db, now):
             cache_remove.append(row)
             cache_remaining -= row["bytes"]
     return (
-        turns,
         selected,
         cache_remove,
         {
@@ -150,16 +166,18 @@ def _plan(store, db, now):
 
 def storage_report(store):
     with store.connection() as db:
-        turns, _, _, report = _plan(store, db, time.time())
-        report.update(_debug_plan(store, db, turns)[1])
+        db.execute("BEGIN")
+        now, settings = time.time(), store.settings_document(db=db).shared
+        _, _, report = _plan(store, db, now, settings)
+        report.update(_debug_plan(store, db, settings)[1])
         from tavern.advisor.storage import cleanup_plan
 
-        report.update(cleanup_plan(db, store.settings(), time.time())[1])
+        report.update(cleanup_plan(db, settings, now)[1])
         from tavern.novel.storage import cleanup_plan as novel_cleanup_plan
 
-        report.update(novel_cleanup_plan(db, store.settings(), time.time())[1])
+        report.update(novel_cleanup_plan(db, settings, now)[1])
     report["directories"] = {
-        name: sum(p.stat().st_size for p in _files(store.root / name))
+        name: sum(size for _, size in _files(store.root / name))
         for name in ("blobs", "runs", "dependencies", "models")
     }
     report["database_bytes"] = store.path.stat().st_size
@@ -182,28 +200,31 @@ def cleanup(store, *, vacuum=False):
             raise Conflict("请先结束运行或待审核回合，再清理存储")
         if db.execute("SELECT 1 FROM context_operations WHERE status IN ('queued','running')").fetchone():
             raise Conflict("请先完成或取消上下文整理，再清理存储")
+        now, settings = time.time(), store.settings_document(db=db).shared
+        deadline = now - settings.log_retention_days * 86400
         # Keep provider usage for conversation totals while expiring completed
         # operation diagnostics. Resumable checkpoints are never cleanup targets.
         db.execute(
             """UPDATE context_operations SET payload=json_remove(payload,'$.replay','$.head','$.source_settings')
-            WHERE status='completed' AND created<?""",
-            (time.time() - store.settings().log_retention_days * 86400,),
+            WHERE status='completed' AND created<? AND (json_type(payload,'$.replay') IS NOT NULL
+            OR json_type(payload,'$.head') IS NOT NULL OR json_type(payload,'$.source_settings') IS NOT NULL)""",
+            (deadline,),
         )
         from tavern.storage.retrieval_cleanup import prune_orphan_retrieval
 
         prune_orphan_retrieval(db)
-        turns, selected, cached, report = _plan(store, db, time.time())
-        debug_files, debug_report = _debug_plan(store, db, turns)
+        selected, cached, report = _plan(store, db, now, settings)
+        debug_files, debug_report = _debug_plan(store, db, settings)
         files.extend(debug_files)
         report.update(debug_report)
         from tavern.advisor.storage import cleanup_plan
 
-        advisor_remove, advisor_report = cleanup_plan(db, store.settings(), time.time())
+        advisor_remove, advisor_report = cleanup_plan(db, settings, now)
         report.update(advisor_report)
         db.executemany("DELETE FROM advisor_runs WHERE id=?", [(rid,) for rid in advisor_remove])
         from tavern.novel.storage import cleanup_plan as novel_cleanup_plan
 
-        novel_remove, novel_report = novel_cleanup_plan(db, store.settings(), time.time())
+        novel_remove, novel_report = novel_cleanup_plan(db, settings, now)
         report.update(novel_report)
         db.executemany("DELETE FROM novel_trace WHERE job=?", [(rid,) for rid in novel_remove])
         db.executemany(
@@ -213,27 +234,28 @@ def cleanup(store, *, vacuum=False):
         db.execute(
             "DELETE FROM novel_events WHERE created<? AND (job IS NULL OR job IN "
             "(SELECT id FROM novel_jobs WHERE status='destroyed'))",
-            (time.time() - store.settings().log_retention_days * 86400,),
+            (deadline,),
         )
         for turn in selected:
             db.execute("DELETE FROM story_lore_admissions WHERE turn=?", (turn["id"],))
-            for event in turn["events"]:
-                payload = json.loads(
-                    db.execute("SELECT payload FROM events WHERE seq=?", (event["seq"],)).fetchone()[0]
-                )
-                if not isinstance(payload, dict):
-                    payload = {"message": str(payload)}
-                if event["kind"] in ("text", "text_reset"):
-                    db.execute("DELETE FROM events WHERE seq=?", (event["seq"],))
-                else:
-                    compact = {
-                        "detail_expired": True,
-                        "purpose": payload.get("purpose", "runtime"),
-                        "message": str(payload.get("message") or LABELS.get(event["kind"], event["kind"]))[
-                            :180
-                        ],
-                    }
-                    db.execute("UPDATE events SET payload=? WHERE seq=?", (dump(compact), event["seq"]))
+            db.execute("DELETE FROM events WHERE turn=? AND kind IN ('text','text_reset')", (turn["id"],))
+            # Only selected turns need event summaries. Project the label before
+            # reading it into Python so a model request never needs to be decoded here.
+            events = db.execute(
+                f"""SELECT seq,kind,coalesce(json_extract(payload,'$.purpose'),'runtime') AS purpose,
+                CASE WHEN kind='input_ready' THEN substr(json_extract(payload,'$.message.raw'),1,180)
+                    WHEN json_type(payload,'$.message')='text' THEN substr(json_extract(payload,'$.message'),1,180)
+                    WHEN json_type(payload)!='object' THEN substr(payload,1,180)
+                END AS message FROM events WHERE turn=? AND {_DETAIL}""",
+                (turn["id"],),
+            ).fetchall()
+            for event in events:
+                compact = {
+                    "detail_expired": True,
+                    "purpose": event["purpose"],
+                    "message": event["message"] or LABELS.get(event["kind"], event["kind"]),
+                }
+                db.execute("UPDATE events SET payload=? WHERE seq=?", (dump(compact), event["seq"]))
             db.execute(
                 "UPDATE turns SET preview=NULL,draft=CASE WHEN status='committed' THEN '' ELSE draft END WHERE id=?",
                 (turn["id"],),
@@ -247,34 +269,43 @@ def cleanup(store, *, vacuum=False):
 
         compact_text_events(db)
         placeholders = ",".join("?" for _ in PUBLIC_KINDS)
-        settings = store.settings()
         editor_events = db.execute(
-            f"""SELECT e.seq,length(CAST(e.payload AS BLOB)) AS bytes,r.created,
-            NOT EXISTS(SELECT 1 FROM json_each(w.payload,'$.cards') a
-                WHERE COALESCE(json_extract(a.value,'$.card'), json_extract(a.value,'$.worldbook')) IS NULL OR json_extract(a.value,'$.document') != json_extract(a.value,'$.base_document'))
-                AND NOT EXISTS(SELECT 1 FROM card_author_progress p WHERE p.workspace=w.id) AS saved FROM card_edit_events e
-            JOIN card_edit_runs r ON r.id=e.run JOIN card_author_conversations w ON w.id=r.workspace
+            f"""SELECT e.seq,length(CAST(e.payload AS BLOB)) AS bytes,r.created,r.workspace
+            FROM card_edit_events e JOIN card_edit_runs r ON r.id=e.run
             WHERE e.kind NOT IN ({placeholders})
                 AND NOT (e.kind='context_stats' AND json_type(e.payload,'$.usage') IS 'object')
             ORDER BY e.seq""",
             PUBLIC_KINDS,
         ).fetchall()
+        # One potentially very large draft comparison per workspace, independent
+        # of how many diagnostic records that workspace accumulated.
+        workspaces = list({event["workspace"] for event in editor_events})
+        saved = {
+            row[0]
+            for row in db.execute(
+                """SELECT w.id FROM json_each(?) ids JOIN card_author_conversations w ON w.id=ids.value
+                WHERE NOT EXISTS(SELECT 1 FROM card_author_progress p WHERE p.workspace=w.id)
+                AND NOT EXISTS(SELECT 1 FROM json_each(w.payload,'$.cards') a
+                WHERE COALESCE(json_extract(a.value,'$.card'), json_extract(a.value,'$.worldbook')) IS NULL
+                OR json_extract(a.value,'$.document') IS NOT json_extract(a.value,'$.base_document'))""",
+                (dump(workspaces),),
+            )
+        }
         total = sum(e["bytes"] for e in editor_events)
         for event in editor_events:
-            if event["saved"] and (
-                event["created"] < time.time() - settings.log_retention_days * 86400
-                or total > settings.log_max_mib * 1024**2
+            if event["workspace"] in saved and (
+                event["created"] < deadline or total > settings.log_max_mib * 1024**2
             ):
                 db.execute("DELETE FROM card_edit_events WHERE seq=?", (event["seq"],))
                 total -= event["bytes"]
+    runs = runs_directory(store.root)
     for path in files:
-        if path.resolve().is_relative_to((store.root / "runs").resolve()) and not path.is_symlink():
+        if path.resolve().is_relative_to(runs) and not path.is_symlink():
             path.unlink(missing_ok=True)
     # Empty run directories are disposable; no recursive deletion is required.
-    runs = store.root / "runs"
     if runs.exists():
         for path in sorted(runs.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-            if path.is_dir() and not path.is_symlink() and path.resolve().is_relative_to(runs.resolve()):
+            if path.is_dir() and not path.is_symlink() and path.resolve().is_relative_to(runs):
                 try:
                     path.rmdir()
                 except OSError:

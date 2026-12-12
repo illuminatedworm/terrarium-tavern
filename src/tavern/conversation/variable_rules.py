@@ -1,11 +1,11 @@
 """Shared, complete MVU rule selection, independent of narrative retrieval."""
 
-from tavern.character.cards import normalize, variable_rule_entries
+from tavern.character.cards import card_view, variable_rule_entries
 from tavern.conversation.context import macros
 
 
 def collect_variable_rules(document, persona, state, scopes=None):
-    card = normalize(document)
+    card = card_view(document)
     return [
         macros(entry.get("content", ""), card, persona, state, scopes)
         for entry in variable_rule_entries(document)

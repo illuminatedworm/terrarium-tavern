@@ -279,7 +279,9 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
     first = session["messages"][0]
     other = uid()
     snapshot = copy.deepcopy(first["snapshot"])
-    snapshot["state"] = {"hp": 75}
+    # Text and variable keys can coincide with record IDs. Only references
+    # managed by the runtime should follow the new identity on import.
+    snapshot["state"] = {"hp": 75, first["id"]: persona["id"]}
     snapshot["lore_injections"] = [
         {"id": "port", "anchor_id": first["id"], "source_ids": [first["id"]], "manually_removed": True}
     ]
@@ -300,8 +302,8 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
             ),
         )
         db.execute(
-            "UPDATE sessions SET cache_breakpoint_message=?,cache_breakpoint_auto=0 WHERE id=?",
-            (first["id"], session["id"]),
+            "UPDATE sessions SET cache_breakpoint_message=?,cache_breakpoint_auto=0,title=? WHERE id=?",
+            (first["id"], card["id"], session["id"]),
         )
         read = {
             "role": "tool",
@@ -315,7 +317,8 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
             "type": "function",
             "function": {"name": "read_lore_full", "arguments": dump({"refs": ["L1"]})},
         }
-        for seq, row in enumerate(({"role": "assistant", "content": "", "tool_calls": [call]}, read), 1):
+        reply = {"role": "assistant", "content": first["id"], "tool_calls": [call]}
+        for seq, row in enumerate((reply, read), 1):
             db.execute(
                 "INSERT INTO story_trace VALUES (?,?,?,?,?)", (session["id"], other, seq, "window", dump(row))
             )
@@ -329,10 +332,18 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
     assert restored["persona_data"]["id"] == imported["personas"][0]
     assert restored["card"] == imported["cards"][0]
     assert restored["cache_breakpoint_message"] == message["id"]
-    assert message["snapshot"]["state"] == {"hp": 75}
+    assert restored["title"] == card["id"]
+    assert message["snapshot"]["state"] == snapshot["state"]
     assert message["auxiliary"] == []
     assert message["snapshot"]["lore_injections"][0]["anchor_id"] == message["id"]
     with store.connection() as db:
+        assert (
+            db.execute(
+                "SELECT json_extract(payload,'$.content') FROM story_trace WHERE session=? AND seq=1",
+                (restored["id"],),
+            ).fetchone()[0]
+            == first["id"]
+        )
         payload = db.execute(
             "SELECT payload FROM story_trace WHERE session=? AND seq=2", (restored["id"],)
         ).fetchone()[0]

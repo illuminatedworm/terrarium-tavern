@@ -13,7 +13,7 @@ from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
-from tavern.character.cards import card_scripts, is_initvar, lore_entries, normalize
+from tavern.character.cards import card_scripts, card_view, is_initvar, lore_entries
 from tavern.core.story_segments import split_segments
 from tavern.scripting.realm import RealmBackend, default_backend
 
@@ -76,15 +76,14 @@ class ScriptRuntime:
             }
             for i, m in enumerate(history)
         ]
-        # Shallow prefix maps retain immutable values once. Reading the combined
-        # variable view must not load every historical message into every realm.
-        variables = []
+        # Old message frames normally read variables in ascending order. Keep
+        # one incremental prefix instead of a copy of every prefix, even on
+        # cards which never read message variables at all.
+        through = -1
         combined = {}
-        for message in messages:
-            combined = {**combined, **message["variables"]}
-            variables.append(combined)
 
         def resource(url, method):
+            nonlocal through
             if not url.startswith(prefix) or method != "GET":
                 return None
             key = url[len(prefix) :]
@@ -93,36 +92,41 @@ class ScriptRuntime:
             match = re.fullmatch(r"(messages|variables)/(\d+)", key)
             if not match or int(match[2]) >= len(messages):
                 return None
-            body = json.dumps(
-                (messages if match[1] == "messages" else variables)[int(match[2])], ensure_ascii=False
-            )
+            index = int(match[2])
+            if match[1] == "variables":
+                if index < through:
+                    combined.clear()
+                    through = -1
+                while through < index:
+                    through += 1
+                    combined.update(messages[through]["variables"])
+            body = json.dumps(messages[index] if match[1] == "messages" else combined, ensure_ascii=False)
             return body, "application/json"
 
-        ext = normalize(document).get("extensions", {})
+        card = card_view(document)
+        name = card.get("name", "")
+        ext = card.get("extensions", {})
         scopes = copy.deepcopy(snapshot.get("scopes", {}))
         helper = ext.get("tavern_helper", {})
         if isinstance(helper, list):
             helper = dict(helper)
-        scopes.setdefault(
-            "character", helper.get("variables", ext.get("TavernHelper_characterScriptVariables", {}))
-        )
+        if "character" not in scopes:
+            scopes["character"] = copy.deepcopy(
+                helper.get("variables", ext.get("TavernHelper_characterScriptVariables", {}))
+            )
         data = {
             "serverMain": True,
             "persona": persona,
-            "character": normalize(document).get("nickname") or normalize(document).get("name", ""),
+            "character": card.get("nickname") or name,
             "messages": messages,
             "state": copy.deepcopy(snapshot.get("state", {})),
             "scopes": scopes,
             "lore": lore_entries(document),
-            "bookName": normalize(document).get("character_book", {}).get("name", "character"),
+            "bookName": (card.get("character_book") or {}).get("name", "character"),
         }
         for entry in data["lore"]:
             if is_initvar(entry):
-                entry["content"] = (
-                    entry.get("content", "")
-                    .replace("{{user}}", persona)
-                    .replace("{{char}}", normalize(document).get("name", ""))
-                )
+                entry["content"] = entry["content"].replace("{{user}}", persona).replace("{{char}}", name)
         scripts = scripts_override if scripts_override is not None else card_scripts(document)
         frames = None
         if not eager and not scripts:
@@ -139,7 +143,7 @@ class ScriptRuntime:
                 prefix,
                 len(messages),
                 data,
-                document,
+                name,
                 history,
                 scripts,
                 frames,
@@ -178,7 +182,7 @@ class ScriptRuntime:
         prefix,
         history_length,
         data,
-        document,
+        character_name,
         history,
         scripts,
         frames,
@@ -207,9 +211,7 @@ class ScriptRuntime:
                         host,
                     )
             greeting = history[0]["raw"] if opening and history else ""
-            greeting = greeting.replace("{{user}}", persona).replace(
-                "{{char}}", normalize(document).get("name", "")
-            )
+            greeting = greeting.replace("{{user}}", persona).replace("{{char}}", character_name)
             await runtime.call("initMvu", greeting)
             return runtime
         except BaseException:
@@ -363,8 +365,10 @@ class RuntimeSession:
                 if(request.status!==200)throw Error('历史数据读取失败');
                 return JSON.parse(request.responseText);
             };
+            // A new reply already carries the full pending mirror. The lazy
+            // source ends at the last commit and cannot serve this new floor.
             TavernRuntime.install(data,(m,a)=>__tavernHost(m,a),{
-                history:{length,read:i=>read('messages',i),variables:i=>read('variables',i)},
+                history:data.messages ? undefined : {length,read:i=>read('messages',i),variables:i=>read('variables',i)},
                 loadCore:()=>new Promise((resolve,reject)=>{
                     const script=document.createElement('script');script.src=prefix+'core.js';
                     script.onload=resolve;script.onerror=()=>reject(Error('MVU 核心加载失败'));

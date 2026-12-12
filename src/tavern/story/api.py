@@ -6,6 +6,7 @@ from typing import Literal
 from fastapi import Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from tavern.core.history_refs import message_positions
 from tavern.core.tokens import count_text
 from tavern.media.config import SPECS as MEDIA_SPECS
 from tavern.novel.tools import MAIN_SPECS
@@ -219,6 +220,7 @@ def register_story_routes(app, store, context_operations=None):
         session = store.session(sid)
         state = story_state(session["snapshot"])
         tools = store.settings_document().story.tools
+        positions = message_positions(session["messages"]) if state["notes"] else {}
         return {
             "window": {k: v for k, v in state["window"].items() if k != "id"},
             "pressure_ratio": tools.pressure_ratio,
@@ -230,7 +232,9 @@ def register_story_routes(app, store, context_operations=None):
             "plot_enabled": session["plot_enabled"],
             "plot": state["plot"],
             "plot_tokens": tools.plot_tokens,
-            "notes": [note_view(n, session["messages"]) for n in state["notes"].values()],
+            "notes": [
+                note_view(n, session["messages"], positions=positions) for n in state["notes"].values()
+            ],
             "history_messages": len(session["messages"]),
         }
 

@@ -25,6 +25,9 @@ async def test_permission_endpoint_is_story_owned_and_does_not_replay_or_edit_da
     original_card = store.session_card(session["id"])
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+            endpoint = f"/api/cards/{card['id']}/permission"
+            assert (await client.put(endpoint, json={"enabled": "false"})).status_code == 422
+            assert store.card(card["id"]) == card
             result = await client.put(
                 f"/api/sessions/{session['id']}/script-permission",
                 json={"enabled": True, "expected_revision": session["revision"]},
@@ -46,6 +49,12 @@ async def test_permission_endpoint_is_story_owned_and_does_not_replay_or_edit_da
             assert disabled.json()["card"]["permission"] == 0
             assert store.session_card(fork["id"])["permission"] == 1
             assert Store(tmp_path).session_card(session["id"])["permission"] == 0
+            allowed = await client.put(
+                endpoint, json={"enabled": True, "expected_revision": card["revision"]}
+            )
+            assert allowed.json()["permission"] == 1
+            stale = await client.put(endpoint, json={"enabled": False, "expected_revision": card["revision"]})
+            assert stale.status_code == 409 and store.card(card["id"]) == allowed.json()
     finally:
         await app.state.editor.close()
         await app.state.service.close()

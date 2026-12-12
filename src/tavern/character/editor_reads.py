@@ -11,12 +11,24 @@ def contains(parent, path):
 
 
 def remember(reads, ref, document, path):
+    remember_values(reads, ref, {path: jsonpointer.resolve_pointer(document, path)})
+
+
+def remember_values(reads: dict, ref: str, values: dict[str, object]) -> None:
     """Index subtrees so a changed sibling does not invalidate an unchanged field."""
-    value = jsonpointer.resolve_pointer(document, path)
     records = reads.setdefault(ref, {})
-    for previous in list(records):
-        if contains(path, previous):
-            del records[previous]
+    # All paths in a batch refer to the same document. Remove obsolete
+    # descendants once, instead of scanning every prior read per attribute.
+    if "" in values:
+        records.clear()
+    else:
+        for previous in list(records):
+            ancestor = previous
+            while ancestor:
+                if ancestor in values:
+                    del records[previous]
+                    break
+                ancestor = ancestor.rpartition("/")[0]
 
     def visit(value, pointer):
         records[pointer] = fingerprint(value)
@@ -27,7 +39,8 @@ def remember(reads, ref, document, path):
             if not hidden_field(str(key)):
                 visit(child, pointer + "/" + str(key).replace("~", "~0").replace("/", "~1"))
 
-    visit(value, path)
+    for path, value in values.items():
+        visit(value, path)
 
 
 def known(reads, ref, document, path):

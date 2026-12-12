@@ -236,6 +236,12 @@ async def test_reference_promotion_multi_card_and_invalid_target(tmp_path):
         assert [c["ref"] for c in again["cards"]] == ["C1", "C2"]
         assert again["cards"][0]["document"]["description"] == "只修改 A"
         assert store.card(one["id"])["document"] == one["document"]
+        # JSON true and 1 compare equal in Python but represent different card values.
+        doc = copy.deepcopy(again["cards"][0]["document"])
+        doc["extensions"]["unknown"]["keep"] = 1
+        edited = editor.edits.update_card(wid, "C1", doc, again["revision"])
+        assert edited["revision"] == again["revision"] + 1
+        assert type(edited["cards"][0]["document"]["extensions"]["unknown"]["keep"]) is int
         assert "卡片引用不存在" in dump(provider.call_log[-1])
         with pytest.raises(Conflict, match="明确"):
             editor.edits.get(wid)

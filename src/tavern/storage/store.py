@@ -11,21 +11,34 @@ import uuid
 from collections.abc import Collection
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Literal
 
-from tavern.character.cards import normalize, parse_card, upgrade_card_purposes
+from tavern.character.cards import card_view, parse_card, upgrade_card_purposes
 from tavern.core.errors import NotFound
 from tavern.core.model_selection import story_connection_missing
 from tavern.core.models import TurnRequest
 from tavern.core.settings import SettingsDocument, from_runtime
 from tavern.media.routing import StoryMediaSettings, story_key
-from tavern.storage.branch_history import BRANCH_MESSAGES, HistoryView, branch_history
+from tavern.storage.branch_history import (
+    BRANCH_MESSAGES,
+    HistoryView,
+    branch_history,
+    branch_path,
+    version_group,
+)
 from tavern.storage.message_adapters import MessageAdapters
 from tavern.storage.schema import SCHEMA_VERSION as SCHEMA_VERSION
 from tavern.storage.schema import SETTINGS_VERSIONS as SETTINGS_VERSIONS
 from tavern.storage.schema import initialize_database
-from tavern.storage.session_deletion import delete_session_rows
+from tavern.storage.session_deletion import (
+    delete_session_rows,
+    exclusive_sources,
+    release_sources,
+    run_owner,
+    runs_directory,
+)
 from tavern.storage.story_cache import StoryCache
-from tavern.storage.turn_retry import retry_head
+from tavern.storage.turn_retry import RETRY_HEAD
 from tavern.story.recovery import load_progress, resume_progress
 
 
@@ -44,7 +57,7 @@ def new_snapshot() -> dict:
 
 
 def insert_row(db, table, row):
-    """Insert a full row by column name; table and keys come from application code."""
+    """Only use internal table names and columns known to the target schema."""
     marks = ",".join("?" * len(row))
     db.execute(f"INSERT INTO {table}({','.join(row)}) VALUES ({marks})", tuple(row.values()))
 
@@ -138,12 +151,15 @@ class Store(MessageAdapters):
 
         recover_editor_runs(self)
         with self.connection() as db:
-            rows = db.execute("SELECT id FROM turns WHERE status IN ('queued','running')").fetchall()
-            db.execute(
-                "UPDATE turns SET status='interrupted',error='服务重启，未提交的回合已中断' WHERE status IN ('queued','running')"
+            rows = db.execute(
+                "UPDATE turns SET status='interrupted',error='服务重启，未提交的回合已中断' "
+                "WHERE status IN ('queued','running') RETURNING id"
+            ).fetchall()
+            payload = dump({"message": "服务重启；草稿保留，未重放脚本"})
+            db.executemany(
+                "INSERT INTO events(turn,kind,payload,created) VALUES (?,'interrupted',?,?)",
+                ((row[0], payload, time.time()) for row in rows),
             )
-        for row in rows:
-            self.event(row[0], "interrupted", {"message": "服务重启；草稿保留，未重放脚本"})
 
     def blob(self, data, *, db=None):
         if db is None:
@@ -173,7 +189,7 @@ class Store(MessageAdapters):
                 "INSERT INTO cards(id,name,original,container,resources,permission,document,report) VALUES (?,?,?,?,?,0,?,?)",
                 (
                     card,
-                    normalize(document)["name"],
+                    card_view(document)["name"],
                     original,
                     container,
                     dump(mapped),
@@ -215,14 +231,27 @@ class Store(MessageAdapters):
             rows = db.execute("SELECT * FROM cards ORDER BY rowid DESC").fetchall()
         return [self._card_row(row) for row in rows]
 
+    def set_card_permission(self, cid: str, enabled: bool, expected: int | None) -> dict:
+        with self.connection() as db:
+            row = db.execute(
+                "UPDATE cards SET permission=?,revision=revision+1 "
+                "WHERE id=? AND (? IS NULL OR revision=?) RETURNING *",
+                (enabled, cid, expected, expected),
+            ).fetchone()
+            if row is None:
+                if not db.execute("SELECT 1 FROM cards WHERE id=?", (cid,)).fetchone():
+                    raise NotFound("角色卡不存在或已删除")
+                raise Conflict("角色卡已改变，请重新载入后再修改脚本权限")
+        return self._card_row(row)
+
     def copy_card(self, cid):
         from tavern.character.card_workflow import validate_document
         from tavern.character.cards import diagnose
 
         source = self.card(cid)
-        document = copy.deepcopy(source["document"])
+        document = source["document"]
         validate_document(document)
-        data = document.get("data", document) if document.get("spec") else document
+        data = card_view(document)
         base, new_id = data["name"] + "（副本）", uid()
         manifest = self.card_manifest(source)
         # Materialize the independent manifest before the DB row becomes visible.
@@ -232,6 +261,10 @@ class Store(MessageAdapters):
         try:
             with self.connection() as db:
                 db.execute("BEGIN IMMEDIATE")
+                if not db.execute(
+                    "SELECT 1 FROM cards WHERE id=? AND revision=?", (cid, source["revision"])
+                ).fetchone():
+                    raise Conflict("角色卡已改变或已删除，请刷新后再复制")
                 names = {r[0] for r in db.execute("SELECT name FROM cards")}
                 name, index = base, 2
                 while name in names:
@@ -300,28 +333,24 @@ class Store(MessageAdapters):
             )
         }
 
-    def branch_message_revision(self, sid, mid):
-        """One message's card revision for image bridges, without loading every snapshot.
-
-        Returns (on_current_branch, revised_document_or_None).
-        """
+    def branch_message_card(self, sid: str, mid: str) -> dict:
+        """Read permission, branch membership and the frozen card in one snapshot."""
         with self.connection() as db:
-            session = db.execute("SELECT head FROM sessions WHERE id=?", (sid,)).fetchone()
+            db.execute("BEGIN")
+            session = db.execute("SELECT head,card_data FROM sessions WHERE id=?", (sid,)).fetchone()
             if session is None:
                 raise NotFound("会话不存在")
-            parents = dict(db.execute("SELECT id,parent FROM messages WHERE session=?", (sid,)).fetchall())
-            cursor, seen = session["head"], set()
-            while cursor and cursor != mid:
-                if cursor not in parents or cursor in seen:
-                    raise ValueError("剧情分支无效")
-                seen.add(cursor)
-                cursor = parents[cursor]
-            if not cursor:
-                return False, None
-            revised = db.execute(
-                "SELECT json_extract(snapshot,'$.content.document') FROM messages WHERE id=?", (mid,)
-            ).fetchone()[0]
-        return True, json.loads(revised) if revised is not None else None
+            row = db.execute(
+                BRANCH_MESSAGES + "SELECT json_extract(m.snapshot,'$.content.document') FROM branch b "
+                "JOIN messages m ON m.id=b.id WHERE b.id=?",
+                (sid, session["head"], sid, mid),
+            ).fetchone()
+        if row is None:
+            raise NotFound("图片所属消息不在当前分支")
+        card = json.loads(session["card_data"])
+        if row[0] is not None:
+            card["document"] = json.loads(row[0])
+        return card
 
     def card_manifest_path(self, card):
         filename = f"session-{card['session_id']}" if card.get("session_id") else card["id"]
@@ -412,7 +441,8 @@ class Store(MessageAdapters):
         from tavern.character.cards import diagnose
 
         validate_document(document)
-        if not normalize(document).get("name"):
+        name = card_view(document).get("name")
+        if not name:
             raise ValueError("角色必须有名称")
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -421,13 +451,11 @@ class Store(MessageAdapters):
                 raise NotFound("角色卡不存在或已删除")
             if expected_revision is not None and current[0] != expected_revision:
                 raise Conflict("角色卡已改变；草稿已保留，请重新载入或另存副本")
-            result = db.execute(
-                "UPDATE cards SET name=?,document=?,report=?,revision=revision+1 WHERE id=?",
-                (normalize(document)["name"], dump(document), dump(diagnose(document)), card),
-            )
-            if result.rowcount != 1:
-                raise NotFound("角色卡不存在或已删除")
-        return self.card(card)
+            row = db.execute(
+                "UPDATE cards SET name=?,document=?,report=?,revision=revision+1 WHERE id=? RETURNING *",
+                (name, dump(document), dump(diagnose(document)), card),
+            ).fetchone()
+        return self._card_row(row)
 
     def settings_document(self, *, db=None):
         if db is None:
@@ -532,7 +560,7 @@ class Store(MessageAdapters):
         if options.kemini and channel != "standard":
             raise ValueError("OpenAI 官方渠道不能创建 Kemini 实验对话")
         card = self.card(options.card_id)
-        data = normalize(card["document"])
+        data = card_view(card["document"])
         greetings = [data.get("first_mes", ""), *data.get("alternate_greetings", [])]
         if not 0 <= options.greeting < len(greetings):
             raise ValueError("开场白不存在")
@@ -547,8 +575,11 @@ class Store(MessageAdapters):
         now = time.time()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM cards WHERE id=?", (card["id"],)).fetchone():
+            current = db.execute("SELECT revision FROM cards WHERE id=?", (card["id"],)).fetchone()
+            if current is None:
                 raise NotFound("角色卡不存在或已删除")
+            if current["revision"] != card["revision"]:
+                raise Conflict("角色卡已改变，请刷新后再创建对话")
             if options.worldbook_ids:
                 from tavern.character.worldbooks import REGISTRY, apply_mounts
                 from tavern.storage.worldbooks import read as read_worldbook
@@ -599,7 +630,7 @@ class Store(MessageAdapters):
             self.create_message_adapter(db, "story", sid)
         return self.session(sid)
 
-    def fork_session(self, sid, head, expected_revision, *, confirm_novel=False):
+    def fork_session(self, sid, head, expected_revision, *, confirm_novel=False, changes_only=False):
         """Copy a committed assistant prefix into a session with independent message IDs."""
         from tavern.advisor.storage import fork as fork_advisor
         from tavern.conversation.cache_breakpoint import reset_follow
@@ -629,21 +660,9 @@ class Store(MessageAdapters):
                 (sid,),
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
-            rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM messages WHERE session=?", (sid,))}
-            if head not in rows or rows[head]["role"] != "assistant":
+            prefix = branch_path(db, sid, head)
+            if not prefix or prefix[-1]["role"] != "assistant":
                 raise ValueError("请选择当前会话中的 AI 回复")
-            prefix, seen, cursor = [], set(), head
-            while cursor:
-                if cursor not in rows or cursor in seen:
-                    raise ValueError("剧情分支无效")
-                message = rows[cursor]
-                message["snapshot"] = json.loads(message["snapshot"])
-                message["auxiliary"] = json.loads(message["auxiliary"])
-                message["story_segments"] = json.loads(message["story_segments"])
-                prefix.append(message)
-                seen.add(cursor)
-                cursor = message["parent"]
-            prefix.reverse()
             card_data = json.loads(source["card_data"]) if source["card_data"] else None
             if card_data:
                 card_data["dependencies"] = self.card_manifest(card_data)
@@ -653,12 +672,7 @@ class Store(MessageAdapters):
             while db.execute("SELECT 1 FROM sessions WHERE title=?", (title,)).fetchone():
                 title, suffix = f"{base_title} · 副本 {suffix}", suffix + 1
             ids = {m["id"]: uid() for m in prefix}
-            copies = []
-            for message in prefix:
-                cloned = copy.deepcopy(message)
-                cloned.update(id=ids[message["id"]], session=new_sid, parent=ids.get(message["parent"]))
-                remap_snapshot(cloned["snapshot"], ids)
-                copies.append(cloned)
+            copies = [{"id": ids[m["id"]], "parent": ids.get(m["parent"]), "role": m["role"]} for m in prefix]
             # Every story setting carries over; only identity, progress and references are rewritten.
             insert_row(
                 db,
@@ -678,17 +692,13 @@ class Store(MessageAdapters):
                     ),
                 },
             )
-            for message in copies:
-                insert_row(
-                    db,
-                    "messages",
-                    {
-                        **message,
-                        "snapshot": dump(message["snapshot"]),
-                        "auxiliary": dump(message["auxiliary"]),
-                        "story_segments": dump(message["story_segments"]),
-                    },
-                )
+            # Materialize one selected snapshot at a time. The remaining JSON
+            # columns need no identity rewrites and can be copied byte for byte.
+            for original, copied in zip(prefix, copies, strict=True):
+                row = db.execute("SELECT * FROM messages WHERE id=?", (original["id"],)).fetchone()
+                snapshot = json.loads(row["snapshot"])
+                remap_snapshot(snapshot, ids)
+                insert_row(db, "messages", {**row, **copied, "session": new_sid, "snapshot": dump(snapshot)})
             self.copy_message_adapter(db, "story", sid, new_sid)
             fork_advisor(db, sid, new_sid)
             from tavern.novel.storage import fork as fork_novel
@@ -705,9 +715,13 @@ class Store(MessageAdapters):
                 (new_sid, sid),
             )
             copy_traces(db, new_sid, ids, new_story=True)
-        return self.session(new_sid)
+        return {"id": new_sid} if changes_only else self.session(new_sid)
 
-    def session(self, sid, *, settings_document=None, view: HistoryView = "full"):
+    def session(
+        self, sid, *, settings_document=None, view: HistoryView = "full", for_turn: TurnRequest | None = None
+    ):
+        if for_turn is not None:
+            view = "turn"
         with self.connection() as db:
             db.execute("BEGIN")
             row = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -716,7 +730,8 @@ class Store(MessageAdapters):
             turns = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT id,status,draft,error,created FROM turns WHERE session=? ORDER BY created DESC LIMIT 10",
+                    "SELECT id,status,draft,error,created FROM turns WHERE session=? "
+                    "ORDER BY created DESC,rowid DESC LIMIT 10",
                     (sid,),
                 )
             ]
@@ -730,7 +745,7 @@ class Store(MessageAdapters):
             result["unicode_story"] = bool(result["unicode_story"])
             result["card_data"] = json.loads(result["card_data"]) if result["card_data"] else None
             result["turns"] = turns
-            if view != "preview":
+            if view in ("full", "reader"):
                 result["work_count"] = db.execute(
                     "SELECT count(*) FROM turns WHERE session=?", (sid,)
                 ).fetchone()[0]
@@ -741,8 +756,16 @@ class Store(MessageAdapters):
             result["novel_active"] = db.execute(
                 "SELECT count(*) FROM novel_jobs WHERE session=? AND status!='destroyed'", (sid,)
             ).fetchone()[0]
+            replay_reply = None
+            if for_turn is not None and for_turn.mode == "regenerate":
+                replay_reply = for_turn.message_id or result["head"]
             result["messages"] = branch_history(
-                db, sid, result["head"], view, bool((result["card_data"] or {}).get("permission"))
+                db,
+                sid,
+                result["head"],
+                view,
+                bool((result["card_data"] or {}).get("permission")),
+                replay_reply=replay_reply,
             )
             if result["messages"]:
                 if view == "full":
@@ -804,6 +827,7 @@ class Store(MessageAdapters):
             row = db.execute(
                 "SELECT s.id,s.persona,s.channel_origin,s.context_strategy,s.compact_auto,s.model_selection,"
                 "s.kemini,s.head,m.id AS message, json_extract(m.snapshot,'$.state') AS state,"
+                "json_extract(m.snapshot,'$.scopes') AS scopes,"
                 "coalesce(json_extract(m.snapshot,'$.content.document'),json_extract(s.card_data,'$.document')) AS document "
                 "FROM sessions s LEFT JOIN messages m ON m.id=s.head AND m.session=s.id WHERE s.id=?",
                 (sid,),
@@ -815,7 +839,8 @@ class Store(MessageAdapters):
         source = dict(row)
         document = json.loads(source.pop("document"))
         state = json.loads(source.pop("state") or "{}")
-        return source, document, {"state": state}
+        scopes = json.loads(source.pop("scopes") or "{}")
+        return source, document, {"state": state, "scopes": scopes}
 
     def sessions(self):
         with self.connection() as db:
@@ -836,48 +861,70 @@ class Store(MessageAdapters):
     def delete_session(self, sid):
         """Delete all database state owned by a session in one transaction."""
         with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT card_data FROM sessions WHERE id=?", (sid,)).fetchone()
+            if row is None:
+                raise NotFound("会话不存在")
+            card = json.loads(row["card_data"]) if row["card_data"] else None
+            manifest = self.card_manifest(card) if card else None
             media_blobs = {
                 row[0] for row in db.execute("SELECT blob FROM media_assets WHERE session=?", (sid,))
             }
-        card = json.loads(row["card_data"]) if row and row["card_data"] else None
-        manifest = self.card_manifest(card) if card else None
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
-                raise NotFound("会话不存在")
+            sources = exclusive_sources(db, self.root, sid)
             delete_session_rows(db, "id=?", (sid,))
+            db.executemany("DELETE FROM novel_sources WHERE id=?", ((folder.name,) for folder in sources))
+        # File IDs are immutable. Publish the SQL deletion first so a rollback
+        # can never leave a surviving story pointing to a removed file.
+        release_sources(sources)
         if card:
             self.prune_card_assets(card, manifest, media_blobs)
 
     def prune_turn_runs(self, turn_ids):
         """Remove derived run diagnostics after the owning story is gone."""
-        runs = (self.root / "runs").resolve()
-        for tid in turn_ids:
-            for path in runs.glob(f"{tid}*"):
-                resolved = path.resolve()
-                if resolved.parent != runs:
-                    raise ValueError("会话运行文件路径无效")
-                if resolved.is_dir():
-                    shutil.rmtree(resolved)
-                else:
-                    resolved.unlink(missing_ok=True)
+        runs = runs_directory(self.root)
+        owners = set(turn_ids)
+        for path in runs.glob("*"):
+            if run_owner(path.name) not in owners:
+                continue
+            if path.is_symlink() or path.is_junction() or path.resolve().parent != runs:
+                raise ValueError("会话运行文件路径无效")
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
 
     def history(self, sid, head):
         with self.connection() as db:
             db.execute("BEGIN")
             return branch_history(db, sid, head)
 
-    def switch_message_version(self, sid, mid, target, expected_revision):
-        session = self.session(sid)
+    def switch_message_version(self, sid, mid, target, expected_revision, *, changes_only=False):
+        with self.connection() as db:
+            db.execute("BEGIN")
+            session = db.execute("SELECT head,revision FROM sessions WHERE id=?", (sid,)).fetchone()
+            if session is None:
+                raise NotFound("会话不存在")
+            # A version group is determined by the replies and their direct
+            # parents, even when an edit created a separate user message.
+            graph = {
+                row["id"]: row
+                for row in db.execute(
+                    "SELECT id,parent,role FROM messages WHERE session=? AND id IN ("
+                    "SELECT ? UNION ALL SELECT ? UNION ALL SELECT parent FROM messages WHERE id IN (?,?))",
+                    (sid, mid, target, mid, target),
+                )
+            }
         if session["revision"] != expected_revision:
             raise Conflict("会话已改变，请刷新后重试")
-        latest = session["messages"][-1] if session["messages"] else None
-        if not latest or latest["role"] != "assistant" or latest["id"] != mid:
+        if session["head"] != mid or mid not in graph or graph[mid]["role"] != "assistant":
             raise ValueError("只能切换最新一轮的版本")
-        if target not in latest["versions"]:
+        if (
+            target not in graph
+            or graph[target]["role"] != "assistant"
+            or version_group(graph, graph[target]) != version_group(graph, graph[mid])
+        ):
             raise ValueError("目标版本不属于当前轮次")
-        return self.update_session(sid, expected_revision, head=target)
+        return self.update_session(sid, expected_revision, head=target, changes_only=changes_only)
 
     def branches(self, sid):
         with self.connection() as db:
@@ -888,7 +935,7 @@ class Store(MessageAdapters):
                 )
             ]
 
-    def remove_lore_injection(self, sid, anchor_id, entry_id, expected_revision):
+    def remove_lore_injection(self, sid, anchor_id, entry_id, expected_revision, *, changes_only=False):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute(
@@ -905,28 +952,18 @@ class Store(MessageAdapters):
                 (sid,),
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
-            rows = {
-                r["id"]: r
-                for r in db.execute(
-                    "SELECT m.id,m.parent,m.snapshot,EXISTS(SELECT 1 FROM story_lore_admissions a "
+            branch = branch_path(db, sid, session["head"])
+            found = reached_anchor = False
+            for message in branch:
+                reached_anchor = reached_anchor or message["id"] == anchor_id
+                if not reached_anchor:
+                    continue
+                row = db.execute(
+                    "SELECT m.id,m.snapshot,EXISTS(SELECT 1 FROM story_lore_admissions a "
                     "WHERE a.message_id=m.id AND a.anchor_id=? AND a.id=?) AS archived "
-                    "FROM messages m WHERE m.session=?",
-                    (anchor_id, entry_id, sid),
-                )
-            }
-            branch, branch_ids, mid = [], set(), session["head"]
-            while mid:
-                if mid not in rows or mid in branch_ids:
-                    raise ValueError("剧情分支无效")
-                branch.append(rows[mid])
-                branch_ids.add(mid)
-                mid = rows[mid]["parent"]
-            if anchor_id not in branch_ids:
-                raise ValueError("只能移除当前分支中的世界书注入")
-            found = False
-            reached_anchor = seen_injection = False
-            for row in reversed(branch):
-                reached_anchor = reached_anchor or row["id"] == anchor_id
+                    "FROM messages m WHERE m.id=?",
+                    (anchor_id, entry_id, message["id"]),
+                ).fetchone()
                 snapshot = json.loads(row["snapshot"])
                 changed = False
                 for record in snapshot.get("lore_injections", []):
@@ -935,7 +972,6 @@ class Store(MessageAdapters):
                         record.clear()
                         record.update(id=entry_id, anchor_id=anchor_id, manually_removed=True)
                         changed = found = True
-                        seen_injection = True
                 if row["archived"]:
                     # A same-turn edit can retire the active copy before the reply commits.
                     # End the pre-admission markers here without restoring its presence.
@@ -943,10 +979,10 @@ class Store(MessageAdapters):
                         "DELETE FROM story_lore_admissions WHERE message_id=? AND anchor_id=? AND id=?",
                         (row["id"], anchor_id, entry_id),
                     )
-                    found = seen_injection = True
+                    found = True
                 # The anchor/user snapshot predates compilation of its first injection.
                 # Record the removal there too, so regenerating that reply cannot revive it.
-                if reached_anchor and not seen_injection:
+                if not found:
                     snapshot.setdefault("lore_injections", []).append(
                         {"id": entry_id, "anchor_id": anchor_id, "manually_removed": True}
                     )
@@ -954,10 +990,12 @@ class Store(MessageAdapters):
                     changed = True
                 if changed:
                     db.execute("UPDATE messages SET snapshot=? WHERE id=?", (dump(snapshot), row["id"]))
+            if not reached_anchor:
+                raise ValueError("只能移除当前分支中的世界书注入")
             if not found:
                 raise ValueError("世界书注入不存在")
             db.execute("UPDATE sessions SET revision=revision+1 WHERE id=?", (sid,))
-        return self.session(sid)
+        return {"revision": expected_revision + 1} if changes_only else self.session(sid)
 
     def set_session_script_permission(self, sid, expected, enabled, *, changes_only=False):
         """Change the story-owned permission without replacing its card or replaying initialization."""
@@ -1014,11 +1052,7 @@ class Store(MessageAdapters):
             if not title or len(title) > 100:
                 raise ValueError("对话标题须为 1 到 100 个字符")
             fields["title"] = title
-        if "channel_origin" in fields or "context_strategy" in fields:
-            raise ValueError("渠道归属不可修改；上下文模式必须通过整理操作切换")
-        if fields.get("head"):
-            self.history(sid, fields["head"])
-        elif "head" in fields:
+        if "head" in fields and fields["head"] is None:
             fields["empty_window_id"] = uid()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1039,11 +1073,13 @@ class Store(MessageAdapters):
             )
             if r.rowcount != 1:
                 raise Conflict("会话已改变，请刷新后重试")
-            if fields.get("head"):
+            if "head" in fields:
                 from tavern.novel.storage import invalidate as invalidate_novel
 
+                # Validate the ancestry under the same lock as the head change,
+                # including a reset to an empty history.
+                self._update_cache_follow(db, sid, fields["head"], reset=fields["head"] is None)
                 invalidate_novel(db, sid, "剧情进度已切换，旧调查及未送达报告已撤销")
-                self._update_cache_follow(db, sid, fields["head"])
                 db.execute(
                     "DELETE FROM context_token_samples WHERE owner IN (?,?)",
                     ("story:" + sid, "advisor:" + sid),
@@ -1060,29 +1096,65 @@ class Store(MessageAdapters):
         return self.session(sid)
 
     def set_cache_breakpoint(
-        self, sid, expected, automatic, message_id, follow_interval=None, reply_offset=None
+        self,
+        sid,
+        expected,
+        automatic,
+        message_id,
+        follow_interval=None,
+        reply_offset=None,
+        *,
+        changes_only=False,
     ):
-        from tavern.conversation.cache_breakpoint import reply_ids, reset_follow
+        from tavern.conversation.cache_breakpoint import (
+            advance_follow,
+            breakpoint_reason,
+            effective_message_id,
+            reply_ids,
+            reset_follow,
+        )
 
-        session = self.session(sid)
+        with self.connection() as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT s.head,s.cache_breakpoint_follow,json_extract(m.snapshot,'$.story.window.start') "
+                "AS start FROM sessions s LEFT JOIN messages m ON m.id=s.head WHERE s.id=?",
+                (sid,),
+            ).fetchone()
+            if row is None:
+                raise NotFound("会话不存在")
+            history = [dict(m) for m in branch_path(db, sid, row["head"])]
         if not automatic and message_id is not None:
-            if message_id not in reply_ids(session["messages"]):
+            if message_id not in reply_ids(history):
                 raise ValueError("请选择当前分支上已完成的 AI 正文回复")
-        follow = dict(session["cache_breakpoint_follow"])
+        follow = advance_follow(history, json.loads(row["cache_breakpoint_follow"]))
         for key, value in (("interval", follow_interval), ("offset", reply_offset)):
             if value is not None:
                 if type(value) is not int or value < 1:
                     raise ValueError("跟进间隔和回复位置须为正整数")
                 follow[key] = value
         if automatic:
-            follow = reset_follow(session["messages"], follow)
-        return self.update_session(
+            follow = reset_follow(history, follow)
+        result = self.update_session(
             sid,
             expected,
+            changes_only=changes_only,
             cache_breakpoint_auto=int(automatic),
             cache_breakpoint_message=None if automatic else message_id,
             cache_breakpoint_follow=dump(follow),
         )
+        if changes_only:
+            result.update(
+                cache_breakpoint_auto=automatic, cache_breakpoint_follow=advance_follow(history, follow)
+            )
+            snapshot = {"story": {"window": {"start": row["start"] or 0}}}
+            session = {**result, "messages": history, "snapshot": snapshot}
+            effective = effective_message_id(session)
+            result.update(
+                cache_breakpoint_effective_id=effective,
+                cache_breakpoint_reason=breakpoint_reason(session, effective),
+            )
+        return result
 
     def _update_cache_follow(self, db, sid, head, *, advance=False, reset=False):
         from tavern.conversation.cache_breakpoint import advance_follow, reply_ids, reset_follow
@@ -1091,16 +1163,7 @@ class Store(MessageAdapters):
             "SELECT cache_breakpoint_follow,cache_breakpoint_auto FROM sessions WHERE id=?", (sid,)
         ).fetchone()
         follow = json.loads(row["cache_breakpoint_follow"])
-        messages = {
-            message["id"]: dict(message)
-            for message in db.execute("SELECT id,parent,role FROM messages WHERE session=?", (sid,))
-        }
-        history, seen = [], set()
-        while head and head in messages and head not in seen:
-            seen.add(head)
-            history.append(messages[head])
-            head = messages[head]["parent"]
-        history.reverse()
+        history = [dict(message) for message in branch_path(db, sid, head)]
         follow = (
             reset_follow(history, follow)
             if reset
@@ -1416,7 +1479,10 @@ class Store(MessageAdapters):
             else "*"
         )
         with self.connection() as db:
-            r = db.execute(f"SELECT {columns} FROM turns WHERE id=?", (tid,)).fetchone()
+            db.execute("BEGIN")
+            r = db.execute(
+                f"SELECT {columns},{RETRY_HEAD} AS retry_head FROM turns t WHERE t.id=?", (tid,)
+            ).fetchone()
             if r is None:
                 raise NotFound("回合不存在")
             resumable = r["status"] in ("error", "cancelled", "interrupted") and bool(
@@ -1430,12 +1496,10 @@ class Store(MessageAdapters):
             while resumable and (previous := json.loads(source["request"]).get("resume_turn_id")):
                 resume_failures += 1
                 source = db.execute("SELECT request FROM turns WHERE id=?", (previous,)).fetchone()
-            anchor = retry_head(db, r)
         result = dict(r)
         result["draft_breaks"] = json.loads(result["draft_breaks"])
         result["resumable"] = resumable
         result["resume_failures"] = resume_failures
-        result["retry_head"] = anchor
         for key in ("request", "pending") if reader else ("request", "preview", "pending"):
             result[key] = json.loads(result[key]) if result[key] else None
         if result["pending"] and "review_changes" not in result["pending"]:
@@ -1452,7 +1516,24 @@ class Store(MessageAdapters):
                 pending["review_changes"] = changes
         return result
 
-    def set_turn(self, tid, *, cache_snapshot=None, **fields):
+    def stop_turn(self, tid: str, status: Literal["cancelled", "error"], message: str, payload: dict) -> bool:
+        """Stop a live producer once, including cancellation before its first await."""
+        with self.connection() as db:
+            row = db.execute(
+                "UPDATE turns SET status=?,error=? WHERE id=? AND status IN ('queued','running') "
+                "RETURNING session",
+                (status, message, tid),
+            ).fetchone()
+            if row is None:
+                return False
+            self.story_cache.finish(db, row["session"], tid, status)
+            db.execute(
+                "INSERT INTO events(turn,kind,payload,created) VALUES (?,?,?,?)",
+                (tid, status, dump(payload), time.time()),
+            )
+        return True
+
+    def set_turn(self, tid, *, cache_snapshot=None, review_event=None, **fields):
         if not set(fields).issubset({"status", "draft", "error", "preview", "pending"}):
             raise ValueError("无效回合字段")
         with self.connection() as db:
@@ -1463,6 +1544,13 @@ class Store(MessageAdapters):
             if result.rowcount and status in ("awaiting_review", "cancelled", "error"):
                 sid = db.execute("SELECT session FROM turns WHERE id=?", (tid,)).fetchone()[0]
                 self.story_cache.finish(db, sid, tid, status, snapshot=cache_snapshot)
+                # An SSE reader stops on awaiting_review. It must see the review
+                # event in the same snapshot as the newly reviewable draft.
+                if review_event is not None:
+                    db.execute(
+                        "INSERT INTO events(turn,kind,payload,created) VALUES (?,'awaiting_review',?,?)",
+                        (tid, dump(review_event), time.time()),
+                    )
 
     def event(self, tid, kind, payload, *, cache=None):
         with self.connection() as db:
@@ -1594,6 +1682,8 @@ class Store(MessageAdapters):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             turn = db.execute("SELECT * FROM turns WHERE id=?", (tid,)).fetchone()
+            if turn is None:
+                raise NotFound("回合不存在或所属对话已删除")
             if turn["status"] == "committed":
                 return
             if turn["status"] not in ("running", "awaiting_review"):
@@ -1632,8 +1722,13 @@ class Store(MessageAdapters):
                         m.get("ooc", ""),
                     ),
                 )
+            # A manual card edit creates a sibling version with mode=send.
+            # Only an additional exchange counts toward the next breakpoint.
             self._update_cache_follow(
-                db, turn["session"], last, advance=req.get("mode", "send") != "regenerate"
+                db,
+                turn["session"],
+                last,
+                advance=req.get("mode", "send") != "regenerate" and not pending.get("version_of"),
             )
             db.execute("UPDATE story_lore_admissions SET message_id=?,turn=NULL WHERE turn=?", (last, tid))
             for seq, item in enumerate(pending.get("story_trace", []), 1):
@@ -1689,9 +1784,15 @@ class Store(MessageAdapters):
             raise NotFound("用户角色不存在")
         return dict(row)
 
-    def delete_persona(self, pid):
+    def delete_persona(self, pid: str, expected_version: int | None = None) -> None:
         with self.connection() as db:
-            if db.execute("DELETE FROM personas WHERE id=?", (pid,)).rowcount != 1:
+            deleted = db.execute(
+                "DELETE FROM personas WHERE id=? AND (? IS NULL OR version=?)",
+                (pid, expected_version, expected_version),
+            )
+            if deleted.rowcount != 1:
+                if db.execute("SELECT 1 FROM personas WHERE id=?", (pid,)).fetchone():
+                    raise Conflict("用户角色已被修改，请重新载入后确认是否删除")
                 raise NotFound("用户角色不存在")
 
     def save_persona(self, pid, edit, *, db=None):

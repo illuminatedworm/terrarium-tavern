@@ -345,9 +345,17 @@ class SessionOptions(BaseModel):
     update_variables: bool = False
 
 
-class SessionScriptPermission(BaseModel):
+class CardScriptPermission(BaseModel):
+    enabled: bool = Field(strict=True)
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+class SessionScriptPermission(CardScriptPermission):
     expected_revision: int = Field(ge=0)
-    enabled: bool
+
+
+class TurnReview(BaseModel):
+    accept: bool = Field(strict=True)
 
 
 class PersonaEdit(BaseModel):

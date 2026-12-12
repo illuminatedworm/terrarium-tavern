@@ -5,6 +5,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from tavern.application.api import create_app
+from tavern.core.errors import NotFound
 from tavern.core.models import OpeningEdit, SessionCreate, TurnRequest
 from tavern.storage.store import Conflict, Store, uid
 
@@ -98,13 +99,21 @@ async def test_version_endpoint(story):
     first = generate(store, session)
     second = generate(store, first, regenerate=True)
     app = create_app(store.root)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-        response = await client.put(
-            f"/api/sessions/{second['id']}/messages/{second['head']}/version",
-            json={"head": first["head"], "expected_revision": second["revision"]},
-        )
-    assert response.status_code == 200
-    assert response.json()["head"] == first["head"]
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            response = await client.put(
+                f"/api/sessions/{second['id']}/messages/{second['head']}/version?reader=true",
+                json={"head": first["head"], "expected_revision": second["revision"]},
+            )
+        assert response.status_code == 200
+        restored = response.json()
+        assert restored["head"] == first["head"] and restored["snapshot"] == first["snapshot"]
+        assert "story" not in restored["messages"][-1]["snapshot"]
+        assert store.branch_message_card(first["id"], first["head"]) == first["card_data"]
+        with pytest.raises(NotFound):
+            store.branch_message_card(first["id"], second["head"])
+    finally:
+        await app.state.service.close()
 
 
 async def test_opening_save_cannot_overwrite_failed_or_concurrent_work(tmp_path):

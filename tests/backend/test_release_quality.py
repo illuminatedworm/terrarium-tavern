@@ -99,6 +99,30 @@ def test_storage_cleanup_preserves_story_branches_and_recoverable_failure(tmp_pa
     assert storage_report(store)["reclaimable_bytes"] == 0
 
 
+def test_cleanup_preserves_latest_retry_input_after_a_settings_change(tmp_path):
+    from tavern.storage.maintenance import cleanup, storage_report
+    from tavern.story.lore_records import saved_input_ready
+
+    store = Store(tmp_path)
+    card = store.import_card(b'{"name":"Guide","first_mes":"Hello"}')
+    session = store.new_session(SessionCreate(card_id=card["id"]))
+    for text in ("previous", "latest"):
+        tid, _ = store.create_turn(
+            session["id"], TurnRequest(text=text, operation_id=text, expected_revision=0)
+        )
+        store.event(tid, "input_ready", {"message": {"id": text, "parent": session["head"], "raw": text}})
+        store.stop_turn(tid, "error", "offline", {})
+    with store.connection() as db:
+        db.execute("UPDATE turns SET created=1")
+    store.update_session(session["id"], 0, title="Renamed")
+    # Equal timestamps must break ties exactly like the reader. Only the
+    # latest attempt can restart against this head without its old settings.
+    assert storage_report(store)["turns_to_compact"] == 1
+    cleanup(store)
+    assert store.turn(tid)["retry_head"] == session["head"]
+    assert saved_input_ready(store, tid)["message"]["raw"] == "latest"
+
+
 def test_storage_quota_evicts_details_and_obsolete_indexes_but_not_models(tmp_path):
     from tavern.storage.maintenance import cleanup, storage_report
 

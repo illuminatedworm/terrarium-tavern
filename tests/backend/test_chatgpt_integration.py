@@ -184,6 +184,7 @@ async def test_catalog_probe_and_local_api_do_not_leak_credentials(tmp_path):
     doc.story.official_model = doc.story.model.model_copy(
         update={"provider_id": "official", "model": "fixture"}
     )
+    doc.shared.advisor.official_model = doc.story.official_model.model_copy(update={"model": "consult"})
     doc.story.default_channel = "chatgpt"
     store.save_settings(doc)
     identity.catalog = [
@@ -224,8 +225,13 @@ async def test_catalog_probe_and_local_api_do_not_leak_credentials(tmp_path):
         probe = await api.post("/api/settings/probe?role=story", json={})
         assert probe.status_code == 200, probe.text
         assert probe.json()["capability"] == "accepted"
+        # A connected SIWC profile must be compared with its live grant, not a
+        # credentials-free settings projection, when recording a consultation probe.
+        advisor = await api.post("/api/settings/probe?role=advisor&channel=chatgpt", json={})
+        assert advisor.status_code == 200, advisor.text
+        assert store.settings_document().shared.advisor.official_model.capability == "accepted"
         editor = (await api.post("/api/settings/edit-sessions", json={})).json()
-        for value in (public, before, editor, probe.json(), catalog.json()):
+        for value in (public, before, editor, probe.json(), advisor.json(), catalog.json()):
             assert all(
                 secret not in json.dumps(value)
                 for secret in (ACCESS, REFRESH, CLIENT, "fixture-id-token-only")

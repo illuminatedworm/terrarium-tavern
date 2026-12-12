@@ -36,7 +36,7 @@ def validate_worldbook_document(document):
     name = document["name"]
     if not isinstance(name, str) or not name.strip() or len(name) > NAME_LIMIT:
         raise ValueError(f"世界书名称必须是 1–{NAME_LIMIT} 个字符的非空文本")
-    validate_book(name, document["character_book"])
+    return validate_book(name, document["character_book"])
 
 
 def worldbook_report(document):

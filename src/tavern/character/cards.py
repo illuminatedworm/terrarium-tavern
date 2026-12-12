@@ -79,7 +79,7 @@ def strip_card_png_data(blob: bytes) -> bytes:
 
 def parse_card(blob: bytes):
     if len(blob) > MAX_BYTES:
-        raise ValueError("角色卡超过 32 MB")
+        raise ValueError("角色卡超过 32 MiB")
     resources = {}
     container = "json"
     if blob.startswith(PNG):
@@ -115,7 +115,13 @@ def parse_card(blob: bytes):
             document = json.loads(resources.pop("card.json"))
     else:
         document = json.loads(blob.decode("utf-8-sig"))
-    view = normalize(document)
+    validate_card_fields(document)
+    return document, container, resources, diagnose(document)
+
+
+def validate_card_fields(document: dict) -> None:
+    """Check the decoded card without parsing its container or running diagnostics again."""
+    view = card_view(document)
     if not isinstance(view.get("name"), str) or not view["name"].strip():
         raise ValueError("角色卡缺少 name")
     for field in (
@@ -146,7 +152,6 @@ def parse_card(blob: bytes):
         or not all(isinstance(x, str) for x in view["alternate_greetings"])
     ):
         raise ValueError("候选开场白必须为文本数组")
-    return document, container, resources, diagnose(document)
 
 
 def card_view(document):
@@ -221,15 +226,24 @@ def lore_entry_view(slot, original, keyed, index):
     # the editor and exporter use the same precedence without rewriting storage.
     e.update(_lore_flag_values(e))
     e["id"] = str(e.get("id", e.get("uid", index)))
-    e["keys"] = [str(key).strip() for key in e.get("keys", e.get("key", []))]
-    e["secondary_keys"] = [str(key).strip() for key in e.get("secondary_keys", e.get("keysecondary", []))]
+    for key, alias in (("keys", "key"), ("secondary_keys", "keysecondary")):
+        values = e.get(key, e.get(alias, []))
+        if not isinstance(values, list):
+            raise ValueError(f"世界书第 {index + 1} 条的 {key} 必须为数组")
+        e[key] = [str(value).strip() for value in values]
     e["enabled"] = e.get("enabled", not e.get("disable", False))
     e.setdefault("content", "")
+    if not isinstance(e["content"], str):
+        raise ValueError(f"世界书第 {index + 1} 条的 content 必须为文本")
     return e
 
 
-def lore_entries(document, purpose=None):
-    book = normalize(document).get("character_book", {}) or {}
+def lore_entries(document, purpose=None, *, read_only=False):
+    book = card_view(document).get("character_book") or {}
+    # Runtime and script callers can edit nested extension values. Validation
+    # and diagnostics only inspect them and share a single read-only view.
+    if not read_only:
+        book = copy.deepcopy(book)
     keyed = isinstance(book.get("entries"), dict)
     result = []
     for index, (slot, original) in enumerate(lore_rows(book)):
@@ -264,9 +278,9 @@ def append_lorebook(current, imported):
         }
     )
     entries = book.setdefault("entries", [])
-    used = {entry["id"] for entry in lore_entries({"character_book": book})}
+    used = {entry["id"] for entry in lore_entries({"character_book": book}, read_only=True)}
     rows = incoming.items() if isinstance(incoming, dict) else enumerate(incoming)
-    identities = lore_entries({"character_book": imported})
+    identities = lore_entries({"character_book": imported}, read_only=True)
     for (key, raw), identity in zip(rows, identities, strict=True):
         entry = copy.deepcopy(raw)
         if isinstance(entries, list) and isinstance(incoming, dict):
@@ -293,13 +307,20 @@ def append_lorebook(current, imported):
 
 
 def card_scripts(document):
-    ext = normalize(document).get("extensions", {}) or {}
+    ext = card_view(document).get("extensions", {}) or {}
     helper = ext.get("tavern_helper", {})
     if isinstance(helper, list):
-        helper = dict(helper)
+        try:
+            helper = dict(helper)
+        except (TypeError, ValueError):
+            raise ValueError("extensions.tavern_helper 列表必须由键值对组成") from None
+    if not isinstance(helper, dict):
+        raise ValueError("extensions.tavern_helper 必须为对象或键值对列表")
     scripts = helper.get("scripts", ext.get("TavernHelper_scripts", []))
 
     def flatten(items):
+        if not isinstance(items, list):
+            raise ValueError("角色卡脚本必须为数组")
         for item in items:
             if isinstance(item, list) and len(item) == 2:
                 item = item[1]
@@ -310,11 +331,19 @@ def card_scripts(document):
             elif item.get("enabled", True):
                 yield item
 
-    return list(flatten(scripts))
+    return copy.deepcopy(list(flatten(scripts)))
 
 
 def regex_scripts(document):
-    return normalize(document).get("extensions", {}).get("regex_scripts", [])
+    return copy.deepcopy(card_view(document).get("extensions", {}).get("regex_scripts", []))
+
+
+def _dependency_urls(text: str) -> list[str]:
+    return sorted(set(re.findall(r"https?://(?:\$<[^>]+>|[^\s\"'`<>\\)])+", text)))
+
+
+def external_dependencies(document: dict) -> list[str]:
+    return _dependency_urls(json.dumps(document, ensure_ascii=False))
 
 
 def diagnose(document):
@@ -325,14 +354,13 @@ def diagnose(document):
         for x in ("SillyTavern.getContext", "parent.document", "parent.$", "<%", "executeSlashCommands")
         if x in text
     ]
-    urls = sorted(set(re.findall(r"https?://(?:\$<[^>]+>|[^\s\"'`<>\\)])+", text)))
     return {
         "data": "parsed",
         "display": "needs_runtime_test" if regex_scripts(document) or "<html" in text else "text",
         "interaction": "needs_runtime_test" if scripts else "none",
         "variables": "mvu_detected" if re.search(r"mvu|initvar", text, re.I) else "native",
         "unsupported": unsupported,
-        "external_dependencies": urls,
+        "external_dependencies": _dependency_urls(text),
         "note": "静态检查不代表完整运行兼容；脚本需启用后在隔离环境中验证。",
     }
 
@@ -365,6 +393,12 @@ def export_lorebook(book):
     return json.dumps(result, ensure_ascii=False, indent=2).encode()
 
 
+def _png_text_chunk(key: bytes, content: bytes) -> bytes:
+    text = key + b"\0" + base64.b64encode(content)
+    crc = zlib.crc32(text, zlib.crc32(b"tEXt"))
+    return struct.pack(">I", len(text)) + b"tEXt" + text + struct.pack(">I", crc)
+
+
 def export_card(document, container, original, resources):
     encoded = json.dumps(_card_for_export(document), ensure_ascii=False, indent=2).encode()
     if container == "json":
@@ -377,18 +411,17 @@ def export_card(document, container, original, resources):
                 z.writestr(name, content)
         return buffer.getvalue(), "application/zip", "charx"
     key = b"ccv3" if document.get("spec") == "chara_card_v3" else b"chara"
-    text = key + b"\0" + base64.b64encode(encoded)
-    chunk = (
-        struct.pack(">I", len(text))
-        + b"tEXt"
-        + text
-        + struct.pack(">I", zlib.crc32(b"tEXt" + text) & 0xFFFFFFFF)
-    )
     out = bytearray(PNG)
     for kind, data, raw in png_chunks(original):
-        if kind == b"tEXt" and data.split(b"\0", 1)[0] in (b"ccv3", b"chara"):
-            continue
+        # The portrait may have been replaced by a different PNG card. Its
+        # stale metadata and resources must not override this card's own data.
+        if kind in (b"tEXt", b"zTXt", b"iTXt"):
+            field = data.split(b"\0", 1)[0]
+            if field in (b"ccv3", b"chara") or field.startswith(b"chara-ext-asset_:"):
+                continue
         if kind == b"IEND":
-            out.extend(chunk)
+            out.extend(_png_text_chunk(key, encoded))
+            for name, content in resources.items():
+                out.extend(_png_text_chunk(b"chara-ext-asset_:" + name.encode(), content))
         out.extend(raw)
     return bytes(out), "image/png", "png"

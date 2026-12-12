@@ -1,9 +1,8 @@
 """Upgrade structured card copies without editing user text or historical tool records."""
 
-import jsonpatch
-
 from tavern.character.cards import upgrade_card_purposes
 from tavern.character.lore_purpose import upgrade_lore_purposes
+from tavern.conversation.update_review import review_operations
 from tavern.storage.migrate_json import rewrite_json_records
 
 
@@ -26,7 +25,7 @@ def _review_changes(changes):
             before, after = change["before"], change["after"]
             updated = upgrade_lore_purposes(before) | upgrade_lore_purposes(after)
             if updated:
-                change["operations"] = jsonpatch.make_patch(before, after).patch
+                change["operations"] = list(review_operations(before, after))
                 changed = True
     return changed
 

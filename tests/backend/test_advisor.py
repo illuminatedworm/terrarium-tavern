@@ -12,7 +12,7 @@ from tavern.advisor.runtime import ConsultationRequest
 from tavern.application.api import create_app
 from tavern.core.models import SessionCreate
 from tavern.novel.source import import_file
-from tavern.storage.store import dump, uid
+from tavern.storage.store import Conflict, dump, uid
 from tests.backend.test_card_author import ToolLLM, import_fixture
 
 
@@ -46,6 +46,12 @@ async def test_readonly_chat_and_complete_history(tmp_path):
     provider = ToolLLM([("read_history", {"ref": "H1"})])
     result = await ask(advisor, session["id"], provider)
     assert result["status"] == "completed", result
+    retry = ConsultationRequest(
+        operation_id=result["operation"], expected_revision=0, text=result["request"]["text"]
+    )
+    assert advisor.submit(session["id"], retry)["id"] == result["id"]
+    with pytest.raises(Conflict, match="operation_id"):
+        advisor.submit(session["id"], retry.model_copy(update={"text": "另一个问题"}))
     after = store.session(session["id"])
     assert before["snapshot"] == after["snapshot"]
     assert before["messages"] == after["messages"]
@@ -199,10 +205,11 @@ async def test_history_spans_return_complete_messages_and_enforce_the_shared_lim
 
 async def test_story_reads_validate_versions_without_mutating_the_snapshot():
     from tavern.advisor.tools import AdvisorTools, ContextRead
+    from tavern.story.content import CharacterRead
     from tavern.story.state import new_state
 
     story = {
-        "document": {"name": "Guide"},
+        "document": {"name": "Guide", "description": "<script>private()</script>"},
         "persona": "User",
         "snapshot": {"story": new_state()},
         "messages": [],
@@ -210,6 +217,9 @@ async def test_story_reads_validate_versions_without_mutating_the_snapshot():
         "context_strategy": "new_context",
     }
     tools = AdvisorTools(SimpleNamespace(story=story))
+    with pytest.raises(ValueError, match="执行脚本"):
+        await tools.dispatch("read_character", CharacterRead(ref="description"))
+    assert (await tools.dispatch("read_character", CharacterRead(ref="personality")))["content"] is None
     args = ContextRead(field="handoff")
     assert await tools.dispatch("read_story_context", args) == {"available": True, "content": ""}
     state = story["snapshot"]["story"]
@@ -312,7 +322,19 @@ async def test_failed_preference_is_staged_and_resume_is_exactly_once(tmp_path):
     )
     assert failed["resumable"]
     assert store.session(session["id"])["turn_preference"] == ""
-    completed = await ask(advisor, session["id"], ToolLLM([]), "", failed["id"])
+    # A failure publishing the completion event must roll back both writes.
+    with store.connection() as db:
+        db.execute(
+            """CREATE TRIGGER fail_completion BEFORE INSERT ON advisor_events WHEN NEW.kind='completed'
+               BEGIN SELECT RAISE(ABORT, 'event write failed'); END"""
+        )
+    stopped = await ask(advisor, session["id"], ToolLLM([]), "", failed["id"])
+    assert stopped["status"] == "error" and stopped["resumable"]
+    assert store.session(session["id"])["turn_preference"] == ""
+    assert not advisor.data.get(session["id"])["exchanges"]
+    with store.connection() as db:
+        db.execute("DROP TRIGGER fail_completion")
+    completed = await ask(advisor, session["id"], ToolLLM([]), "", stopped["id"])
     assert completed["status"] == "completed", completed
     assert store.session(session["id"])["turn_preference"] == "悬念"
     assert len(advisor.public(session["id"])["exchanges"]) == 1

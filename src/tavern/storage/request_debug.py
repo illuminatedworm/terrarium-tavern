@@ -1,6 +1,7 @@
 """Bounded, opt-in HTTP evidence, independent of story/recovery state."""
 
 import json
+import re
 import uuid
 import zipfile
 from collections.abc import Collection
@@ -9,19 +10,21 @@ from time import time
 from typing import TYPE_CHECKING
 
 from tavern.storage.legacy_story import OLD_STORY_KEY, RETIRED_STORY_KEY
+from tavern.storage.session_deletion import runs_directory
 
 if TYPE_CHECKING:
     from tavern.core.models import Settings
+    from tavern.core.settings import SharedSettings
 
 MAX_RECORDS = 100
 BODY_LIMIT = 8 * 1024**2
 
 
 class RequestDebugLog:
-    def __init__(self, data_root: Path, settings: "Settings"):
-        self.root = (data_root / "runs" / "request-debug").resolve()
-        if not self.root.is_relative_to(data_root.resolve()):
-            raise ValueError("请求调试记录目录超出应用数据目录")
+    def __init__(self, data_root: Path, settings: "Settings | SharedSettings"):
+        self.root = runs_directory(data_root) / "request-debug"
+        if self.root.resolve() != self.root:
+            raise ValueError("请求调试记录目录不能重定向到其他位置")
         self.days, self.max_bytes = settings.log_retention_days, settings.log_max_mib * 1024**2
 
     def path(self, identity: str) -> Path:
@@ -30,20 +33,35 @@ class RequestDebugLog:
             raise ValueError("请求调试记录路径无效")
         return path
 
-    def entries(self) -> list[Path]:
-        return [p for p in self.root.glob("*.zip") if not p.is_symlink()]
+    def entries(self, suffix: str = "zip") -> list[Path]:
+        return [
+            p
+            for p in self.root.glob("*." + suffix)
+            if re.fullmatch(r"[0-9a-f]{32}", p.stem) and not p.is_symlink() and p.is_file()
+        ]
+
+    def _published(self):
+        for path in self.entries():
+            try:
+                size = path.stat().st_size
+                metadata = self._metadata(path)
+            except FileNotFoundError:
+                # An idle cleanup can expire the archive after enumeration.
+                continue
+            yield path, metadata, size
 
     def records(self, offset: int = 0) -> list[dict]:
+        return self.page(offset)[0]
+
+    def page(self, offset: int) -> tuple[list[dict], int]:
         records = []
-        for path in self.entries():
-            metadata = self._metadata(path)
+        for _, metadata, size in self._published():
             # Normalize the list entry while keeping the downloadable HTTP archive intact.
             if metadata.get("purpose") in (OLD_STORY_KEY, RETIRED_STORY_KEY):
                 metadata["purpose"] = "story"
-            records.append({**metadata, "bytes": path.stat().st_size})
-        return sorted(records, key=lambda r: (r["created"], r["id"]), reverse=True)[
-            offset : offset + MAX_RECORDS
-        ]
+            records.append({**metadata, "bytes": size})
+        records.sort(key=lambda r: (r["created"], r["id"]), reverse=True)
+        return records[offset : offset + MAX_RECORDS], len(records)
 
     @staticmethod
     def _metadata(path: Path) -> dict:
@@ -55,44 +73,40 @@ class RequestDebugLog:
         return (metadata.get("turn_id") or "").split(":", 1)[0] in protected
 
     def plan(self, protected: Collection[str] = ()) -> tuple[list[Path], dict[str, int]]:
-        entries = self.entries()
+        entries = []
         protected_paths = set()
-        created = {}
-        for path in entries:
-            metadata = self._metadata(path)
-            created[path] = metadata["created"]
+        total = protected_bytes = 0
+        for path, metadata, size in self._published():
+            entries.append((metadata["created"], path, size))
+            total += size
             if self._protected(metadata, protected):
                 protected_paths.add(path)
+                protected_bytes += size
         # Backup restore changes filesystem timestamps; the recorded request
         # time must still determine ordering and expiry.
-        entries.sort(key=lambda p: (created[p], p.name), reverse=True)
-        protected_bytes = sum(p.stat().st_size for p in protected_paths)
-        total, kept, count, remove = (
-            sum(p.stat().st_size for p in entries),
-            protected_bytes,
-            len(protected_paths),
-            [],
-        )
+        entries.sort(reverse=True)
+        kept, count, remove = protected_bytes, len(protected_paths), []
         cutoff = time() - self.days * 86400
-        for path in entries:
+        for created, path, size in entries:
             if path in protected_paths:
                 continue
-            size = path.stat().st_size
-            if created[path] < cutoff or count >= MAX_RECORDS or kept + size > self.max_bytes:
+            if created < cutoff or count >= MAX_RECORDS or kept + size > self.max_bytes:
                 remove.append(path)
             else:
                 kept += size
                 count += 1
         # An interrupted archive write is never published. Expired staging
         # files have the same lifecycle, without touching a current writer.
-        for path in self.root.glob("*.tmp"):
-            if not path.is_symlink():
-                size = path.stat().st_size
-                total += size
-                if path.stat().st_mtime < cutoff:
-                    remove.append(path)
-                else:
-                    kept += size
+        for path in self.entries("tmp"):
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue  # Published between listing and stat.
+            total += info.st_size
+            if info.st_mtime < cutoff:
+                remove.append(path)
+            else:
+                kept += info.st_size
         return remove, {
             "request_debug_bytes": total,
             "request_debug_reclaimable_bytes": total - kept,
@@ -115,8 +129,8 @@ class RequestDebugLog:
         retention lifecycle of ``plan``.
         """
         removed = kept = 0
-        for path in self.entries():
-            if self._protected(self._metadata(path), protected):
+        for path, metadata, _ in self._published():
+            if self._protected(metadata, protected):
                 kept += 1
             else:
                 path.unlink(missing_ok=True)

@@ -8,6 +8,7 @@ from typing import TypedDict
 
 from PIL import Image, UnidentifiedImageError
 
+from tavern.character.cards import strip_card_png_data
 from tavern.character.editor_files import MAX_FILE_BYTES
 from tavern.core.tokens import IMAGE_REFS as IMAGE_REFS
 
@@ -57,19 +58,35 @@ def image_stats(messages: list[dict]) -> dict:
     return {"image_count": count}
 
 
-def materialize_images(messages: list[dict], store, wid: str, files: list[dict]) -> list[dict]:
-    """Hydrate a request copy only, scoped to the run's already-sent attachments."""
+def _attachment_bytes(store, wid: str, file: dict) -> bytes:
     from tavern.character.editor_attachments import attachment_path
 
+    ref = file["ref"]
+    try:
+        with attachment_path(store, wid, file).open("rb") as stream:
+            data = stream.read(MAX_FILE_BYTES + 1)
+    except OSError:
+        raise ValueError(f"图片附件 {ref} 无法读取，请恢复附件文件后重试。") from None
+    if len(data) > MAX_FILE_BYTES or len(data) != file["size_bytes"]:
+        raise ValueError(f"图片附件 {ref} 大小已改变或超过 32 MiB，请重新选择。")
+    metadata = image_metadata(file["extension"], data)
+    if any(file.get(key) != value for key, value in metadata.items()):
+        raise ValueError(f"图片附件 {ref} 格式或尺寸已改变，请重新选择。")
+    return data
+
+
+def materialize_images(messages: list[dict], store, wid: str, files: list[dict]) -> list[dict]:
+    """Hydrate a request copy only, scoped to the run's already-sent attachments."""
     attached = {item["ref"]: item for item in files if item.get("message_ref")}
     loaded = {}
     result = []
     for message in messages:
-        item = copy.deepcopy(message)
+        item = message
         # Keep the immutable local identity through hydration for request
         # accounting. The protocol adapters allowlist the actual wire fields.
         refs = item.get(IMAGE_REFS, [])
         if refs:
+            item = copy.deepcopy(message)
             if item["role"] != "user" or not isinstance(item.get("content"), str):
                 raise ValueError("图片附件只能属于用户文本消息。")
             content = [{"type": "text", "text": item["content"]}]
@@ -78,18 +95,9 @@ def materialize_images(messages: list[dict], store, wid: str, files: list[dict])
                 if file is None or file["extension"] not in IMAGE_FORMATS:
                     raise ValueError(f"图片附件 {ref} 不存在或不属于当前已发送消息，请重新选择。")
                 if ref not in loaded:
-                    try:
-                        with attachment_path(store, wid, file).open("rb") as stream:
-                            data = stream.read(MAX_FILE_BYTES + 1)
-                    except OSError:
-                        raise ValueError(f"图片附件 {ref} 无法读取，请恢复附件文件后重试。") from None
-                    if len(data) > MAX_FILE_BYTES or len(data) != file["size_bytes"]:
-                        raise ValueError(f"图片附件 {ref} 大小已改变或超过 32 MiB，请重新选择。")
-                    metadata = image_metadata(file["extension"], data)
-                    if any(file.get(key) != value for key, value in metadata.items()):
-                        raise ValueError(f"图片附件 {ref} 格式或尺寸已改变，请重新选择。")
+                    data = _attachment_bytes(store, wid, file)
                     loaded[ref] = (
-                        "data:" + metadata["mime_type"] + ";base64," + base64.b64encode(data).decode("ascii")
+                        "data:" + file["mime_type"] + ";base64," + base64.b64encode(data).decode("ascii")
                     )
                 content.append({"type": "image_url", "image_url": {"url": loaded[ref]}})
             item["content"] = content
@@ -105,16 +113,12 @@ def portrait_png(store, wid: str, file: dict, *, db=None) -> str:
     Portraits use the standard PNG card container, so JPEG/WebP pixels are re-encoded
     as PNG once; export later embeds the card JSON into this image.
     """
-    from tavern.character.editor_attachments import attachment_path
-
     if file["extension"] not in IMAGE_FORMATS:
         raise ValueError("头像只能使用本对话中的 PNG、JPEG 或静态 WebP 图片附件。")
-    try:
-        data = attachment_path(store, wid, file).read_bytes()
-    except OSError:
-        raise ValueError(f"图片附件 {file['ref']} 无法读取，请恢复附件文件后重试。") from None
-    image_metadata(file["extension"], data)
-    if file["extension"] != ".png":
+    data = _attachment_bytes(store, wid, file)
+    if file["extension"] == ".png":
+        data = strip_card_png_data(data)
+    else:
         buffer = BytesIO()
         with Image.open(BytesIO(data)) as image:
             (image if image.mode in ("RGB", "RGBA", "L", "LA", "P") else image.convert("RGBA")).save(

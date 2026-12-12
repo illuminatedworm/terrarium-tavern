@@ -1,15 +1,10 @@
-"""Keep failed input retryable after settings edits without reusing stale progress."""
+"""The story head against which a failed input can be submitted again."""
 
-import json
-
-
-def retry_head(db, turn):
-    request = json.loads(turn["request"])
-    if request.get("mode") == "regenerate":
-        return request.get("message_id")
-    row = db.execute(
-        "SELECT json_extract(payload,'$.message.parent') FROM events "
-        "WHERE turn=? AND kind='input_ready' ORDER BY seq DESC LIMIT 1",
-        (turn["id"],),
-    ).fetchone()
-    return row[0] if row else None
+# Both the turn detail and log retention need this anchor. A settings edit
+# invalidates saved model progress, but the input can still be sent afresh.
+# The enclosing turns table is aliased as t.
+RETRY_HEAD = """CASE WHEN json_extract(t.request,'$.mode')='regenerate'
+    THEN json_extract(t.request,'$.message_id')
+    ELSE (SELECT json_extract(payload,'$.message.parent') FROM events
+          WHERE turn=t.id AND kind='input_ready' ORDER BY seq DESC LIMIT 1)
+    END"""

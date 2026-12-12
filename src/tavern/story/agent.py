@@ -297,8 +297,8 @@ class StoryAgent:
             )
             if revised == self.document:
                 return
-            old = {entry["id"]: entry for entry in lore_entries(self.document)}
-            current = {entry["id"]: entry for entry in lore_entries(revised)}
+            old = {entry["id"]: entry for entry in lore_entries(self.document, read_only=True)}
+            current = {entry["id"]: entry for entry in lore_entries(revised, read_only=True)}
         except (ValueError, KeyError, TypeError) as error:
             # A successful callback has already changed its realms. Do not let
             # the tool loop continue with a worldbook that failed to merge.
@@ -428,7 +428,7 @@ class StoryAgent:
             )
             directory = {eid: {"ref": refs[eid]} for eid in islice(present, 20)}
             if include_title and directory:
-                for entry in lore_entries(self.document, "narrative"):
+                for entry in lore_entries(self.document, "narrative", read_only=True):
                     if entry["id"] in directory:
                         directory[entry["id"]]["title"] = lore_title(entry) or "世界书"
             result["already_in_context"] = list(directory.values())

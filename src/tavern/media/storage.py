@@ -251,9 +251,7 @@ def asset_by_ref(store, sid, ref):
     if not re.fullmatch(r"I[1-9]\d*", ref):
         raise ValueError("请选择目录中的图片编号")
     with store.connection() as db:
-        row = db.execute(
-            "SELECT * FROM media_assets WHERE session=? AND ref=?", (sid, int(ref[1:]))
-        ).fetchone()
+        row = db.execute("SELECT * FROM media_assets WHERE session=? AND ref=?", (sid, ref[1:])).fetchone()
     if row is None or row["kind"] != "image":
         raise ValueError(f"图片 {ref} 不存在或不属于此故事")
     return dict(row)
@@ -373,15 +371,30 @@ def commit(db, sid, mid, draft):
         db.execute("UPDATE sessions SET media_config=? WHERE id=?", (selection.model_dump_json(), sid))
 
 
-def _job_view(db, row):
-    result = dict(row)
-    result["request"] = json.loads(result["request"])
-    result["output"] = (
-        asset_view(db.execute("SELECT * FROM media_assets WHERE id=?", (result["asset"],)).fetchone())
-        if result["asset"]
-        else None
-    )
-    return result
+def _job_views(db, sid, rows):
+    # A page can contain many clips per reply. Fetch outputs once and keep
+    # their lookup scoped to the same story and read snapshot as the jobs.
+    ids = [row["asset"] for row in rows if row["asset"]]
+    outputs = {}
+    if ids:
+        # CROSS JOIN keeps the requested IDs on the outer side. With an IN
+        # subquery SQLite otherwise scans every asset in a long-running story.
+        outputs = {
+            asset["id"]: asset_view(asset)
+            for asset in db.execute(
+                "SELECT a.* FROM json_each(?) ids CROSS JOIN media_assets a ON a.id=ids.value "
+                "WHERE a.session=?",
+                (json.dumps(ids), sid),
+            )
+        }
+    return [
+        {
+            **dict(row),
+            "request": json.loads(row["request"]),
+            "output": outputs[row["asset"]] if row["asset"] else None,
+        }
+        for row in rows
+    ]
 
 
 def _job_row(db, sid, jid):
@@ -393,19 +406,21 @@ def _job_row(db, sid, jid):
 
 def job(store, sid, jid):
     with store.connection() as db:
-        return _job_view(db, _job_row(db, sid, jid))
+        db.execute("BEGIN")
+        return _job_views(db, sid, [_job_row(db, sid, jid)])[0]
 
 
 def jobs(store, sid, message_ids):
     if not message_ids:
         return []
     with store.connection() as db:
+        db.execute("BEGIN")
         rows = db.execute(
             f"SELECT * FROM media_jobs WHERE session=? AND message IN ({','.join('?' for _ in message_ids)}) "
             "ORDER BY ordinal",
             (sid, *message_ids),
         ).fetchall()
-        return [_job_view(db, row) for row in rows]
+        return _job_views(db, sid, rows)
 
 
 def copy_media(db, source, destination, ids):
@@ -423,7 +438,14 @@ def copy_media(db, source, destination, ids):
             )
         )
     needed = {ref for row in source_jobs for ref in json.loads(row["request"]).get("references", [])}
-    source_assets = db.execute("SELECT * FROM media_assets WHERE session=?", (source,)).fetchall()
+    if source == destination:
+        # A manual edit copies the affected reply, not the whole media archive.
+        source_assets = db.execute(
+            "SELECT * FROM media_assets WHERE session=? AND message IN (SELECT value FROM json_each(?))",
+            (source, json.dumps(messages)),
+        ).fetchall()
+    else:
+        source_assets = db.execute("SELECT * FROM media_assets WHERE session=?", (source,)).fetchall()
     if not source_assets and not source_jobs:
         return
     seen_refs = set()
@@ -444,8 +466,6 @@ def copy_media(db, source, destination, ids):
     asset_ids = {}
     for row in source_assets:
         item = dict(row)
-        if source == destination and item["message"] not in ids:
-            continue
         if source != destination and not (
             item["message"] in ids
             or item["selected"]
@@ -493,7 +513,7 @@ def retry(store, sid, jid, regenerate=False, operation_id=None):
             if repeated:
                 if repeated["source"] != jid or repeated["kind"] != action:
                     raise Conflict("操作编号已用于另一个媒体请求")
-                return _job_view(db, _job_row(db, sid, repeated["job"]))
+                return _job_views(db, sid, [_job_row(db, sid, repeated["job"])])[0]
         original = _job_row(db, sid, jid)
         if original["status"] in ("queued", "running"):
             raise Conflict("此媒体任务仍在进行")

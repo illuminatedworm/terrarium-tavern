@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from tavern.core.model_view import HANDLE
+from tavern.novel.service import exhausted
 from tavern.novel.source import MAX_BYTES, NovelText, directory, import_file
 from tavern.storage.store import dump, uid
 
@@ -202,6 +203,8 @@ def register_routes(app, service, main_runtime):
         elif action == "resume":
             if job["status"] not in {"paused", "failed"}:
                 raise ValueError("只能恢复暂停或失败的调查者")
+            if exhausted(job):
+                raise ValueError("调查者额度已耗尽，不能恢复；可销毁后按需新建")
             service.launch(job["id"])
         else:
             raise ValueError("未知调查操作")

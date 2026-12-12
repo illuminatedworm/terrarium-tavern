@@ -84,16 +84,20 @@ def test_png_prefers_v3_and_preserves_other_chunks():
     info = PngImagePlugin.PngInfo()
     info.add_text("chara", base64.b64encode(json.dumps({"name": "old"}).encode()).decode())
     info.add_text("ccv3", base64.b64encode(json.dumps(document()).encode()).decode())
+    info.add_text("chara-ext-asset_:other.txt", base64.b64encode(b"another card").decode())
     info.add_text("unrelated", "preserved")
     buf = io.BytesIO()
     Image.new("RGB", (2, 2)).save(buf, "PNG", pnginfo=info)
     raw = buf.getvalue()
     parsed, kind, assets, _ = parse_card(raw)
     assert parsed["data"]["name"] == "角色"
+    assert assets == {"other.txt": b"another card"}
     parsed["data"]["name"] = "edited"
-    out, _, _ = export_card(parsed, kind, raw, assets)
+    # The replacement portrait belongs to a different card than the assets being exported.
+    own_assets = {"original.txt": b"current card"}
+    out, _, _ = export_card(parsed, kind, raw, own_assets)
     assert Image.open(io.BytesIO(out)).text["unrelated"] == "preserved"
-    assert parse_card(out)[0] == parsed
+    assert parse_card(out)[:3] == (parsed, kind, own_assets)
 
 
 def test_charx_assets_and_path_escape():

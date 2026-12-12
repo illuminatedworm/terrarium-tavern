@@ -4,7 +4,6 @@ import copy
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from tavern.core.errors import NotFound
 from tavern.core.models import PersonaEdit
 
 
@@ -112,14 +111,6 @@ class PersonaTools:
     def persona_refs(self):
         return self.owner.working["state"].setdefault("persona_refs", {})
 
-    def persona_ref(self, pid):
-        refs = self.persona_refs()
-        ref = next((ref for ref, value in refs.items() if value == pid), None) if pid else None
-        if ref is None:
-            ref = self.owner.edits.reserve_ref(self.owner.wid, prefix="P")
-            refs[ref] = pid
-        return ref
-
     def persona_record(self, ref):
         refs = self.persona_refs()
         if ref not in refs:
@@ -148,19 +139,33 @@ class PersonaTools:
     async def list_personas(self, args):
         self.require_persona_request(args.request_ref)
         query = self.view.restore(args.query).casefold()
+        # A listing only needs names and versions. Keep the order of the
+        # snapshot and reserve new handles together, even for a large library.
+        library = self.owner.edits.persona_headers()
+        matches = [pid for pid, row in library.items() if query in row["name"].casefold()]
+        if not matches and not self.owner.persona_changes:
+            return {"personas": []}
+        refs = self.persona_refs()
+        by_id = {pid: ref for ref, pid in refs.items() if pid is not None}
+        missing = [pid for pid in matches if pid not in by_id]
+        reserved = self.owner.edits.reserve_refs(self.owner.wid, len(missing), "P")
+        for ref, pid in zip(reserved, missing, strict=True):
+            by_id[pid], refs[ref] = ref, pid
         rows = {}
-        for persona in self.owner.store.personas():
-            if query in persona["name"].casefold():
-                ref = self.persona_ref(persona["id"])
-                rows[ref] = {"persona_ref": ref, "name": persona["name"]}
+        for pid in matches:
+            ref = by_id[pid]
+            rows[ref] = {"persona_ref": ref, "name": library[pid]["name"]}
         for ref, change in self.owner.persona_changes.items():
-            try:
-                record, conflict = self.persona_record(ref)
-                status = {"pending": True, **({"pending_conflict": True} if conflict else {})}
-            except NotFound:
-                record, status = change["data"], {"pending": True, "deleted_from_library": True}
-            if query in record["name"].casefold():
-                rows[ref] = {"persona_ref": ref, "name": record["name"], **status}
+            current = library.get(refs[ref])
+            name = change["data"]["name"]
+            status = {"pending": True}
+            if current and current["version"] != change["base_version"]:
+                status["pending_conflict"] = True
+                name = current["name"]
+            elif current is None and refs[ref] is not None:
+                status["deleted_from_library"] = True
+            if query in name.casefold():
+                rows[ref] = {"persona_ref": ref, "name": name, **status}
             else:
                 rows.pop(ref, None)
         return {"personas": list(rows.values())}
@@ -183,7 +188,8 @@ class PersonaTools:
         edit = PersonaEdit(name=self.view.restore(args.name), description=self.view.restore(args.description))
         if not edit.name.strip():
             raise ValueError("用户角色名称不能为空白")
-        ref = self.persona_ref(None)
+        ref = self.owner.edits.reserve_ref(self.owner.wid, prefix="P")
+        self.persona_refs()[ref] = None
         data = {"name": edit.name, "description": edit.description}
         self.owner.persona_changes[ref] = {"data": data, "base_version": 0, "request_ref": args.request_ref}
         self.owner.persona_reads[ref] = {"id": None, "version": 0, **data}

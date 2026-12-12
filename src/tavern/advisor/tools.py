@@ -1,22 +1,22 @@
 """Shared read contracts with a single, explicitly requested preference write."""
 
-import copy
 from functools import cached_property
+from heapq import nlargest
 from typing import Annotated, Literal
 
 import jsonpointer
 from pydantic import Field, StringConstraints
 
 from tavern.advisor.context import expanded
-from tavern.character.cards import lore_entries, normalize
+from tavern.character.lore_purpose import NARRATIVE, lore_purpose
 from tavern.core.history_refs import message_ref, parse_span_ref
 from tavern.core.model_view import HANDLE, state_for_model
 from tavern.novel.source import NovelText
 from tavern.novel.tools import READ_SPECS as NOVEL_SPECS
 from tavern.novel.tools import read_book
-from tavern.story.content import editable_entry, entry_rows, entry_view, lore_references
+from tavern.story.content import character_field, editable_entry, entry_rows, entry_view, lore_references
 from tavern.story.lore import retained_injections
-from tavern.story.state import note_view, read_story_state
+from tavern.story.state import note_search_rows, note_view, read_story_state
 from tavern.story.tools import HISTORY_SPAN, Arguments, Read, Search
 from tavern.story.tools import SPECS as STORY_SPECS
 from tavern.web.tools import SPECS as WEB_SPECS
@@ -127,21 +127,19 @@ def definitions(*, novel=False, legacy=False):
     return result
 
 
-def search(rows, query, limit=10, *, full=False):
-    terms = query.casefold().split()
-    ranked = [(sum(term in row["text"].casefold() for term in terms), row) for row in rows]
-    if query != "*":
-        ranked = [(score, row) for score, row in ranked if score]
-        ranked.sort(key=lambda pair: pair[0], reverse=True)
+def search(rows, query, limit=10):
+    if query == "*":
+        chosen = reversed(rows[-limit:])
     else:
-        ranked.reverse()
-    return [
-        {
-            **{k: v for k, v in row.items() if k != "text"},
-            ("content" if full else "preview"): row["text"] if full else row["text"][:400],
-        }
-        for _, row in ranked[:limit]
-    ]
+        terms = query.casefold().split()
+
+        def score(row):
+            text = (row.get("key", "") + " " + row["text"]).casefold()
+            return sum(term in text for term in terms)
+
+        ranked = nlargest(limit, ((score(row), row) for row in rows), key=lambda pair: pair[0])
+        chosen = (row for rank, row in ranked if rank)
+    return [{**{k: v for k, v in row.items() if k != "text"}, "preview": row["text"][:400]} for row in chosen]
 
 
 class AdvisorTools:
@@ -164,14 +162,20 @@ class AdvisorTools:
                 },
                 rows=rows,
             )
-        entries = {entry["id"]: entry for _, raw, entry in rows if editable_entry(raw, entry)}
-        self.entries = {ref: entries[eid] for ref, eid in self.lore_refs.items() if eid in entries}
+        self.rows = rows
+
+    @cached_property
+    def entries(self):
+        # A normal consultation can finish without looking up any live
+        # worldbook source. Inspect script-bearing fields only on the first lookup.
+        entries = {entry["id"]: entry for _, raw, entry in self.rows if editable_entry(raw, entry)}
+        return {ref: entries[eid] for ref, eid in self.lore_refs.items() if eid in entries}
 
     @cached_property
     def frozen_lore(self):
         story = self.owner.story
         window = story["advisor_window"]
-        entries = {e["id"]: e for e in lore_entries(story["document"], "narrative")}
+        entries = {e["id"]: e for _, raw, e in self.rows if lore_purpose(raw) == NARRATIVE}
         anchors = retained_injections(story["snapshot"], entries, story["messages"][window["start"] :], None)
         return {
             **window["recalled_lore"],
@@ -230,33 +234,38 @@ class AdvisorTools:
             }
         full = read_story_state(story["snapshot"])
         if name in {"search_history", "read_history"}:
+            history = story["messages"]
+            if name == "read_history":
+                span = parse_span_ref(args.ref)
+                if span is None or span[1] > len(history):
+                    raise ValueError("当前分支没有此历史引用或区间")
+                if span[1] - span[0] >= HISTORY_SPAN:
+                    raise ValueError(
+                        f"一次最多读取 {HISTORY_SPAN} 条原文；请拆成多个不超过 {HISTORY_SPAN} 条的区间"
+                    )
+                start, end = span[0] - 1, span[1]
+            else:
+                end = len(history)
+                start = max(0, end - args.limit) if args.query == "*" else 0
             rows = [
                 {
                     "ref": message_ref(position),
                     "role": m["role"],
                     "text": expanded(story, m.get("model", m["raw"]), m),
                 }
-                for position, m in enumerate(story["messages"], 1)
+                for position, m in enumerate(history[start:end], start + 1)
             ]
             if name == "search_history":
                 return {
                     "matches": search(rows, args.query, args.limit),
                     "notice": "preview 仅用于定位；read_history 返回完整原文。",
                 }
-            span = parse_span_ref(args.ref)
-            if span is None or span[1] > len(rows):
-                raise ValueError("当前分支没有此历史引用或区间")
-            if span[1] - span[0] >= HISTORY_SPAN:
-                raise ValueError(
-                    f"一次最多读取 {HISTORY_SPAN} 条原文；请拆成多个不超过 {HISTORY_SPAN} 条的区间"
-                )
-            if span[0] < span[1]:
-                return {"messages": rows[span[0] - 1 : span[1]]}
-            return rows[span[0] - 1]
+            return {"messages": rows} if len(rows) > 1 else rows[0]
         if name == "read_character":
+            value = character_field(story["document"], args.ref)
             return {
                 "ref": args.ref,
-                "content": expanded(story, normalize(story["document"]).get(args.ref, "")),
+                "content": expanded(story, value) if value is not None else None,
             }
         if name == "find_lore_for_edit":
             return {
@@ -268,7 +277,7 @@ class AdvisorTools:
                             "title": entry_view(e)["title"],
                             "text": entry_view(e)["title"]
                             + " "
-                            + " ".join(e.get("keys", []))
+                            + " ".join(e["keys"] + e["secondary_keys"])
                             + " "
                             + e["content"],
                         }
@@ -285,8 +294,9 @@ class AdvisorTools:
             entry["content"] = expanded(story, entry["content"])
             return {"ref": args.ref, **entry}
         if name == "recall_lore":
-            snap = copy.deepcopy(story["snapshot"])
-            snap["lore"], snap["lore_injections"] = {}, []
+            # Consultation recall reads the same macro inputs, independently
+            # of story presence, cooldown and large saved tool bodies.
+            snap = {key: story["snapshot"].get(key, {}) for key in ("state", "scopes")}
             cfg = o.cfg.model_copy(deep=True)
             cfg.retrieval.query_lookback = 0
             result = await o.service.retrieval.prepare(
@@ -301,25 +311,14 @@ class AdvisorTools:
                 ]
             }
         if name in {"search_notes", "read_note"}:
-            notes = {
-                key: {k: v for k, v in note_view(note, story["messages"]).items() if k != "revision"}
-                for key, note in full.get("notes", {}).items()
-            }
+            notes = full.get("notes", {})
             if name == "read_note":
                 if args.key not in notes:
                     raise ValueError("笔记不存在")
-                return notes[args.key]
-            return {
-                "matches": search(
-                    [
-                        {**{k: v for k, v in n.items() if k != "content"}, "text": n["content"]}
-                        for n in notes.values()
-                        if n["status"] == "active"
-                    ],
-                    args.query,
-                    args.limit,
-                )
-            }
+                result = note_view(notes[args.key], story["messages"])
+                result.pop("revision")
+                return result
+            return {"matches": search(note_search_rows(notes, story["messages"]), args.query, args.limit)}
         if name == "read_story_context":
             if args.field == "turn_preference":
                 return {
@@ -363,17 +362,18 @@ class AdvisorTools:
                 "path": args.path,
                 "value": jsonpointer.resolve_pointer(value, o.view.pointer(args.path, restore=True)),
             }
-        if name in {"search_consultation", "read_consultation"}:
+        if name == "read_consultation":
+            for i, exchange in enumerate(o.exchanges, 1):
+                if args.ref == f"C{i}":
+                    return {"ref": args.ref, "text": exchange["user_text"] + "\n\n" + exchange["response"]}
+            raise ValueError("咨询引用不存在")
+        if name == "search_consultation":
+            start = max(0, len(o.exchanges) - args.limit) if args.query == "*" else 0
             rows = [
-                {"ref": f"C{i + 1}", "text": e["user_text"] + "\n\n" + e["response"]}
-                for i, e in enumerate(o.exchanges)
+                {"ref": f"C{i}", "text": e["user_text"] + "\n\n" + e["response"]}
+                for i, e in enumerate(o.exchanges[start:], start + 1)
             ]
-            if name == "search_consultation":
-                return {"matches": search(rows, args.query, args.limit)}
-            row = next((r for r in rows if r["ref"] == args.ref), None)
-            if row is None:
-                raise ValueError("咨询引用不存在")
-            return row
+            return {"matches": search(rows, args.query, args.limit)}
         if name == "web_search":
             return await o.web.search(args.query, args.limit, args.objective)
         if name == "read_webpage":

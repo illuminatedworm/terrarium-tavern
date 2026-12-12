@@ -283,6 +283,30 @@ async def test_conflicting_commit_is_atomic_and_can_merge_after_resume(tmp_path)
         await editor.close()
 
 
+async def test_failed_completion_receipt_does_not_publish_persona_or_consume_progress(tmp_path):
+    store = Store(tmp_path)
+    editor = CardAuthorService(store)
+    wid = editor.edits.create_conversation()["id"]
+    with store.connection() as db:
+        db.execute(
+            "CREATE TRIGGER reject_completion BEFORE INSERT ON card_edit_events "
+            "WHEN NEW.kind='completed' BEGIN SELECT RAISE(ABORT,'receipt failed'); END"
+        )
+    try:
+        model = ToolLLM([("create_persona", {"request_ref": "H1", "name": "旅客"})])
+        failed = await run(editor, wid, model, "新增用户角色旅客")
+        assert failed["status"] == "error" and "receipt failed" in failed["error"]
+        assert not store.personas()
+        assert [item["role"] for item in editor.edits.messages(wid)] == ["user"]
+        with store.connection() as db:
+            db.execute("DROP TRIGGER reject_completion")
+        resumed = await run(editor, wid, ToolLLM([]), "", resume=failed["id"])
+        assert resumed["status"] == "completed"
+        assert [item["name"] for item in store.personas()] == ["旅客"]
+    finally:
+        await editor.close()
+
+
 async def test_steering_can_revoke_pending_creation_and_old_request_is_not_reused(tmp_path):
     store = Store(tmp_path)
     editor = CardAuthorService(store)

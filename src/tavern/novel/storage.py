@@ -405,9 +405,7 @@ class NovelStore:
         if not ref.startswith("R") or not ref[1:].isdigit():
             raise ValueError("请使用列表中的 R 编号")
         with self.store.connection() as db:
-            row = db.execute(
-                "SELECT id FROM novel_jobs WHERE session=? AND ref=?", (sid, int(ref[1:]))
-            ).fetchone()
+            row = db.execute("SELECT id FROM novel_jobs WHERE session=? AND ref=?", (sid, ref[1:])).fetchone()
         if row is None:
             raise ValueError("此分支不存在该调查者")
         return self.job(row[0])
@@ -609,7 +607,9 @@ class NovelStore:
         with self.store.connection() as db:
             row = db.execute(
                 "SELECT status,EXISTS(SELECT 1 FROM novel_mail m WHERE m.job=j.id "
-                "AND m.sender='main' AND m.delivered IS NULL AND m.revoked=0) AS pending "
+                "AND m.sender='main' AND m.delivered IS NULL AND m.revoked=0) AS pending, "
+                "EXISTS(SELECT 1 FROM novel_mail m WHERE m.job=j.id "
+                "AND m.sender='worker' AND m.delivered IS NULL AND m.revoked=0) AS outgoing "
                 "FROM novel_jobs j WHERE id=?",
                 (job_id,),
             ).fetchone()

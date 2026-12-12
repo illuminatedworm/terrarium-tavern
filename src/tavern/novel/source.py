@@ -3,6 +3,7 @@
 import codecs
 import json
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 MAX_BYTES = 64 * 1024 * 1024
@@ -71,14 +72,15 @@ class NovelText:
             raise ValueError("参考文件缺失，请重新导入；不会改用同名文件")
         self.offsets = json.loads((self.folder / "index.json").read_text(encoding="utf-8"))
 
+    @contextmanager
     def open_at(self, start):
         if not 0 <= start <= self.source["characters"]:
             raise ValueError("字符位置超出参考文件范围")
-        handle = (self.folder / "text.utf8").open("r", encoding="utf-8", newline="")
-        block = min(start // BLOCK_CHARS, len(self.offsets) - 1)
-        handle.seek(self.offsets[block])
-        handle.read(start - block * BLOCK_CHARS)
-        return handle
+        with (self.folder / "text.utf8").open("r", encoding="utf-8", newline="") as handle:
+            block = min(start // BLOCK_CHARS, len(self.offsets) - 1)
+            handle.seek(self.offsets[block])
+            handle.read(start - block * BLOCK_CHARS)
+            yield handle
 
     def read(self, start, length):
         with self.open_at(start) as handle:
@@ -108,14 +110,14 @@ class NovelText:
             while chunk := handle.read(min(65536, end - position)):
                 block = carry + chunk
                 base = position - len(carry)
-                # Keep only enough overlap to find a literal spanning a block boundary.
+                last_end = 0
                 for match in pattern.finditer(block):
-                    a, b = base + match.start(), base + match.end()
-                    if b <= position:
-                        continue
+                    last_end = match.end()
                     total += 1
                     if len(matches) < limit:
-                        excerpt = self.read(max(start, a - 100), len(query) + 200)
+                        a, b = base + match.start(), base + last_end
+                        excerpt_start = max(start, a - 100)
+                        excerpt = self.read(excerpt_start, min(end, b + 100) - excerpt_start)
                         matches.append(
                             {
                                 "start": a,
@@ -125,7 +127,9 @@ class NovelText:
                             }
                         )
                 position += len(chunk)
-                carry = block[-(len(query) - 1) :] if len(query) > 1 else ""
+                # A split match can start only in the unmatched suffix. Reusing
+                # already consumed text counts overlapping hits at block edges.
+                carry = block[max(last_end, len(block) - len(query) + 1) :]
         return {
             "source": "N1",
             "kind": "search_excerpts",

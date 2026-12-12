@@ -448,7 +448,13 @@ class LocalModelManager:
             except Exception as error:
                 record.update(status="error", error=str(error))
 
+        def settle_cancelled(task):
+            # Immediate cancellation can prevent the coroutine's first step.
+            if task.cancelled():
+                record["status"] = "cancelled"
+
         self.tasks[jid] = asyncio.create_task(run())
+        self.tasks[jid].add_done_callback(settle_cancelled)
         return record
 
     def download(self, purpose, settings):
@@ -521,48 +527,44 @@ class LocalModelManager:
         key = digest([k for k, _ in missing])
         if key in self.indexing or not self.status(settings)["models"]["embedding"]["ready"]:
             return
-        self.indexing.add(key)
 
         async def run(record):
-            try:
-                record.update(total_entries=len(missing), completed_entries=0, phase="indexing")
-                for i, (cache_key, entry) in enumerate(missing):
-                    record.update(
-                        current_entry=lore_title(entry) or entry["id"],
-                        entry_started_at=time.time(),
-                    )
-                    while self.locks["embedding"].locked():
-                        await asyncio.sleep(0.05)
-                    # Another overlapping preparation may have finished this entry while we waited.
-                    with self.store.connection() as db:
-                        cached = db.execute(
-                            "SELECT 1 FROM retrieval_vectors WHERE key=?", (cache_key,)
-                        ).fetchone()
-                    if not cached:
-                        value = await self.infer(
-                            "embedding", "index", [entry], settings, timeout=settings.retrieval.index_timeout
-                        )
-                        with self.store.connection() as db:
-                            db.execute(
-                                "INSERT OR REPLACE INTO retrieval_vectors VALUES (?,?)",
-                                (cache_key, json.dumps(value[0])),
-                            )
-                    record.update(
-                        progress=(i + 1) / len(missing),
-                        completed_entries=i + 1,
-                        last_entry_seconds=round(time.time() - record["entry_started_at"], 2),
-                    )
-                    engine.cache.clear()
+            record.update(total_entries=len(missing), completed_entries=0, phase="indexing")
+            for i, (cache_key, entry) in enumerate(missing):
+                record.update(
+                    current_entry=lore_title(entry) or entry["id"],
+                    entry_started_at=time.time(),
+                )
+                while self.locks["embedding"].locked():
                     await asyncio.sleep(0.05)
-                engine.cache.clear()
-            finally:
-                self.indexing.discard(key)
+                # Another overlapping preparation may have finished this entry while we waited.
+                with self.store.connection() as db:
+                    cached = db.execute(
+                        "SELECT 1 FROM retrieval_vectors WHERE key=?", (cache_key,)
+                    ).fetchone()
+                if not cached:
+                    value = await self.infer(
+                        "embedding", "index", [entry], settings, timeout=settings.retrieval.index_timeout
+                    )
+                    with self.store.connection() as db:
+                        db.execute(
+                            "INSERT OR REPLACE INTO retrieval_vectors VALUES (?,?)",
+                            (cache_key, json.dumps(value[0])),
+                        )
+                    engine.cache.clear()
+                record.update(
+                    progress=(i + 1) / len(missing),
+                    completed_entries=i + 1,
+                    last_entry_seconds=round(time.time() - record["entry_started_at"], 2),
+                )
+                if i + 1 < len(missing):
+                    # Give foreground inference a turn after using the model.
+                    await asyncio.sleep(0 if cached else 0.05)
 
-        try:
-            return self.job("index", run)
-        except BaseException:
-            self.indexing.discard(key)
-            raise
+        job = self.job("index", run)
+        self.indexing.add(key)
+        self.tasks[job["id"]].add_done_callback(lambda _: self.indexing.discard(key))
+        return job
 
     async def close(self):
         for task in self.tasks.values():

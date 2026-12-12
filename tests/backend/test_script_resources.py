@@ -41,7 +41,9 @@ async def test_lazy_reads_scope_precedence_writes_and_sparse_rollback(runtime):
     </script>"""
     history[-1]["display"] = html
     original = copy.deepcopy(history)
-    session = await runtime.open({"name": "卡"}, history, history[-1]["snapshot"], True, host)
+    session = await runtime.open(
+        {"name": "卡", "character_book": None}, history, history[-1]["snapshot"], True, host
+    )
     try:
         frame = session.frames[0]
         assert await frame.evaluate("() => typeof MVUReference") == "undefined"
@@ -62,6 +64,19 @@ async def test_lazy_reads_scope_precedence_writes_and_sparse_rollback(runtime):
         result = await frame.evaluate("() => Mvu.parseMessage(\"_.add('hp', 1);\", {stat_data:{hp:3}})")
         assert result["stat_data"]["hp"] == 4
         assert await frame.evaluate("() => typeof MVUReference") == "object"
+        # A newly received message can read itself before its callbacks finish
+        # and commit. The lazy resource only covers the earlier history.
+        pending = await session.call("snapshot")
+        pending["messages"].append(
+            {"message_id": 4, "role": "assistant", "message": "本轮", "variables": {"fresh": 7}}
+        )
+        await session.add_message_frame(
+            "<div>panel</div><script>window.latest = [getChatMessages(getCurrentMessageId())[0].message, "
+            "getAllVariables().fresh];</script>",
+            {**pending, "serverMain": False, "currentMessage": 4},
+            host,
+        )
+        assert await session.frames[-1].evaluate("() => window.latest") == ["本轮", 7]
         assert history == original
         assert await frame.evaluate(
             "async () => {try {await fetch('https://example.com/private');return false;}catch{return true;}}"

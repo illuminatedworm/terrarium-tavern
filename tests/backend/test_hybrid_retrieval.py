@@ -135,6 +135,19 @@ async def test_zero_hits_only_split_independent_questions_and_respect_higher_flo
     assert not scene["ids"] and not scene.get("supplements")
 
 
+async def test_transient_reranker_failure_does_not_cache_unreviewed_admission(ranked_lookup):
+    _, search = ranked_lookup
+    entries = [{"id": "port", "keys": ["港口"], "content": "港口连接钟塔。"}]
+
+    def unavailable(query, body):
+        raise RuntimeError("busy")
+
+    degraded = await search(entries, "港口", unavailable)
+    assert degraded["ids"] == ["port"]
+    retried = await search(entries, "港口", lambda query, body: 0.1)
+    assert retried["ids"] == []
+
+
 def test_tokenizers_load_only_the_language_resources_needed(monkeypatch):
     from tavern.search import retrieval
     from tavern.search.japanese_dictionary import DictionaryUnavailable
@@ -295,6 +308,10 @@ async def test_reported_model_error_keeps_sibling_model_warm(tmp_path):
 
 
 async def test_changed_and_deleted_entries_are_not_served_from_stale_indexes(tmp_path):
+    from tavern.storage.store import new_snapshot
+    from tavern.story.context import compile_window
+    from tavern.story.lore import inject_lore
+
     app = create_app(tmp_path)
     engine = app.state.service.retrieval
     settings = Settings()
@@ -308,6 +325,25 @@ async def test_changed_and_deleted_entries_are_not_served_from_stale_indexes(tmp
         doc["character_book"]["entries"] = []
         deleted = await engine.prepare(doc, [], "火山", {}, settings, {"id": "s"}, "third")
         assert deleted["ids"] == []
+        # Scope macros must have the same values in the prebuilt index,
+        # live retrieval and the eventual frozen model input.
+        doc["character_book"]["entries"] = [
+            {"id": "c", "keys": [], "content": "location {{get_character_variable::place}} tail"}
+        ]
+        session = {"id": "s", "messages": [], "persona": "User"}
+        snapshot = new_snapshot()
+        snapshot["scopes"]["character"] = {"place": "Lighthouse"}
+        await engine.prepare(doc, [], "", snapshot, settings, session, "index", index_only=True)
+        result = await engine.prepare(doc, [], "Lighthouse", snapshot, settings, session, "same")
+        assert result["ids"] == ["c"]
+        inject_lore(doc, session, [], snapshot, "Lighthouse", settings, "same", "input", result, set())
+        snapshot["scopes"]["character"]["place"] = "Mountain"
+        compiled = compile_window(doc, session, [], snapshot, "Lighthouse", settings, [], input_id="input")
+        assert "location Lighthouse tail" in str(compiled["messages"])
+        changed = await engine.prepare(
+            doc, [], "Lighthouse", {"scopes": snapshot["scopes"]}, settings, session, "same"
+        )
+        assert not changed["ids"]
     finally:
         await app.state.service.close()
 
@@ -368,7 +404,13 @@ async def test_index_job_publishes_incremental_counts(tmp_path, monkeypatch):
     try:
         settings = Settings()
         settings.retrieval.index_timeout = 180
-        job = manager.schedule_index(engine, [("one", {"id": "a"}), ("two", {"id": "b"})], settings)
+        missing = [("one", {"id": "a"}), ("two", {"id": "b"})]
+        queued = manager.schedule_index(engine, missing, settings)
+        task = manager.tasks[queued["id"]]
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert queued["status"] == "cancelled"
+        job = manager.schedule_index(engine, missing, settings)
         await asyncio.wait_for(started_second.wait(), 2)
         assert job["completed_entries"] == 1
         assert job["total_entries"] == 2

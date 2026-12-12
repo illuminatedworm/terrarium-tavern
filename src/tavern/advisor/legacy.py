@@ -78,7 +78,7 @@ def legacy_window(story: dict, count: int | None) -> dict:
     materials.append(
         f"<user_character>\n用户：{story['persona']}\n{story['persona_data'].get('description', '')}\n</user_character>"
     )
-    for entry in lore_entries(story["document"], "narrative"):
+    for entry in lore_entries(story["document"], "narrative", read_only=True):
         if entry["enabled"] and entry.get("constant") and not is_initvar(entry):
             materials.append("<lorebook>\n" + expanded(story, entry["content"]) + "\n</lorebook>")
     materials.append("<turn_preference>\n" + story["turn_preference"] + "\n</turn_preference>")

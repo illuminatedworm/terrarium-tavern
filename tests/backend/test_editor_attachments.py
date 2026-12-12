@@ -1,5 +1,6 @@
 """Browser uploads remain readable, scoped, bounded and removable."""
 
+import asyncio
 import json
 
 import pytest
@@ -123,12 +124,24 @@ async def test_submit_atomicity_cancel_resume_and_legacy_migration(tmp_path):
     )
     first = editor.submit(wid, request)
     assert editor.submit(wid, request)["id"] == first["id"]
-    await editor.cancel(first["id"])
+    # Host shutdown cancels the raw task before its first instruction.
+    task = editor.tasks[first["id"]]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert editor.edits.run(first["id"])["status"] == "cancelled"
+    assert [event["kind"] for event in editor.edits.events(first["id"])] == ["cancelled"]
     workspace = editor.edits.conversation(wid)
     assert workspace["files"][0]["message_ref"] == workspace["messages"][0]["ref"]
     provider = ToolLLM([("read_text_file", {"path": workspace["files"][0]["ref"]})])
     assert (await run(editor, wid, provider, "", resume=first["id"]))["status"] == "completed"
     assert len(editor.edits.messages(wid)[0]["attachments"]) == 1
+    # The first input and its attachment belong to the completed exchange even
+    # though a different attempt owns the final reply and the archived trace.
+    followup = ToolLLM([("new_context", {"content": "继续核对附件"}), ("read_history", {"ref": "H1"})])
+    assert (await run(editor, wid, followup, "核对前一轮读取的原文"))["status"] == "completed"
+    assert any("[H1]\n读取附件" in row["content"] for row in followup.call_log[1] if row["role"] == "user")
+    receipt = next(row for row in followup.call_log[2] if row["role"] == "tool")
+    assert "fixture" in json.loads(receipt["content"])["tool_exchanges"][0]["result"]
     # Reproduce the previous conversation-scoped representation for a read file.
     with editor.store.connection() as db:
         workspace = editor.edits.load(db, wid)

@@ -31,17 +31,20 @@ def macros(text, character, persona, state, scopes=None, *, ooc=""):
     story = story_of(text, ooc)
     if ooc and "{{" not in story:
         return text
-    # Macros feed model-bound prose too. An explicit macro must not reintroduce
-    # initialization ledgers/hash-bearing internals omitted from the state block.
-    state = state_for_model(state)
     replacements = {"char": character.get("nickname") or character.get("name", ""), "user": persona}
+    projected = None
 
     def sub(m):
+        nonlocal projected
         key = m[1].strip()
         if key in replacements:
             return replacements[key]
         if key.startswith(("getvar::", "getglobalvar::")):
-            value = get_path(state, key.split("::", 1)[1], None)
+            # Keep bookkeeping hidden without copying the full state for
+            # every {{char}} and {{user}} in a large book or dialogue.
+            if projected is None:
+                projected = state_for_model(state)
+            value = get_path(projected, key.split("::", 1)[1], None)
             return str(value) if value is not None else m[0]
         return m[0]
 
@@ -166,10 +169,11 @@ def activate_lore(
         eid = entry["id"]
         return (
             entry.get("insertion_order", entry.get("order", 100)),
-            (0, int(eid)) if eid.isdigit() else (1, eid),
+            (0, int(eid)) if eid.isdecimal() else (1, eid),
         )
 
     candidates = []
+    previous_depth = None
     for e in entries:
         eid = e["id"]
         if (eid in retained and not e.get("constant")) or eid in checked or not e["enabled"] or is_initvar(e):
@@ -187,15 +191,19 @@ def activate_lore(
             notes.append({"id": eid, "reason": "条目不适用于当前时间线，未注入", "timeline": timeline})
             continue
         depth = max(0, int(e.get("scan_depth", e.get("scanDepth", 4)) or 0))
-        scan = (
-            "\n".join(x.get("model", x.get("raw", "")) for x in (history[-depth:] if depth else []))
-            + "\n"
-            + user_input
-        )
+        if depth != previous_depth:
+            scan = (
+                "\n".join(x.get("model", x.get("raw", "")) for x in (history[-depth:] if depth else []))
+                + "\n"
+                + user_input
+            )
+            previous_depth = depth
         matched_keys = [k for k in e["keys"] if matches(k, scan, e)]
-        direct_keys = [k for k in e["keys"] if matches(k, user_input, e)]
-        primary = bool(matched_keys)
-        secondary = [matches(k, scan, e) for k in e["secondary_keys"]]
+        hybrid = eid in retrieval_ids
+        if not e.get("constant") and not (hybrid if retrieval is not None else matched_keys):
+            continue
+        secondary_text = query if hybrid and query is not None else scan
+        secondary = [matches(k, secondary_text, e) for k in e["secondary_keys"]]
         logic = int(e.get("selectiveLogic", 0))
         secondary_ok = (
             not secondary
@@ -203,15 +211,6 @@ def activate_lore(
                 logic if 0 <= logic <= 3 else 0
             ]
         )
-        hybrid = eid in retrieval_ids
-        if hybrid and query is not None:
-            secondary = [matches(k, query, e) for k in e["secondary_keys"]]
-            secondary_ok = (
-                not secondary
-                or [any(secondary), not all(secondary), not any(secondary), all(secondary)][
-                    logic if 0 <= logic <= 3 else 0
-                ]
-            )
         reason = (
             "常驻"
             if e.get("constant")
@@ -219,10 +218,11 @@ def activate_lore(
             if hybrid and not retrieval.get("keyword_only")
             else "关键词"
         )
-        if not (e.get("constant") or ((hybrid if retrieval is not None else primary) and secondary_ok)):
-            if hybrid and not secondary_ok:
+        if not e.get("constant") and not secondary_ok:
+            if hybrid:
                 notes.append({"id": eid, "reason": "次级关键词条件不满足，未注入"})
             continue
+        direct_keys = [k for k in e["keys"] if matches(k, user_input, e)]
         # Prefer explicit current-input subjects over broad body keywords.
         # Heading matches are a lightweight signal, not semantic understanding.
         heading = (lore_title(e) if title_heading else "") + " " + e.get("content", "").split("\n", 1)[0]
@@ -283,6 +283,7 @@ def activate_lore(
         lore_count += bool(cost)
         selected[eid] = {
             **e,
+            "content": content,
             "reason": reason,
             "roll": roll,
             **recovery,

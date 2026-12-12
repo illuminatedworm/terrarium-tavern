@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import chain
 
-from tavern.character.cards import is_initvar, lore_entries, lore_title, normalize
+from tavern.character.cards import card_view, is_initvar, lore_entries, lore_title
 from tavern.conversation.context import activate_lore, macros
 from tavern.core.cache_policy import fingerprint
 from tavern.core.message_adapter import unwrapped
@@ -267,7 +267,7 @@ def retained_injections(snapshot, narrative, visible, input_id):
 
 
 def retain_lore(document, snapshot, visible, input_id, turn_number, *, recalled=()):
-    narrative = {e["id"]: e for e in lore_entries(document, "narrative")}
+    narrative = {e["id"]: e for e in lore_entries(document, "narrative", read_only=True)}
     records = retained_injections(snapshot, narrative, visible, input_id)
     # Tool bodies already live in their native exchange, so only their identities
     # join presence tracking; they must not acquire a second system injection.
@@ -289,7 +289,7 @@ def retain_lore(document, snapshot, visible, input_id, turn_number, *, recalled=
 def inject_lore(
     document, session, history, snapshot, query, settings, seed, input_id, retrieval, exiting, *, persist=True
 ):
-    card = normalize(document)
+    card = card_view(document)
     records = snapshot.get("lore_injections", [])
     retained = {r["id"] for r in records} | {
         eid for eid, old in snapshot.get("lore", {}).items() if old.get("present")
@@ -302,6 +302,7 @@ def inject_lore(
         snapshot.get("lore", {}),
         seed,
         retrieval=retrieval,
+        prepared_entries=retrieval.get("entries"),
         query=retrieval["query"],
         session_id=session["id"],
         turn_number=sum(m["role"] == "user" for m in session["messages"]) + 1,
@@ -318,9 +319,7 @@ def inject_lore(
     for entry in entries:
         if entry.get("constant") or entry["id"] in retained:
             continue
-        content = macros(
-            entry["content"], card, session["persona"], snapshot["state"], snapshot.get("scopes")
-        )
+        content = entry["content"]
         if not content.strip():
             continue
         record = {

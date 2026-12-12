@@ -154,11 +154,15 @@ def migrate_message_attachments(store):
     """Recover old used files from recorded tool calls; never guess an owner."""
     changes = []
     with store.connection() as db:
-        for row in db.execute("SELECT id,payload FROM card_author_conversations"):
+        # Opening a current database should not decode every draft and its
+        # worldbooks into Python just to look for pre-attachment records.
+        for row in db.execute(
+            """SELECT id,payload FROM card_author_conversations c
+            WHERE EXISTS (SELECT 1 FROM json_each(c.payload,'$.files') f
+                          WHERE json_type(f.value,'$.message_ref') IS NULL)"""
+        ):
             payload = json.loads(row["payload"])
             legacy = [f for f in payload.get("files", []) if "message_ref" not in f]
-            if not legacy:
-                continue
             owners = {}
             for event in db.execute(
                 """SELECT e.payload,r.request FROM card_edit_events e

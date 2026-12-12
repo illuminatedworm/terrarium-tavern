@@ -1,10 +1,10 @@
 """Report the regex fields consumed by Runtime without rewriting imported cards."""
 
-from tavern.character.cards import normalize
+from tavern.character.cards import card_view
 
 
 def regex_warnings(document):
-    rules = normalize(document).get("extensions", {}).get("regex_scripts", [])
+    rules = card_view(document).get("extensions", {}).get("regex_scripts", [])
     if not isinstance(rules, list):
         return ["extensions.regex_scripts 必须是正则规则数组（references/regex-display.md）"]
     warnings = []

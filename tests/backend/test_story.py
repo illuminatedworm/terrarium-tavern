@@ -566,7 +566,7 @@ async def test_tools_handoff_rollover_and_recovery(story):
         await service.close()
 
 
-async def test_failure_and_cancellation_never_commit_draft_memory(story):
+async def test_failure_and_cancellation_never_commit_draft_memory(story, monkeypatch):
     store, session = story
     service = runtime(store)
     try:
@@ -590,6 +590,25 @@ async def test_failure_and_cancellation_never_commit_draft_memory(story):
                 await asyncio.Event().wait()
 
         service.story.provider_factory = lambda: WaitingModel()
+        queued = service.story.submit(
+            session["id"], TurnRequest(text="继续", operation_id="cancel-queued", expected_revision=0)
+        )
+        await service.story.cancel(queued["id"])
+        assert store.turn_status(queued["id"]) == "cancelled"
+        assert [event["kind"] for event in store.events(queued["id"])] == ["cancelled"]
+
+        async def fail_preparation(sid):
+            raise RuntimeError("preparation failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service.story.novel, "cancel_invalidated", fail_preparation)
+            failed = service.story.submit(
+                session["id"], TurnRequest(text="继续", operation_id="preparation", expected_revision=0)
+            )
+            await service.story.tasks[failed["id"]]
+            assert store.turn_status(failed["id"]) == "error"
+            assert store.events(failed["id"])[0]["payload"]["message"] == "preparation failed"
+
         pending = service.story.submit(
             session["id"], TurnRequest(text="继续", operation_id="cancel", expected_revision=0)
         )
@@ -1635,7 +1654,7 @@ async def test_long_history_is_complete_and_fact_sources_need_only_be_valid(stor
         None,
         output_id="pending-output",
     )
-    text = "精确原文不可丢失。" * 300
+    text = "*精确原文不可丢失。*" * 300
     owner.source_history[0]["raw"] = text
     assert await owner.tools.execute("read_history", '{"ref":"H1"}') == {
         "ok": True,
@@ -1647,6 +1666,8 @@ async def test_long_history_is_complete_and_fact_sources_need_only_be_valid(stor
     }
     found = await owner.tools.execute("search_history", '{"query":"场外约束"}')
     assert [match["ref"] for match in found["data"]["matches"]] == ["H2"]
+    latest = await owner.tools.execute("search_history", '{"query":"*","limit":1}')
+    assert [match["ref"] for match in latest["data"]["matches"]] == ["H2"]
     with pytest.raises(ValueError, match="没有此历史引用"):
         await owner.tools.execute("read_history", '{"ref":"T1.1"}')
     await owner.tools.execute(

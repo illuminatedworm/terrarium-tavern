@@ -188,6 +188,16 @@ def test_failures_versions_and_rollover_do_not_advance(story):
     session = commit_reply(store, session, regenerate=True)
     session = store.switch_message_version(session["id"], session["head"], original, session["revision"])
     assert session["cache_breakpoint_follow"] == previous
+    tid, _ = store.create_turn(
+        session["id"],
+        TurnRequest(text="编辑对话世界书", operation_id=uid(), expected_revision=session["revision"]),
+        model_task=False,
+    )
+    store.set_turn(tid, status="running")
+    version = {**session["messages"][-1], "id": uid()}
+    store.commit_turn(tid, {"messages": [version], "before": session["snapshot"], "version_of": original})
+    session = store.session(session["id"])
+    assert session["cache_breakpoint_follow"] == previous
     snapshot = copy.deepcopy(session["snapshot"])
     snapshot["story"]["window"]["start"] = len(session["messages"])
     from tavern.storage.store import dump

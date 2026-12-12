@@ -98,6 +98,20 @@ async def test_dynamic_image_templates_resolve_after_expansion_and_stay_image_on
         count = len(requested)
         await resolver.image(card, root + "/scene/1.png")
         assert len(requested) == count
+        # A different story pinned its own copy of this same URL. Neither
+        # that image nor the dynamic copy may replace the other's bytes.
+        pinned = BytesIO()
+        Image.new("RGB", (3, 2)).save(pinned, "PNG")
+        url = root + "/scene/1.png"
+        resource = {"hash": store.blob(pinned.getvalue()), "content_type": "image/png", "url": url}
+        story = {
+            **card,
+            "session_id": "pinned",
+            "dependencies": {"resources": {url: resource}, "scripts": {}},
+        }
+        assert (await resolver.image(story, url))[0] == pinned.getvalue()
+        assert (await resolver.image(card, url))[0] == buffer.getvalue()
+        assert len(requested) == count
         # Streaming fails per image: a missing one never hides the others.
         streamed = [
             item

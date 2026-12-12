@@ -17,7 +17,8 @@ their IDs as ``exclude`` so they are never offered and survive a full overwrite.
 import copy
 from uuid import uuid4
 
-from tavern.character.cards import lore_entries, lore_title, normalize
+from tavern.character.cards import card_view, lore_entries, lore_title
+from tavern.core.json_values import same_json
 
 FIELDS = (
     "name",
@@ -34,10 +35,16 @@ _MISSING = object()
 
 def _unique(identities):
     # Duplicate IDs in malformed cards still need one distinct sync key each.
+    identities = list(identities)
+    reserved = set(identities)
     seen, result = {}, []
     for identity in identities:
-        seen[identity] = seen.get(identity, 0) + 1
-        result.append(identity if seen[identity] == 1 else f"{identity}~{seen[identity]}")
+        index = seen.get(identity, 0) + 1
+        # A user-provided ID can already include the generated suffix.
+        while index > 1 and f"{identity}~{index}" in reserved:
+            index += 1
+        seen[identity] = index
+        result.append(identity if index == 1 else f"{identity}~{index}")
     return result
 
 
@@ -46,7 +53,7 @@ def _lore_rows(data, exclude=frozenset()):
     book = data.get("character_book") or {}
     entries = book.get("entries", [])
     keys = list(entries) if isinstance(entries, dict) else list(range(len(entries)))
-    ids = _unique(entry["id"] for entry in lore_entries({"character_book": book}))
+    ids = _unique(entry["id"] for entry in lore_entries({"character_book": book}, read_only=True))
     return {
         identity: (key, entries[key])
         for identity, key in zip(ids, keys, strict=True)
@@ -104,7 +111,7 @@ def _item(key, group, label, base, current, source):
         "change": "add" if current is _MISSING else "remove" if source is _MISSING else "update",
         # "card": only the shelf card changed; "story": only the story changed,
         # so syncing reverts it; "both": both sides diverged from the base.
-        "origin": "card" if base == current else "story" if base == source else "both",
+        "origin": "card" if same_json(base, current) else "story" if same_json(base, source) else "both",
         "before": _shown(current),
         "after": _shown(source),
     }
@@ -122,11 +129,11 @@ def _regex_label(script, identity):
 
 def sync_items(base, current, source, exclude=frozenset()):
     """Differences between the story card and the shelf card, grouped for selection."""
-    base, current, source = normalize(base), normalize(current), normalize(source)
+    base, current, source = card_view(base), card_view(current), card_view(source)
     items = []
     for field in FIELDS:
         b, c, s = (data.get(field, _MISSING) for data in (base, current, source))
-        if c != s:
+        if not same_json(c, s):
             items.append(_item(f"field:{field}", "character", field, b, c, s))
 
     for group, rows, label in (
@@ -137,7 +144,7 @@ def sync_items(base, current, source, exclude=frozenset()):
         for identity in [*c_rows, *(key for key in s_rows if key not in c_rows)]:
             c = c_rows[identity][1] if identity in c_rows else _MISSING
             s = s_rows[identity][1] if identity in s_rows else _MISSING
-            if c != s:
+            if not same_json(c, s):
                 b = b_rows[identity][1] if identity in b_rows else _MISSING
                 shown = s if s is not _MISSING else c
                 items.append(_item(f"{group}:{identity}", group, label(shown, identity), b, c, s))
@@ -145,7 +152,8 @@ def sync_items(base, current, source, exclude=frozenset()):
             # Regex rules run in sequence, so a reordering alone changes output.
             c_order, s_order = _common_order(c_rows, [s_rows]), _common_order(s_rows, [c_rows])
             if c_order != s_order:
-                b_order = [key for key in b_rows if key in c_order]
+                common = set(c_order)
+                b_order = [key for key in b_rows if key in common]
                 item = _item("regex-order", "regex", "执行顺序", b_order, c_order, s_order)
                 # Preview names instead of internal script IDs.
                 item["before"] = [_regex_label(c_rows[key][1], key) for key in c_order]
@@ -153,7 +161,7 @@ def sync_items(base, current, source, exclude=frozenset()):
                 items.append(item)
 
     b, c, s = (_helper_scripts(data) for data in (base, current, source))
-    if c != s:
+    if not same_json(c, s):
         items.append(_item("scripts", "scripts", "Tavern Helper 角色脚本", b, c, s))
     return items
 
@@ -242,25 +250,24 @@ def _apply_regex(data, source, chosen, every, order):
             extensions.pop("regex_scripts", None)
         return
     c_rows, s_rows = _regex_rows(data), _regex_rows(source)
-    rows = [[identity, script] for identity, (_, script) in c_rows.items()]
+    rows = {identity: script for identity, (_, script) in c_rows.items()}
     for identity in chosen:
         if identity not in s_rows:
-            rows = [row for row in rows if row[0] != identity]
-        elif identity in c_rows:
-            next(row for row in rows if row[0] == identity)[1] = copy.deepcopy(s_rows[identity][1])
+            del rows[identity]
         else:
-            rows.append([identity, copy.deepcopy(s_rows[identity][1])])
+            rows[identity] = copy.deepcopy(s_rows[identity][1])
     if order:
         # Shelf scripts follow shelf order; story-only scripts stay right after
         # the shelf script that preceded them.
         rank = {identity: index for index, identity in enumerate(s_rows)}
         last, ordered = -1, []
-        for position, (identity, script) in enumerate(rows):
+        for position, (identity, script) in enumerate(rows.items()):
             if identity in rank:
                 last = rank[identity]
             ordered.append(((last, identity not in rank, position), script))
-        rows = [[None, script] for _, script in sorted(ordered, key=lambda row: row[0])]
-    extensions["regex_scripts"] = [script for _, script in rows]
+        extensions["regex_scripts"] = [script for _, script in sorted(ordered, key=lambda row: row[0])]
+    else:
+        extensions["regex_scripts"] = list(rows.values())
 
 
 def apply_sync(base, current, source, keys, exclude=frozenset()):
@@ -276,8 +283,7 @@ def apply_sync(base, current, source, keys, exclude=frozenset()):
     if unknown := keys - items.keys():
         raise ValueError(f"同步项已变化，请重新打开同步：{', '.join(sorted(unknown))}")
     document = copy.deepcopy(current)
-    data = document["data"] if document.get("spec") else document
-    source = normalize(source)
+    data, source = card_view(document), card_view(source)
     for key in keys:
         if key.startswith("field:"):
             field = key.removeprefix("field:")

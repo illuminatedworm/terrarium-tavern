@@ -5,7 +5,9 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 
+from tavern.application.api import create_app
 from tavern.conversation.update_review import review_changes
 from tavern.core.model_view import ModelView
 from tavern.core.models import SessionCreate, Settings, TurnRequest
@@ -68,6 +70,41 @@ def test_review_compares_real_values_and_content_not_metadata():
         "character",
         "lorebook",
     ]
+    old = {"state": {"stats": [{"a/b~": True}, False]}}
+    new = {"state": {"stats": [{"a/b~": 1}, 0]}}
+    changes = review_changes(old, new)
+    assert changes[0]["operations"] == [
+        {"op": "replace", "path": "/stats/0/a~1b~0", "value": 1},
+        {"op": "replace", "path": "/stats/1", "value": 0},
+    ]
+
+
+async def test_review_requires_an_explicit_decision_before_changing_the_draft(tmp_path):
+    app = create_app(tmp_path)
+    store = app.state.store
+    card = store.import_card(b'{"name":"Guide","first_mes":"Hello"}')
+    session = store.new_session(SessionCreate(card_id=card["id"], policy="review"))
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            response = await client.put(
+                f"/api/sessions/{session['id']}/lorebook",
+                json={
+                    "document": {"character_book": {"entries": [{"content": "new"}]}},
+                    "expected_revision": 0,
+                },
+            )
+            turn = response.json()["turns"][0]
+            assert turn["status"] == "awaiting_review"
+            assert store.events(turn["id"])[-1]["kind"] == "awaiting_review"
+            endpoint = f"/api/turns/{turn['id']}/review"
+            for malformed in ({"accept": "false"}, {}):
+                assert (await client.post(endpoint, json=malformed)).status_code == 422
+            assert store.turn_status(turn["id"]) == "awaiting_review"
+            assert (await client.post(endpoint, json={"accept": False})).json()["status"] == "cancelled"
+            assert store.session(session["id"])["snapshot"] == session["snapshot"]
+    finally:
+        await app.state.editor.close()
+        await app.state.service.close()
 
 
 @pytest.mark.parametrize("policy", ["automatic", "review", "evolving", "preview"])

@@ -1,6 +1,5 @@
 """Branch-local model-authored memory; no extraction or summarization jobs."""
 
-import copy
 import uuid
 
 from tavern.core.history_refs import message_positions, message_ref
@@ -20,7 +19,9 @@ def new_state():
 
 
 def story_state(snapshot):
-    state = snapshot.setdefault("story", new_state())
+    if "story" not in snapshot:
+        snapshot["story"] = new_state()
+    state = snapshot["story"]
     if state.get("version") != VERSION:
         raise ValueError(f"剧情状态格式版本 {state.get('version')} 不受支持；此对话来自旧版本，请新建对话")
     state.setdefault("plot", {"text": "", "revision": 0})
@@ -28,29 +29,46 @@ def story_state(snapshot):
 
 
 def read_story_state(snapshot):
-    """Validate a saved read-only view without installing defaults into its source."""
+    """Read-only nested data. Install missing top-level defaults on a shallow copy only."""
     state = snapshot.get("story")
-    return story_state({"story": copy.deepcopy(state)}) if state is not None else {}
+    return story_state({"story": dict(state)}) if state is not None else {}
 
 
-def note_view(note, history, *, pending_reply_id=None):
-    positions = message_positions(history)
-    pending_source = pending_reply_id is not None and any(
-        source["message_id"] == pending_reply_id for source in note.get("sources", [])
-    )
-    if pending_source:
-        # A rejected draft keeps its reserved identity for existing note refs,
-        # but must not become readable history or authorize new citations.
-        positions[pending_reply_id] = len(history) + 1
-    result = {k: copy.deepcopy(note[k]) for k in ("key", "content", "kind", "status", "revision")} | {
-        "sources": [message_ref(positions[source["message_id"]]) for source in note.get("sources", [])],
-    }
+def note_view(note, history, *, pending_reply_id=None, positions=None):
+    result = {k: note[k] for k in ("key", "content", "kind", "status", "revision")}
+    sources, pending_source = [], False
+    for source in note.get("sources", ()):
+        mid = source["message_id"]
+        if pending_reply_id is not None and mid == pending_reply_id:
+            # A withdrawn draft keeps its reserved identity, but cannot become
+            # readable history or authorize new references through a shared map.
+            pending_source = True
+            sources.append(message_ref(len(history) + 1))
+        else:
+            if positions is None:
+                positions = message_positions(history)
+            sources.append(message_ref(positions[mid]))
+    result["sources"] = sources
     if pending_source:
         result["notice"] = (
-            f"来源 {message_ref(positions[pending_reply_id])} 的正文已撤回，暂不可读取或用于新的笔记引用；"
+            f"来源 {message_ref(len(history) + 1)} 的正文已撤回，暂不可读取或用于新的笔记引用；"
             "笔记原文与来源引用保留，请在重新交付正文后核对。"
         )
     return result
+
+
+def note_search_rows(notes: dict, history: list[dict], *, pending_reply_id: str | None = None) -> list[dict]:
+    """Resolve H references once per search, keeping archived notes out of the list."""
+    positions = message_positions(history) if notes else {}
+    rows = []
+    for note in notes.values():
+        if note["status"] != "active":
+            continue
+        row = note_view(note, history, positions=positions, pending_reply_id=pending_reply_id)
+        row["text"] = row.pop("content")
+        row.pop("revision")
+        rows.append(row)
+    return rows
 
 
 def rollover_start(state, history, keep_recent):

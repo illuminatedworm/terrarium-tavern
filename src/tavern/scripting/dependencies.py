@@ -7,7 +7,7 @@ import ipaddress
 import json
 import re
 from collections import OrderedDict
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from io import BytesIO
 from urllib.parse import unquote, urljoin, urlparse
 from xml.etree import ElementTree
@@ -15,7 +15,7 @@ from xml.etree import ElementTree
 import httpx
 from PIL import Image
 
-from tavern.character.cards import card_scripts, diagnose
+from tavern.character.cards import card_scripts, external_dependencies
 from tavern.scripting.bundler import DependencyBundler
 from tavern.scripting.image_resources import TEMPLATE, declared_image, rewrite_markup
 from tavern.web.transport import PublicHTTPTransport, public_addresses
@@ -62,7 +62,7 @@ async def download_resource(client, url, *, proxied=False):
             # is the best available pre-check and cannot pin that connection.
             await public_addresses(urlparse(current).hostname, 443, PRIVATE_NETWORK)
         async with client.stream("GET", current) as response:
-            if response.is_redirect:
+            if response.is_redirect and "location" in response.headers:
                 current = urljoin(current, response.headers["location"])
                 continue
             response.raise_for_status()
@@ -111,49 +111,51 @@ class Dependencies:
         options = {"proxy": proxy} if proxy else {"transport": PublicHTTPTransport(PRIVATE_NETWORK)}
         return httpx.AsyncClient(**options, trust_env=False, timeout=30, follow_redirects=False)
 
-    def declarations(self, card):
-        declarations = diagnose(card["document"])["external_dependencies"]
-        for resource in self.read(card)["resources"].values():
+    def declarations(self, card, manifest):
+        declarations = external_dependencies(card["document"])
+        for resource in manifest["resources"].values():
             if "text/css" in resource["content_type"]:
                 css = (self.store.root / "blobs" / resource["hash"]).read_text(encoding="utf-8")
                 declarations.extend(urljoin(resource["url"], child) for child in css_urls(css))
         return declarations
 
-    async def image(self, card, url, declarations=None):
+    async def image(self, card, url, *, manifest=None, declarations=None):
         if not card["permission"]:
             raise ValueError("请先启用此卡脚本权限")
+        if manifest is None:
+            manifest = self.read(card)
         if declarations is None:
-            declarations = self.declarations(card)
+            declarations = self.declarations(card, manifest)
         if len(url) > 8192 or not declared_image(url, declarations):
             raise ValueError("图片地址不属于此卡声明的资源、模板或目录")
-        if url in self.images:
-            self.images.move_to_end(url)
-            return self.images[url]
-        task = self.image_tasks.get(url)
+        # Two stories can pin different files at the same URL. A dynamic
+        # download must never replace either story's frozen image.
+        key = url, manifest["resources"].get(url, {}).get("hash")
+        if key in self.images:
+            self.images.move_to_end(key)
+            return self.images[key]
+        task = self.image_tasks.get(key)
         if task is None:
-            task = self.image_tasks[url] = asyncio.create_task(self._image(card, url))
-        self.image_waiters[url] = self.image_waiters.get(url, 0) + 1
+            task = self.image_tasks[key] = asyncio.create_task(self._image(key))
+        self.image_waiters[key] = self.image_waiters.get(key, 0) + 1
         try:
             return await asyncio.shield(task)
         finally:
-            remaining = self.image_waiters.get(url, 1) - 1
+            remaining = self.image_waiters.get(key, 1) - 1
             if remaining:
-                self.image_waiters[url] = remaining
+                self.image_waiters[key] = remaining
             else:
-                self.image_waiters.pop(url, None)
-                self.image_tasks.pop(url, None)
+                self.image_waiters.pop(key, None)
+                self.image_tasks.pop(key, None)
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
 
-    async def _image(self, card, url):
+    async def _image(self, key):
+        url, digest = key
         async with self.image_slots:
-            if url in self.images:
-                self.images.move_to_end(url)
-                return self.images[url]
-            resource = self.read(card)["resources"].get(url)
-            if resource:
-                raw = (self.store.root / "blobs" / resource["hash"]).read_bytes()
+            if digest:
+                raw = (self.store.root / "blobs" / digest).read_bytes()
             else:
                 proxy = self.proxy()
                 if proxy not in self.image_clients:
@@ -171,7 +173,7 @@ class Dependencies:
                         image.verify()
             except (OSError, ElementTree.ParseError, Image.DecompressionBombError) as error:
                 raise ValueError("图片内容无效：" + url) from error
-            self.images[url] = (raw, mime)
+            self.images[key] = (raw, mime)
             self.image_bytes += len(raw)
             while len(self.images) > 128 or self.image_bytes > 32 * 1024 * 1024:
                 _, (expired, _) = self.images.popitem(last=False)
@@ -203,11 +205,14 @@ class Dependencies:
         block's 32 MiB budget ends the stream; closing it cancels unfinished
         downloads (image() keeps one alive only while another request waits).
         """
-        declarations = self.declarations(card)
+        if not urls:
+            return
+        manifest = self.read(card)
+        declarations = self.declarations(card, manifest)
 
         async def load(url):
             try:
-                return url, await self.image(card, url, declarations), None
+                return url, await self.image(card, url, manifest=manifest, declarations=declarations), None
             except (ValueError, httpx.HTTPError) as error:
                 return url, None, error
 
@@ -256,12 +261,15 @@ class Dependencies:
     async def _resolve(self, card):
         if not card["permission"]:
             raise ValueError("请先启用此卡脚本权限")
+        path = self.manifest_path(card)
         manifest = self.read(card)
-        proxy = self.proxy()
-        async with self.client(proxy) as client, DependencyBundler() as bundler:
+        before = {key: dict(manifest[key]) for key in ("resources", "scripts")}
+        client = proxy = None
+        async with AsyncExitStack() as stack, DependencyBundler() as bundler:
             visited = set()
 
             async def fetch(url, depth=0):
+                nonlocal client, proxy
                 if TEMPLATE.search(unquote(url)):
                     return  # Resolve image/CSS templates only after their captured values exist.
                 if depth > 10:
@@ -290,6 +298,9 @@ class Dependencies:
                         "provided_by": "pinned MVU runtime",
                     }
                     return
+                if client is None:
+                    proxy = self.proxy()
+                    client = await stack.enter_async_context(self.client(proxy))
                 raw, content_type, current = await download_resource(client, url, proxied=bool(proxy))
                 digest = self.store.blob(raw)
                 manifest["resources"][url] = {"hash": digest, "url": current, "content_type": content_type}
@@ -302,7 +313,7 @@ class Dependencies:
                             continue
                         await fetch(urljoin(current, child), depth + 1)
 
-            for url in diagnose(card["document"])["external_dependencies"]:
+            for url in external_dependencies(card["document"]):
                 # Download assets and modules; ordinary creator links are not runtime dependencies.
                 if re.search(
                     r"\.(?:js|mjs|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot)(?:[?#]|$)", url
@@ -327,15 +338,17 @@ class Dependencies:
                 }
                 output = await bundler.bundle(source, modules)
                 manifest["scripts"][digest] = self.store.blob(output.encode("utf-8"))
-        self.manifest_path(card).write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        if card.get("session_id"):
-            self.store.cache_card_dependencies(card["id"], manifest)
+        if before != manifest or not path.exists():
+            from tavern.storage.store import write_blob
+
+            write_blob(path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+            if card.get("session_id"):
+                self.store.cache_card_dependencies(card["id"], manifest)
         return manifest
 
-    def scripts(self, card):
-        manifest = self.read(card)
+    def scripts(self, card, *, manifest=None):
+        if manifest is None:
+            manifest = self.read(card)
         result = []
         for script in card_scripts(card["document"]):
             source = script.get("content", "")
@@ -351,10 +364,11 @@ class Dependencies:
             result.append(script)
         return result
 
-    def markup(self, card, html):
-        manifest = self.read(card)
-        assets = dict(card.get("resources", {}))
-        declarations = diagnose(card["document"])["external_dependencies"]
+    def markup(self, card, html, *, manifest=None):
+        if manifest is None:
+            manifest = self.read(card)
+        assets = card.get("resources", {})
+        declarations = None
 
         def content(url):
             local = url.removeprefix("embeded://").removeprefix("__asset:")
@@ -422,20 +436,21 @@ class Dependencies:
         )
 
         def asset(url):
+            nonlocal declarations
             if url.startswith(("data:", "blob:", "#")):
                 return url
             if TEMPLATE.search(url):
                 # Snapshot macros are expanded by the reader; its parent prepares
                 # the resulting concrete image before mounting even script-free frames.
                 return url
-            if (
-                url.startswith("https://")
-                and url not in manifest["resources"]
-                and declared_image(url, declarations)
-            ):
+            if url.startswith("https://") and url not in manifest["resources"]:
                 # Presentation-only images are resolved by the reader, after macros.
-                # Their availability must not gate story generation/atomic commits.
-                return url
+                # Most messages contain no such URL. Don't rescan their frozen
+                # card and worldbook just to render ordinary HTML.
+                if declarations is None:
+                    declarations = external_dependencies(card["document"])
+                if declared_image(url, declarations):
+                    return url
             raw, mime = content(url)
             return f"data:{mime.split(';')[0]};base64,{base64.b64encode(raw).decode()}"
 

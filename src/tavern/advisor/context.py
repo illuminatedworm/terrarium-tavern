@@ -96,12 +96,16 @@ def source_hash(message, removed):
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def prepare_history(story: dict, exchanges: list[dict]) -> dict[str, str]:
+def prepare_history(
+    story: dict, exchanges: list[dict], *, precomputed: dict[str, str] | None = None
+) -> dict[str, str]:
     """Use the same withdrawal evidence for tool replay, stale labels and summary validity."""
-    sources, removed = {}, set()
+    sources = {} if precomputed is None else precomputed
+    removed = set()
     for message in story["messages"]:
         ids = removed_ids(message)
-        sources[message["id"]] = source_hash(message, ids)
+        if precomputed is None:
+            sources[message["id"]] = source_hash(message, ids)
         removed.update((message["id"], eid) for eid in ids)
     project_reads(exchanges, removed)
     return sources

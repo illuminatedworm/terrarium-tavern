@@ -1,6 +1,5 @@
 """Selective, versioned personal data packages; imported stories own new identities."""
 
-import copy
 import hashlib
 import io
 import json
@@ -15,7 +14,7 @@ from datetime import datetime, timezone
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tavern.character.card_workflow import validate_document
-from tavern.character.cards import diagnose, normalize
+from tavern.character.cards import card_view, diagnose
 from tavern.character.lore_purpose import upgrade_lore_purposes
 from tavern.character.worldbooks import REGISTRY, validate_book
 from tavern.core.kemini import AuxiliaryPart
@@ -27,11 +26,14 @@ from tavern.core.story_segments import validate_segments
 from tavern.search.retrieval_config import ModelProfile
 from tavern.storage.legacy_lore import upgrade_card_record, upgrade_snapshot
 from tavern.storage.legacy_story import OLD_SESSION_FIELDS, supported_package_story, upgrade_package_story
-from tavern.storage.store import Conflict, dump, uid, write_blob
+from tavern.storage.message_copy import copy_snapshot, copy_trace
+from tavern.storage.store import Conflict, dump, insert_row, uid, write_blob
 from tavern.storage.worldbooks import read_defaults, write_defaults
 
 MAX_UPLOAD = 256 * 1024 * 1024
 MAX_UNPACKED = 512 * 1024 * 1024
+MAX_DATASET = 64 * 1024 * 1024
+MAX_FILES = 20000
 FORMAT = "terrarium-tavern-personal-data"
 PACKAGE_VERSION = 27
 JSON_FIELDS = {
@@ -53,7 +55,7 @@ JSON_FIELDS = {
 
 
 class ExportSelection(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
     settings: bool = True
     include_api_keys: bool = False
     include_novel_files: bool = True
@@ -103,21 +105,42 @@ def decoded(table, row):
 
 
 def insert(db, table, row):
-    # Tables and columns come from application code, never archive-supplied SQL.
-    columns = {column["name"] for column in db.execute(f"PRAGMA table_info({table})")}
-    if set(row) - columns:
-        raise ValueError("数据包包含不支持的字段，请更新软件")
-    keys = list(row)
-    values = [dump(row[key]) if key in JSON_FIELDS.get(table, ()) else row[key] for key in keys]
-    db.execute(f"INSERT INTO {table} ({','.join(keys)}) VALUES ({','.join('?' for _ in keys)})", values)
+    # validate_row has already checked the column names against the target
+    # SQLite schema once per table, before the write transaction starts.
+    fields = JSON_FIELDS.get(table, ())
+    insert_row(db, table, {k: dump(v) if k in fields else v for k, v in row.items()})
 
 
-def remap(value, ids):
-    if isinstance(value, dict):
-        return {ids.get(key, key): remap(item, ids) for key, item in value.items()}
-    if isinstance(value, list):
-        return [remap(item, ids) for item in value]
-    return ids.get(value, value) if isinstance(value, str) else value
+def imported_session(source, library, message_ids, created):
+    # User text, field names and arbitrary extension data may equal a source
+    # ID. Map only references owned by the runtime, never arbitrary JSON.
+    row = dict(source)
+    sid = uid()
+    card = library["cards"].get(source["card"]) or uid()
+    row.update(id=sid, card=card, head=message_ids.get(source["head"]), revision=0, created=created)
+    row["card_data"] = {**source["card_data"], "id": card, "session_id": sid}
+    persona = source["persona_data"]
+    if persona.get("id") in library["personas"]:
+        row["persona_data"] = {**persona, "id": library["personas"][persona["id"]]}
+    if (selected := source.get("cache_breakpoint_message")) in message_ids:
+        row["cache_breakpoint_message"] = message_ids[selected]
+    follow = source.get("cache_breakpoint_follow", {})
+    if (anchor := follow.get("anchor")) in message_ids:
+        row["cache_breakpoint_follow"] = {**follow, "anchor": message_ids[anchor]}
+    return row
+
+
+def imported_message(message, sid, message_ids, worldbook_ids):
+    snapshot = copy_snapshot(message["snapshot"], message_ids)
+    if REGISTRY in snapshot:
+        snapshot[REGISTRY] = [{**r, "id": worldbook_ids.get(r["id"], r["id"])} for r in snapshot[REGISTRY]]
+    return {
+        **message,
+        "id": message_ids[message["id"]],
+        "session": sid,
+        "parent": message_ids.get(message["parent"]),
+        "snapshot": snapshot,
+    }
 
 
 def hashes(card):
@@ -154,7 +177,6 @@ def export_package(store, selection):
     novel_files = {}
 
     def pin(card):
-        card = copy.deepcopy(card)
         card["dependencies"] = store.card_manifest(card)
         blobs.update(hashes(card))
         return card
@@ -257,21 +279,37 @@ def export_package(store, selection):
                     ).fetchone()
                     bundle["adapter"] = decoded("message_adapter_configs", adapter) if adapter else None
                     package[table].append(bundle)
+    resources = blobs | novel_files.keys()
+    if len(resources) + 1 > MAX_FILES:
+        raise ValueError("数据包文件数量超过 20000 个，请分批导出")
+    dataset = dump(package).encode("utf-8")
+    if len(dataset) > MAX_DATASET:
+        raise ValueError("数据清单超过 64 MiB，请分批导出")
+    unpacked = len(dataset)
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("dataset.json", dump(package))
-        for digest in sorted(blobs | novel_files.keys()):
+        archive.writestr("dataset.json", dataset)
+        for digest in sorted(resources):
             if not re.fullmatch(r"[a-f0-9]{64}", digest):
                 raise ValueError("角色资源标识无效")
             path = novel_files.get(digest, store.root / "blobs" / digest)
             if not path.is_file():
                 raise ValueError("角色资源缺失，无法创建完整数据包")
-            archive.write(path, "blobs/" + digest)
+            # Hash exactly the bytes written to the archive. Reading the whole
+            # ZIP back here used to unpack all media into memory a second time.
+            checksum = hashlib.sha256()
+            with path.open("rb") as source, archive.open("blobs/" + digest, "w") as target:
+                while chunk := source.read(1024 * 1024):
+                    unpacked += len(chunk)
+                    if unpacked > MAX_UNPACKED:
+                        raise ValueError("数据包解压大小超过 512 MiB，请分批导出")
+                    checksum.update(chunk)
+                    target.write(chunk)
+            if checksum.hexdigest() != digest:
+                raise ValueError("数据包资源校验失败，文件可能已损坏")
     result = output.getvalue()
     if len(result) > MAX_UPLOAD:
         raise ValueError("数据包超过 256 MiB，请分批导出")
-    # Keep export and import limits symmetric, including uncompressed size.
-    read_package(result)
     return result
 
 
@@ -340,11 +378,18 @@ def validate_story_sources(messages, traces=(), admissions=()):
 
     for mid, message in messages.items():
         state = message["snapshot"]["story"]
-        if mid in admissions_by_reply and any(
-            r.get("manually_removed") and (r["anchor_id"], r["id"]) in admissions_by_reply[mid]
-            for r in message["snapshot"].get("lore_injections", ())
-        ):
-            raise ValueError("已手动移除的世界书注入与入选记录冲突")
+        for record in message["snapshot"].get("lore_injections", ()):
+            position(record["anchor_id"], mid, "世界书注入")
+            sources = record.get("source_ids", [])
+            if not isinstance(sources, list) or not all(isinstance(source, str) for source in sources):
+                raise ValueError("世界书注入来源无效")
+            if record.get("manually_removed") and (
+                record["anchor_id"],
+                record["id"],
+            ) in admissions_by_reply.get(mid, ()):
+                raise ValueError("已手动移除的世界书注入与入选记录冲突")
+        if not all(isinstance(value, str) for value in state.get("model_references", {}).values()):
+            raise ValueError("对话模型引用无效")
         for note in state["notes"].values():
             for source in note["sources"]:
                 position(source["message_id"], mid)
@@ -358,6 +403,21 @@ def validate_story_sources(messages, traces=(), admissions=()):
         points(state["handoff"]["current"], mid)
     for trace in traces:
         payload = trace["payload"]
+        baseline = payload.get("_context_baseline", {})
+        frame = payload.get("_runtime_context", {})
+        if (
+            not isinstance(baseline, dict)
+            or not isinstance(baseline.get("history", {}), dict)
+            or not isinstance(payload.get("_history_observations", {}), dict)
+            or not isinstance(frame, dict)
+        ):
+            raise ValueError("对话上下文记录格式无效")
+        value = frame.get("value")
+        if isinstance(value, dict) and "input_id" in value and not isinstance(value["input_id"], str):
+            raise ValueError("对话上下文输入引用无效")
+        for key in ("_story_received", "_roleplay_received"):
+            if payload.get(key):
+                position(payload[key]["input_id"], trace["message_id"], "正文输入")
         if "_lore_anchors" in payload:
             anchors, ids = payload["_lore_anchors"], payload.get("lore_ids")
             if not (
@@ -380,7 +440,8 @@ def session_record(bundle, version):
 
 
 def validate_package(store, package, blobs):
-    if package.get("format") != FORMAT or package.get("version") not in range(1, PACKAGE_VERSION + 1):
+    version = package.get("version")
+    if package.get("format") != FORMAT or type(version) is not int or not 1 <= version <= PACKAGE_VERSION:
         raise ValueError("不支持的数据包格式或版本，请选择本软件导出的个人数据 ZIP")
     if type(package.get("includes_api_keys")) is not bool:
         raise ValueError("数据包密钥选项无效")
@@ -420,7 +481,7 @@ def validate_package(store, package, blobs):
         if package["version"] < 16:
             upgrade_card_record(raw)
         validate_document(raw["document"])
-        if not normalize(raw["document"]).get("name") or raw["permission"] not in (0, 1):
+        if not card_view(raw["document"]).get("name") or raw["permission"] not in (0, 1):
             raise ValueError("角色卡名称或权限无效")
         dependencies = value.get("dependencies", {})
         if (
@@ -449,10 +510,9 @@ def validate_package(store, package, blobs):
             ):
                 raise ValueError("角色卡默认项引用了数据包外的数据")
 
-    packed_personas = {row.get("id") for row in package["personas"] if isinstance(row, dict)}
-    packed_worldbooks = {row.get("id") for row in package["worldbooks"] if isinstance(row, dict)}
-
     try:
+        packed_personas = {row["id"] for row in package["personas"]}
+        packed_worldbooks = {row["id"] for row in package["worldbooks"]}
         preferences = package.get("settings")
         if preferences is not None:
             preferences["document"] = migrate_settings(preferences["document"]).model_dump()
@@ -555,7 +615,10 @@ def validate_package(store, package, blobs):
                 raise ValueError("此渠道不能导入云端 compact 会话")
             if session.get("policy") not in (None, "automatic", "review", "directed", "evolving", "preview"):
                 raise ValueError("对话更新策略无效")
-            if not isinstance(session["persona_data"], dict):
+            persona = session["persona_data"]
+            if not isinstance(persona, dict) or (
+                persona.get("id") is not None and not isinstance(persona["id"], str)
+            ):
                 raise ValueError("对话用户角色无效")
             messages = bundle["messages"]
             by_id = {}
@@ -696,6 +759,15 @@ def validate_package(store, package, blobs):
             ):
                 if key in session and not isinstance(session[key], expected_type):
                     raise ValueError("对话选项格式无效")
+            follow = session.get("cache_breakpoint_follow", {})
+            if (
+                any(type(follow.get(k, 1)) is not int or follow.get(k, 1) < 1 for k in ("interval", "offset"))
+                or (follow.get("anchor") is not None and not isinstance(follow["anchor"], str))
+                or (
+                    "anchor" in follow and (type(follow.get("progress")) is not int or follow["progress"] < 0)
+                )
+            ):
+                raise ValueError("对话缓存断点跟进设置无效")
             if package["version"] < 10:
                 disabled = session.setdefault("disabled_tools", [])
                 if "present_ui" not in disabled:
@@ -731,7 +803,7 @@ def read_package(content, store=None):
             infos = archive.infolist()
             names = [item.filename for item in infos]
             if (
-                len(infos) > 20000
+                len(infos) > MAX_FILES
                 or sum(item.file_size for item in infos) > MAX_UNPACKED
                 or len(set(names)) != len(names)
                 or "dataset.json" not in names
@@ -741,7 +813,7 @@ def read_package(content, store=None):
                 name != "dataset.json" and not re.fullmatch(r"blobs/[a-f0-9]{64}", name) for name in names
             ):
                 raise ValueError("数据包包含不支持的文件路径")
-            if archive.getinfo("dataset.json").file_size > 64 * 1024 * 1024:
+            if archive.getinfo("dataset.json").file_size > MAX_DATASET:
                 raise ValueError("数据清单过大，请分批导入")
             package = json.loads(archive.read("dataset.json"))
             blobs = {name[6:]: archive.read(name) for name in names if name.startswith("blobs/")}
@@ -811,7 +883,7 @@ def import_transaction(store):
 
 def import_package(store, package, blobs, restore_settings=False, expected_revisions=None):
     validate_package(store, package, blobs)
-    ids = {row["id"]: uid() for key in ("personas", "worldbooks", "cards") for row in package[key]}
+    library = {key: {row["id"]: uid() for row in package[key]} for key in ("personas", "worldbooks", "cards")}
     story_bundles = [
         b for b in package["sessions"] if supported_package_story(b["session"], package["version"])
     ]
@@ -820,10 +892,6 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
         *(hashes(card) for card in [*package["cards"], *[b["session"]["card_data"] for b in story_bundles]])
     )
     for bundle in story_bundles:
-        ids[bundle["session"]["id"]] = uid()
-        ids.update({row["id"]: uid() for row in bundle["messages"]})
-        for table in ("assets", "jobs"):
-            ids.update({row["id"]: uid() for row in bundle.get("media", {}).get(table, [])})
         card_blobs.update(a["blob"] for a in bundle.get("media", {}).get("assets", []))
     result = {
         "personas": [],
@@ -861,17 +929,18 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
                 incoming = migrate_settings(package["settings"]["document"])
                 if not package.get("includes_api_keys"):
                     # Preserve local secrets only for the exact same provider identity and endpoint.
-                    keys = {(p.id, p.base_url): p.api_key for p in current.shared.providers}
+                    keys = {(p.id, p.base_url, p.auth_mode): p.api_key for p in current.shared.providers}
                     for provider in incoming.shared.providers:
-                        provider.api_key = keys.get((provider.id, provider.base_url), "")
+                        provider.api_key = keys.get((provider.id, provider.base_url, provider.auth_mode), "")
                     for name in ("exa", "tavily"):
                         getattr(incoming.shared.web, name).api_key = getattr(current.shared.web, name).api_key
                 incoming.revisions = {scope: revision + 1 for scope, revision in current.revisions.items()}
-                for profile in (
-                    incoming.story.model,
-                    incoming.shared.card_author,
-                ):
+                for _, _, profile in incoming.profiles():
                     profile.capability, profile.capability_key = "unknown", ""
+                for config in (incoming.shared.advisor, incoming.story.novel_research):
+                    for profile in (config.model, config.official_model):
+                        if profile is not None:
+                            profile.capability, profile.capability_key = "unknown", ""
                 store.write_settings(db, current, incoming, restoring=True)
                 result.update(
                     settings_restored=True,
@@ -881,36 +950,35 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
                 data = blobs[digest]
                 path = store.root / "blobs" / digest
                 if path.exists():
-                    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                        raise ValueError("本地资源校验失败")
+                    with path.open("rb") as file:
+                        if hashlib.file_digest(file, "sha256").hexdigest() != digest:
+                            raise ValueError("本地资源校验失败")
                 else:
                     write_blob(path, data)
                     written.append(path)
             for persona in package["personas"]:
-                row = copy.deepcopy(persona)
-                row.update(id=ids[row["id"]], version=1)
+                row = {**persona, "id": library["personas"][persona["id"]], "version": 1}
                 insert(db, "personas", row)
                 result["personas"].append(row["id"])
             # The display lists show newest first, so write each group from bottom to top.
             for book in reversed(package["worldbooks"]):
-                row = copy.deepcopy(book)
                 # Keep the packed revision: imported mount records compare against it.
-                row.update(id=ids[row["id"]])
+                row = {**book, "id": library["worldbooks"][book["id"]]}
                 insert(db, "worldbooks", row)
                 result["worldbooks"].append(row["id"])
             for card in reversed(package["cards"]):
-                row = copy.deepcopy(card)
+                row = dict(card)
                 dependencies = row.pop("dependencies", {})
                 defaults = row.pop("defaults", None)
                 row.pop("session_id", None)
-                row.update(id=ids[row["id"]], revision=0, report=diagnose(row["document"]))
+                row.update(id=library["cards"][row["id"]], revision=0, report=diagnose(row["document"]))
                 insert(db, "cards", row)
                 if defaults:
                     write_defaults(
                         db,
                         row["id"],
-                        ids.get(defaults["persona_id"]),
-                        [ids[wid] for wid in defaults["worldbook_ids"]],
+                        library["personas"].get(defaults["persona_id"]),
+                        [library["worldbooks"][wid] for wid in defaults["worldbook_ids"]],
                         1,
                     )
                 path = store.card_manifest_path(row)
@@ -922,30 +990,34 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
             imported_at = time.time()
             for bundle in reversed(story_bundles):
                 source = session_record(bundle, package["version"])
-                row = remap(source, ids)
-                row["model_selection"] = copy.deepcopy(source.get("model_selection", {}))
-                row["media_config"] = copy.deepcopy(source["media_config"])
-                # A session owns its pinned card even when the library card was deleted.
-                row["card"] = ids.get(source["card"], uid())
-                row["card_data"]["id"] = row["card"]
-                row["card_data"]["session_id"] = row["id"]
-                row.update(revision=0, created=imported_at)
+                message_ids = {m["id"]: uid() for m in bundle["messages"]}
+                row = imported_session(source, library, message_ids, imported_at)
                 insert(db, "sessions", row)
                 for message in bundle["messages"]:
-                    cloned = remap(message, ids)
-                    # User-authored strings retain their value even when they match a record ID.
-                    for key in ("raw", "model", "display", "retrieval_query", "auxiliary", "ooc"):
-                        if key in message:
-                            cloned[key] = message[key]
-                    insert(db, "messages", cloned)
+                    insert(
+                        db,
+                        "messages",
+                        imported_message(message, row["id"], message_ids, library["worldbooks"]),
+                    )
                 for trace in bundle.get("story_trace", []):
-                    cloned = remap(trace, ids)
-                    cloned["payload"].pop("_novel_mail", None)
+                    cloned = {
+                        **trace,
+                        "session": row["id"],
+                        "message_id": message_ids[trace["message_id"]],
+                        "payload": copy_trace(trace["payload"], message_ids, new_story=True),
+                    }
                     insert(db, "story_trace", cloned)
                 db.executemany(
                     "INSERT INTO story_lore_admissions(message_id,anchor_id,id,ref,title,text) VALUES (?,?,?,?,?,?)",
                     (
-                        (ids[r["message_id"]], ids[r["anchor_id"]], r["id"], r["ref"], r["title"], r["text"])
+                        (
+                            message_ids[r["message_id"]],
+                            message_ids[r["anchor_id"]],
+                            r["id"],
+                            r["ref"],
+                            r["title"],
+                            r["text"],
+                        )
                         for r in bundle.get("lore_admissions", [])
                     ),
                 )
@@ -958,9 +1030,14 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
                 import_novel(store, db, row["id"], bundle.get("novel"), blobs, written, novel_source_ids)
                 from tavern.media.transfer import import_bundle as import_media
 
-                import_media(db, row["id"], bundle.get("media", {}), ids)
+                media = bundle.get("media", {})
+                if media.get("assets") or media.get("jobs"):
+                    media_ids = {
+                        item["id"]: uid() for table in ("assets", "jobs") for item in media.get(table, [])
+                    }
+                    import_media(db, row["id"], media, message_ids | media_ids)
                 if adapter:
-                    insert(db, "message_adapter_configs", {**remap(adapter, ids), "revision": 0})
+                    insert(db, "message_adapter_configs", {**adapter, "owner_id": row["id"], "revision": 0})
                 else:
                     store.create_message_adapter(db, "story", row["id"])
                 result["sessions"].append(row["id"])

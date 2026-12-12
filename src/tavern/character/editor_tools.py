@@ -9,7 +9,7 @@ import jsonpointer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from tavern.character.card_workflow import validate_document, validation_report
-from tavern.character.cards import card_root, card_view, diagnose, normalize
+from tavern.character.cards import card_root, card_view, diagnose
 from tavern.character.editor_config import FIELD_PURPOSES, blank_card
 from tavern.character.editor_document_tools import DocumentTools
 from tavern.character.editor_documents import DocumentDirectory
@@ -598,7 +598,7 @@ def overview_metadata(value: Any, *, worldbook: bool = False) -> dict[str, str |
 
 def report(document):
     validation = validation_report(document)
-    data = normalize(document)
+    data = card_view(document)
     return {
         "valid": validation["valid"],
         "errors": validation["errors"],
@@ -1114,16 +1114,13 @@ class EditorTools(DocumentTools, PersonaTools):
 
     async def read_history(self, args):
         message = self.source_message(args.ref)
-        with self.owner.store.connection() as db:
-            trace = db.execute(
-                "SELECT payload FROM card_author_traces WHERE run=?", (message["run"],)
-            ).fetchone()
+        trace = self.owner.edits.message_trace(self.owner.wid, message)
         # Native reasoning and protocol IDs are not business history. Tool pairing
         # is represented by names/arguments/results, with opaque identities projected.
         exchanges = []
         if trace:
             calls = {}
-            for row in json.loads(trace[0]):
+            for row in trace:
                 for call in row.get("tool_calls", []):
                     calls[call["id"]] = call["function"]
                 if row.get("role") == "tool" and row.get("tool_call_id") in calls:

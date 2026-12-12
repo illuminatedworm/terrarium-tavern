@@ -6,10 +6,19 @@ from tavern.storage.store import Store
 
 
 def test_delete_story_session_removes_owned_records_and_exclusive_indexes(tmp_path):
+    from io import BytesIO
+
+    from tavern.novel.source import directory, import_file
+    from tavern.novel.storage import NovelStore
+    from tavern.storage.store import uid
+
     store = Store(tmp_path)
     card = store.import_card(b'{"name":"fixture","first_mes":"opening"}')
     full = store.new_session(SessionCreate(card_id=card["id"]))
-    live = store.new_session(SessionCreate(card_id=card["id"]))
+    source = uid()
+    metadata = import_file(tmp_path, source, BytesIO(b"Reference"), "source.txt")
+    NovelStore(store).bind(full["id"], 0, source, metadata)
+    live = store.fork_session(full["id"], full["head"], full["revision"])
     tid, _ = store.create_turn(full["id"], TurnRequest(operation_id="delete-test", expected_revision=0))
     store.set_turn(tid, status="cancelled")
     store.event(tid, "diagnostic", {"test": True})
@@ -31,6 +40,7 @@ def test_delete_story_session_removes_owned_records_and_exclusive_indexes(tmp_pa
             (live["id"], json.dumps(["shared", "live-only"])),
         )
     store.delete_session(full["id"])
+    assert (directory(tmp_path, source) / "original").read_bytes() == b"Reference"
     assert store.session(live["id"])["messages"] == live["messages"]
     with store.connection() as db:
         for table in ("messages", "turns", "story_trace", "retrieval_collections"):
@@ -45,6 +55,10 @@ def test_delete_story_session_removes_owned_records_and_exclusive_indexes(tmp_pa
                 "being-built",
             }
         assert prune_orphan_retrieval(db) == {"collections": 0, "indexes": 0, "vectors": 0}
+    store.delete_session(live["id"])
+    assert not directory(tmp_path, source).exists()
+    with store.connection() as db:
+        assert not db.execute("SELECT 1 FROM novel_sources WHERE id=?", (source,)).fetchone()
 
 
 def test_repair_deleted_session_bindings_without_removing_current_story(tmp_path):

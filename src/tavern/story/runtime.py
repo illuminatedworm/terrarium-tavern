@@ -52,6 +52,10 @@ class StoryRuntime:
             self.tasks[tid] = asyncio.create_task(self.run(tid, new_story_format(session, settings)))
 
             def completed(task):
+                if task.cancelled():
+                    # A task cancelled before its first step never enters _run.
+                    # Cancellation during cleanup can also get here after commit.
+                    self.store.stop_turn(tid, "cancelled", "用户取消，草稿未提交", {})
                 for key in [k for k, v in self.tasks.items() if v.done()][:-30]:
                     self.tasks.pop(key, None)
 
@@ -72,7 +76,7 @@ class StoryRuntime:
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        elif self.store.turn_status(tid) == "awaiting_review":
+        if self.store.turn_status(tid) == "awaiting_review":
             self.store.reject_review(tid)
 
     async def initialize_session(self, sid):
@@ -106,19 +110,21 @@ class StoryRuntime:
 
     async def _run(self, tid, story_format: StoryFormat):
         script = None
-        with self.store.connection() as db:
-            turn = db.execute("SELECT session,request FROM turns WHERE id=?", (tid,)).fetchone()
-        if turn is None:
-            raise NotFound("回合不存在")
-        await self.novel.cancel_invalidated(turn["session"])
         deadline = asyncio.timeout(None)
         try:
+            with self.store.connection() as db:
+                turn = db.execute("SELECT session,request FROM turns WHERE id=?", (tid,)).fetchone()
+            if turn is None:
+                raise NotFound("回合不存在")
+            await self.novel.cancel_invalidated(turn["session"])
             async with deadline:
                 request = TurnRequest.model_validate_json(turn["request"])
                 # Resolve inherited media parameters and their provider connections
                 # from the same revision, even if another window edits global settings.
                 settings_document = self.store.settings_document()
-                session = self.store.session(turn["session"], settings_document=settings_document)
+                session = await asyncio.to_thread(
+                    self.store.session, turn["session"], settings_document=settings_document, for_turn=request
+                )
                 from tavern.core.message_adapter import bind_adapter
 
                 settings = bind_adapter(
@@ -150,8 +156,11 @@ class StoryRuntime:
                     session["id"], tid, settings, session["snapshot"], resume=request.resume_turn_id
                 )
                 self.store.event(tid, "started", {"purpose": "story"})
-                if card["permission"]:
-                    await self.dependencies.resolve({**card, "document": document})
+                script_card = {**card, "document": document}
+                manifest = await self.dependencies.resolve(script_card) if card["permission"] else None
+
+                def prepare_markup(html):
+                    return self.dependencies.markup(script_card, html, manifest=manifest)
 
                 async def host(method, args):
                     if method == "log":
@@ -167,8 +176,8 @@ class StoryRuntime:
                     snapshot,
                     bool(card["permission"]),
                     host,
-                    self.dependencies.scripts({**card, "document": document}),
-                    lambda html: self.dependencies.markup({**card, "document": document}, html),
+                    self.dependencies.scripts(script_card, manifest=manifest) if card["permission"] else None,
+                    prepare_markup,
                     persona=session["persona"],
                 )
                 mirror = (
@@ -260,7 +269,7 @@ class StoryRuntime:
                     for part in split_segments(candidate, candidate_breaks):
                         if card["permission"] and "<script" in part.lower():
                             await script.add_message_frame(
-                                self.dependencies.markup({**card, "document": document}, part),
+                                prepare_markup(part),
                                 {
                                     **mirror,
                                     "serverMain": False,
@@ -287,9 +296,7 @@ class StoryRuntime:
                         text,
                         rules,
                         breaks=raw_breaks,
-                        markup=(lambda part: self.dependencies.markup({**card, "document": document}, part))
-                        if card["permission"]
-                        else None,
+                        markup=prepare_markup if card["permission"] else None,
                     )
                     if not display_breaks:
                         raw_breaks = []
@@ -341,8 +348,7 @@ class StoryRuntime:
                 finish_turn(self.store, tid, session, pending, snapshot)
         except asyncio.CancelledError as error:
             message = "\n".join(["用户取消，草稿未提交", *getattr(error, "__notes__", [])])
-            self.store.set_turn(tid, status="cancelled", error=message)
-            self.store.event(tid, "cancelled", {})
+            self.store.stop_turn(tid, "cancelled", message, {})
         except Exception as error:
             if isinstance(error, TimeoutError) and deadline.expired():
                 error = TurnError(
@@ -350,10 +356,10 @@ class StoryRuntime:
                     f"本次运行达到 {settings.story_config.max_duration_seconds} 秒总时限；草稿未提交，可显式继续。",
                 )
             message = "\n".join([str(error) or type(error).__name__, *getattr(error, "__notes__", [])])
-            self.store.set_turn(tid, status="error", error=message)
-            self.store.event(
+            self.store.stop_turn(
                 tid,
                 "error",
+                message,
                 {
                     "message": message,
                     "error_type": type(error.__cause__ or error).__name__,

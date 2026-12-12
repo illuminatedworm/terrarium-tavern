@@ -5,11 +5,12 @@ import copy
 import json
 import time
 
-from tavern.character.card_workflow import validate_document, validation_report
+from tavern.character.card_workflow import diagnostics, validate_document
 from tavern.character.editor_context import EditorContext
 from tavern.character.editor_images import materialize_images, portrait_digest
 from tavern.character.editor_tools import EditorTools, tool_definitions
 from tavern.character.editor_worldbook import is_worldbook, validate_worldbook_document
+from tavern.core.json_values import same_json
 from tavern.core.message_adapter import provider_messages
 from tavern.scripting.native_response import completion_message, message_digest
 from tavern.scripting.request_context import ProviderRequestContext, configure_operation
@@ -126,7 +127,7 @@ class EditorRun:
                 "working": self.working,
                 "base": self.base,
                 "current_refs": self.current_refs,
-                "context": self.context.saved(),
+                "context": self.context.storage_payload(),
                 "trace": self.trace,
                 "pending_calls": self.pending_calls,
                 "persona_reads": self.persona_reads,
@@ -261,8 +262,11 @@ class EditorRun:
         return result
 
     def commit(self, provider, text, assistant=None):
+        reports = []
         for item in self.working["cards"]:
-            (validate_worldbook_document if is_worldbook(item) else validate_document)(item["document"])
+            validate = validate_worldbook_document if is_worldbook(item) else validate_document
+            entries = validate(item["document"])
+            reports.append({"card_ref": item["ref"], **diagnostics(item["document"], entries)})
         response = self.context.view.restore(text)
         if assistant:  # A closing tool batch is already in the context and trace.
             self.context.messages.append(assistant)
@@ -282,26 +286,36 @@ class EditorRun:
             self.tools.commit_personas(db)
             if self.persona_changes:
                 self.context.update("persona_changes", [], "待保存的用户角色已全部保存到用户角色库：")
+            existing = {card["ref"]: card for card in workspace["cards"]}
+            changed = False
             for item in self.working["cards"]:
-                previous = next((c for c in workspace["cards"] if c["ref"] == item["ref"]), None)
+                previous = existing.get(item["ref"])
                 # Portrait edits live in the container source, outside the card JSON,
                 # but must be undone as the same complete round as text edits.
                 if previous and (
-                    previous["document"] != item["document"]
+                    not same_json(previous["document"], item["document"])
                     or portrait_digest(previous["source"]) != portrait_digest(item["source"])
                 ):
                     self.edits.version(db, self.wid, previous, self.request["text"])
-            changed = (
-                workspace["cards"] != self.working["cards"] or workspace["state"] != self.working["state"]
-            )
-            workspace.update(self.working)
-            self.edits.write(db, workspace, increment=changed)
+                    changed = True
+            if (
+                changed
+                or workspace["cards"] != self.working["cards"]
+                or not same_json(workspace["state"], self.working["state"])
+            ):
+                workspace.update(self.working)
+                self.edits.write(db, workspace)
+            else:
+                # A consultation can leave megabytes of draft data unchanged.
+                db.execute(
+                    "UPDATE card_author_conversations SET updated=? WHERE id=?", (time.time(), self.wid)
+                )
             history_ref = self.edits.message(db, self.wid, "assistant", response, self.rid)
             self.context.seen[history_ref] = None
             self.context.final_reply(history_ref)
             db.execute(
                 "INSERT OR REPLACE INTO card_edit_contexts VALUES (?,?)",
-                (self.wid, dump(self.context.saved())),
+                (self.wid, dump(self.context.storage_payload())),
             )
             db.execute(
                 "INSERT OR REPLACE INTO card_author_traces VALUES (?,?)",
@@ -311,15 +325,16 @@ class EditorRun:
             db.execute(
                 "UPDATE card_edit_runs SET status='completed',response=? WHERE id=?", (response, self.rid)
             )
-        reports = [{"card_ref": c["ref"], **validation_report(c["document"])} for c in self.working["cards"]]
-        self.event(
-            "completed",
-            {
-                "validation": reports[0] if len(reports) == 1 else reports,
-                "usage": self.usage(provider),
-                "calls": self.calls,
-            },
-        )
+            self.edits.event(
+                self.rid,
+                "completed",
+                {
+                    "validation": reports[0] if len(reports) == 1 else reports,
+                    "usage": self.usage(provider),
+                    "calls": self.calls,
+                },
+                db=db,
+            )
 
     async def run(self, provider):
         configure_operation(provider, self.request_context, self.event, "card_author")
@@ -341,20 +356,25 @@ class EditorRun:
                 self.event("context_warning", {"message": "编辑上下文达到窗口上限，要求换窗；原文仍完整保留"})
             self.save()
             self.event("model_call", {"call": self.requests, "model": self.cfg.model})
+            image_stats = self.context.image_stats()
             self.event(
                 "context_stats",
                 {
                     "context_usage": self.context.last_usage,
                     "context_limit": self.cfg.context_tokens,
                     "model": self.cfg.model,
-                    **self.context.image_stats(),
+                    **image_stats,
                 },
             )
             text = ""
             options = {"parallel_tool_calls": False}
             if self.context.must_rollover:
                 options["tool_choice"] = {"type": "function", "function": {"name": "new_context"}}
-            outbound = await asyncio.to_thread(materialize_images, messages, self.store, self.wid, self.files)
+            outbound = (
+                await asyncio.to_thread(materialize_images, messages, self.store, self.wid, self.files)
+                if image_stats["image_count"]
+                else messages
+            )
             async for chunk in self.web_session.chat(
                 provider,
                 provider_messages(provider, outbound, self.cfg),
@@ -438,7 +458,9 @@ class EditorRun:
                         )
                 if rejected:
                     previous = {c["ref"]: c for c in self.base["cards"]}
-                    changed = [c["ref"] for c in self.working["cards"] if c != previous.get(c["ref"])]
+                    changed = [
+                        c["ref"] for c in self.working["cards"] if not same_json(c, previous.get(c["ref"]))
+                    ]
                     changed.extend(self.persona_changes)
                     raise PendingWrite(
                         f"待续。已暂存变更：{'、'.join(changed) or '无'}。未执行成功：{'、'.join(rejected)}。可继续、补充要求或丢弃进度。"

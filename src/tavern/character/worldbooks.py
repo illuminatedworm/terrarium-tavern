@@ -24,7 +24,7 @@ def validate_book(name, book):
     if not isinstance(book, dict) or not isinstance(book.get("entries"), (dict, list)):
         raise ValueError("世界书 entries 无效")
     # A library book must pass exactly the checks it would pass inside a card.
-    validate_document({"name": name, "character_book": book})
+    return validate_document({"name": name, "character_book": book})
 
 
 def mounted_ids(snapshot):
@@ -65,7 +65,7 @@ def _remove(document, ids):
         return
     entries = book.get("entries", [])
     keys = list(entries) if isinstance(entries, dict) else list(range(len(entries)))
-    effective = [entry["id"] for entry in lore_entries({"character_book": book})]
+    effective = [entry["id"] for entry in lore_entries({"character_book": book}, read_only=True)]
     # IDs already deleted by the story model, scripts or manual edits are simply absent.
     doomed = [key for key, eid in zip(keys, effective, strict=True) if eid in ids]
     for key in reversed(doomed):

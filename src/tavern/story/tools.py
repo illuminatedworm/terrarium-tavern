@@ -1,6 +1,7 @@
 """Typed tools over a turn draft; storage identities never become model arguments."""
 
 import re
+from heapq import nlargest
 from typing import Annotated, Any, Literal
 
 import jsonpatch
@@ -45,7 +46,7 @@ from tavern.story.handoff import (
 from tavern.story.lore import read_present_lore
 from tavern.story.protocol import ToolError, TurnError, encoded, success
 from tavern.story.read_guards import DraftReads, state_scope
-from tavern.story.state import note_view, rollover, rollover_start
+from tavern.story.state import note_search_rows, note_view, rollover, rollover_start
 from tavern.story.visuals import DESCRIPTION as VISUAL_DESCRIPTION
 from tavern.story.visuals import PresentUI, successful_specs, validate_spec
 
@@ -527,28 +528,34 @@ class AgentTools:
     def read(self, text, *, wrap=str, **metadata):
         return {**metadata, "text": wrap(text)}
 
-    def archive(self):
+    def archive(self, start=0, end=None):
         return [
             {"ref": message_ref(position), "role": m["role"], "text": with_ooc(m["raw"], m.get("ooc", ""))}
-            for position, m in enumerate(self.owner.source_history, 1)
+            for position, m in enumerate(self.owner.source_history[start:end], start + 1)
         ]
 
     def search(self, rows, query, limit, *, include_preview=True):
-        terms = set(re.findall(r"\w+", query.casefold()))
+        query = query.casefold()
+        terms = set(re.findall(r"\w+", query))
 
         def score(row):
             text = (row.get("key", "") + " " + row["text"]).casefold()
-            return sum(term in text for term in terms) + 2 * (query.casefold() in text)
+            return sum(term in text for term in terms) + 2 * (query in text)
 
-        ranked = sorted(((score(row), i, row) for i, row in enumerate(rows)), key=lambda x: (-x[0], -x[1]))
+        if query == "*":
+            # A Markdown asterisk in an old message is not a stronger match
+            # than the newest message for the "list recent" operation.
+            chosen = reversed(rows[-limit:])
+        else:
+            ranked = nlargest(limit, ((score(row), i, row) for i, row in enumerate(rows)))
+            chosen = (row for rank, _, row in ranked if rank)
         results = []
-        for rank, _, row in ranked:
-            if len(results) >= limit or (not rank and query != "*"):
-                break
-            text = row["text"]
-            at = max(0, min((text.casefold().find(t) for t in terms if t in text.casefold()), default=0) - 80)
+        for row in chosen:
             item = {k: v for k, v in row.items() if k != "text"}
             if include_preview:
+                text = row["text"]
+                folded = text.casefold() if terms else ""
+                at = max(0, min((pos for t in terms if (pos := folded.find(t)) >= 0), default=0) - 80)
                 item["preview"] = text[at : at + 400]
             results.append(item)
         return {"matches": results, **({"notice": "使用 read 工具读取完整原文。"} if results else {})}
@@ -664,16 +671,16 @@ class AgentTools:
         if name == "read_lore_full":
             return read_present_lore(owner, args.refs)
         if name == "search_history":
+            start = max(0, len(owner.source_history) - args.limit) if args.query == "*" else 0
             return self.search(
-                self.archive(),
+                self.archive(start),
                 args.query,
                 args.limit,
                 include_preview=result_field(owner.session, name, "include_preview"),
             )
         if name == "read_history":
-            rows = self.archive()
             span = parse_span_ref(args.ref)
-            if span is None or span[1] > len(rows):
+            if span is None or span[1] > len(owner.source_history):
                 raise ToolError("INVALID_REFERENCE", "当前分支没有此历史引用或区间")
             if span[1] - span[0] >= HISTORY_SPAN:
                 raise ToolError(
@@ -685,7 +692,7 @@ class AgentTools:
             # user's metadata switch applies to each, as to a single read.
             selected = [
                 self.read(row["text"], **({"ref": row["ref"], "role": row["role"]} if include else {}))
-                for row in rows[span[0] - 1 : span[1]]
+                for row in self.archive(span[0] - 1, span[1])
             ]
             if any(t["function"]["name"] in ("view_image", "generate_image") for t in owner.definitions):
                 sources = owner.source_history[span[0] - 1 : span[1]]
@@ -732,21 +739,11 @@ class AgentTools:
             state["plot"] = {"text": args.content, "revision": state.get("plot", {}).get("revision", 0) + 1}
             return {"saved_to_draft": True}
         if name == "search_notes":
-            rows = [
-                {
-                    **note_view(
-                        n,
-                        owner.source_history,
-                        pending_reply_id=owner.output_id if owner.story is None else None,
-                    ),
-                    "text": n["content"],
-                }
-                for n in state["notes"].values()
-                if n["status"] == "active"
-            ]
-            for row in rows:
-                row.pop("content")
-                row.pop("revision")
+            rows = note_search_rows(
+                state["notes"],
+                owner.source_history,
+                pending_reply_id=owner.output_id if owner.story is None else None,
+            )
             return self.search(
                 rows,
                 args.query,

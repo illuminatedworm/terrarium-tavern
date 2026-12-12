@@ -128,7 +128,7 @@ def compile_window(
         return wrap_lorebook(lore_text(entry, content, settings.lore_injection_title, expand))
 
     # Anchored records keep frozen content; an opted-in title comes from the current entry.
-    narrative_lore = {e["id"]: e for e in lore_entries(document, "narrative")}
+    narrative_lore = {e["id"]: e for e in lore_entries(document, "narrative", read_only=True)}
     if lore_replay is None:
         lore_replay = LoreReplay.for_branch(history, snapshot, trace)
     # Live turns already retained these anchors. Previews and maintenance use

@@ -127,7 +127,7 @@ class AdvisorStore:
         return dict(row)
 
     @staticmethod
-    def frozen_story(db, sid):
+    def frozen_story(db, sid, *, preview=False):
         row = db.execute(
             """SELECT id,revision,head,channel_origin,persona,persona_data,turn_preference,plot_enabled,
                 context_strategy,title,empty_window_id,model_selection,kemini,unicode_story,disabled_tools,
@@ -142,16 +142,21 @@ class AdvisorStore:
         empty_window = story.pop("empty_window_id")
         story["persona_data"] = json.loads(story["persona_data"])
         story["plot_enabled"] = bool(story["plot_enabled"])
-        story["messages"] = branch_history(db, sid, story["head"])
-        if story["messages"]:
-            snapshot = story["messages"][-1]["snapshot"]
-        else:
+        # A submitted consultation freezes every floor for possible history
+        # reads. The preview only compiles the window and checks older sources.
+        story["messages"] = branch_history(db, sid, story["head"], "preview" if preview else "full")
+        if not story["messages"]:
             snapshot = new_snapshot()
             snapshot["story"]["window"]["id"] = empty_window or sid
+        elif preview:
+            snapshot = json.loads(
+                db.execute("SELECT snapshot FROM messages WHERE id=?", (story["head"],)).fetchone()[0]
+            )
+        else:
+            snapshot = story["messages"][-1]["snapshot"]
         story["snapshot"] = snapshot
         read_story_state(snapshot)
-        # This transaction owns the read-only snapshot, including every past
-        # message's macro inputs. The library card may have changed meanwhile.
+        # Use the story's own baseline. The library card may have changed meanwhile.
         story["document"] = (snapshot.get("content") or {}).get("document") or json.loads(
             db.execute(
                 "SELECT json_extract(card_data,'$.document') FROM sessions WHERE id=?", (sid,)
@@ -243,12 +248,14 @@ class AdvisorStore:
                 result["progress"]["story"] = json.loads(frozen)
         return result
 
-    def event(self, rid, kind, payload):
-        with self.store.connection() as db:
-            db.execute(
-                "INSERT INTO advisor_events(run,kind,payload,created) VALUES (?,?,?,?)",
-                (rid, kind, dump(payload), time.time()),
-            )
+    def event(self, rid, kind, payload, *, db=None):
+        if db is None:
+            with self.store.connection() as connection:
+                return self.event(rid, kind, payload, db=connection)
+        db.execute(
+            "INSERT INTO advisor_events(run,kind,payload,created) VALUES (?,?,?,?)",
+            (rid, kind, dump(payload), time.time()),
+        )
 
     def events(self, rid, after=0, *, reader=False):
         columns = "*"

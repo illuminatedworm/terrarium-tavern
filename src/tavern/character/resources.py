@@ -2,6 +2,8 @@
 
 import json
 import re
+from collections.abc import Iterator
+from itertools import chain
 
 
 def references(card, manifest):
@@ -11,50 +13,92 @@ def references(card, manifest):
     return blobs, set(manifest.get("scripts", {}))
 
 
+def _stored_sources(db, table, value, root, where="", params=()) -> Iterator[dict]:
+    # All expressions are fixed below. A snapshot can contain three copies
+    # of the same large worldbook. Only transfer the ownership fields to Python.
+    paths = ",".join(
+        f"'{root}.{key}'" for key in ("id", "session_id", "original", "resources", "dependencies")
+    )
+    for row in db.execute(f"SELECT json_extract({value},{paths}) FROM {table} {where}", params):
+        identity, session, original, resources, dependencies = json.loads(row[0])
+        yield {
+            "id": identity,
+            "session_id": session,
+            "original": original,
+            "resources": resources or {},
+            "dependencies": dependencies or {"resources": {}, "scripts": {}},
+        }
+
+
+def _survivors(db) -> Iterator[dict]:
+    for row in db.execute("SELECT original,resources,id FROM cards"):
+        yield {**dict(row), "resources": json.loads(row["resources"])}
+    yield from _stored_sources(db, "sessions", "card_data", "$", "WHERE card_data IS NOT NULL")
+    for table, path in (
+        ("card_author_conversations", "$.cards"),
+        ("card_author_progress", "$.working.cards"),
+        ("card_author_progress", "$.base.cards"),
+    ):
+        yield from _stored_sources(
+            db, f"{table} c, json_each(c.payload,'{path}') item", "item.value", "$.source"
+        )
+    yield from _stored_sources(db, "card_edit_versions", "snapshot", "$.source", "WHERE snapshot IS NOT NULL")
+
+
+def draft_assets(db, wid: str, cards: list[dict], ref: str | None = None) -> tuple[set, set]:
+    """Collect every affected undo version before removing its database row."""
+    where = "WHERE workspace=? AND snapshot IS NOT NULL" + (" AND ref=?" if ref else "")
+    snapshots = _stored_sources(
+        db, "card_edit_versions", "snapshot", "$.source", where, (wid, ref) if ref else (wid,)
+    )
+    blobs, scripts = set(), set()
+    for source in chain((card["source"] for card in cards), snapshots):
+        current, keys = references(source, source.get("dependencies", {}))
+        blobs.update(current)
+        scripts.update(keys)
+    return blobs, scripts
+
+
 def prune_card_assets(store, card, manifest, extra_blobs=()):
     candidates, sources = references(card, manifest)
     candidates.update(extra_blobs)
     path = store.card_manifest_path(card)
     if path.is_file():
         path.unlink()
+    prune_assets(store, candidates, sources)
+
+
+def prune_assets(store, candidates: set, sources: set) -> None:
+    candidates.discard(None)
+    if not candidates and not sources:
+        return
     with store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        survivors = [dict(row) for row in db.execute("SELECT original,resources,id FROM cards")]
-        for survivor in survivors:
-            survivor["resources"] = json.loads(survivor["resources"])
-        survivors.extend(
-            json.loads(row[0])
-            for row in db.execute("SELECT card_data FROM sessions WHERE card_data IS NOT NULL")
-        )
-        for table in ("card_author_conversations", "card_author_progress"):
-            for row in db.execute(f"SELECT payload FROM {table}"):
-                value = json.loads(row[0])
-                survivors.extend(
-                    c.get("source", {}) for c in value.get("cards", value.get("working", {}).get("cards", []))
-                )
-        survivors.extend(
-            json.loads(row[0]).get("source", {})
-            for row in db.execute("SELECT snapshot FROM card_edit_versions WHERE snapshot IS NOT NULL")
-        )
-        retained, retained_sources = set(), set()
-        retained.update(row[0] for row in db.execute("SELECT blob FROM media_assets"))
-        for survivor in survivors:
-            current_manifest = (
-                store.card_manifest(survivor) if survivor.get("id") or survivor.get("session_id") else {}
-            )
-            for current in (current_manifest, survivor.get("dependencies", {})):
+        candidates.difference_update(row[0] for row in db.execute("SELECT blob FROM media_assets"))
+        checked = set()
+        for survivor in _survivors(db):
+            # The live manifest is shared by many drafts, while each snapshot
+            # owns an independent set of pinned dependencies.
+            manifests = [survivor.get("dependencies", {})]
+            key = (survivor.get("session_id"), survivor.get("id"))
+            if any(key) and key not in checked:
+                manifests.append(store.card_manifest(survivor))
+                checked.add(key)
+            for current in manifests:
                 blobs, scripts = references(survivor, current)
-                retained.update(blobs)
-                retained_sources.update(scripts)
+                candidates.difference_update(blobs)
+                sources.difference_update(scripts)
+            if not candidates and not sources:
+                return
         blob_root = (store.root / "blobs").resolve()
-        for digest in candidates - retained:
+        for digest in candidates:
             if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
                 continue
             blob = blob_root / digest
             if blob.resolve().parent == blob_root and blob.is_file():
                 blob.unlink()
         dependency_root = (store.root / "dependencies").resolve()
-        for digest in sources - retained_sources:
+        for digest in sources:
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 continue
             for name in (f"{digest}.js", f"{digest}-build.json"):

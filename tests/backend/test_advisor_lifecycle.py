@@ -1,5 +1,6 @@
 """Cross-channel isolation, snapshot conflicts, compaction and portable storage."""
 
+import asyncio
 import copy
 import json
 import time
@@ -105,7 +106,11 @@ async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path):
     request = ConsultationRequest(text="讨论", expected_revision=0, operation_id=uid())
     run = advisor.submit(session["id"], request)
     assert advisor.submit(session["id"], request)["id"] == run["id"]
-    await advisor.cancel(run["id"])
+    # The host stops producers directly before draining their SSE observers.
+    task = advisor.tasks[run["id"]]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert [event["kind"] for event in advisor.data.events(run["id"])] == ["cancelled"]
     assert advisor.data.run(run["id"])["resumable"]
     reopened = Store(tmp_path)
     reopened.recover()

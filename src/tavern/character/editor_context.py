@@ -369,9 +369,10 @@ class EditorContext:
 
     def rollover(self):
         self.owner.reads = {}
-        history = self.owner.edits.messages(self.owner.wid)
-        completed = [m for m in history if m["role"] == "assistant"][-2:]
-        keep_runs = {m["run"] for m in completed}
+        with self.owner.store.connection() as db:
+            history = self.owner.edits.messages(self.owner.wid, db, files=self.owner.files)
+            completed = [m["run"] for m in history if m["role"] == "assistant"][-2:]
+            keep_runs = self.owner.edits.exchange_runs(db, self.owner.wid, completed)
         kept = [m for m in history if m["run"] in keep_runs or m["ref"] in self.owner.current_refs]
         self.owner.working["state"]["history_floor"] = min((m["seq"] for m in kept), default=0)
         self.owner.working["state"]["window"] = self.owner.working["state"].get("window", 0) + 1
@@ -383,21 +384,24 @@ class EditorContext:
         self.epoch = fingerprint([self.epoch, self.owner.working["state"]["window"]])
         self.must_rollover = False
 
-    def saved(self):
+    def storage_payload(self) -> dict:
+        # Both writers synchronously serialize this view before the run can
+        # mutate it again. Copying the complete trace and read ledger first
+        # would double the work for every tool checkpoint.
         return {
             "version": 5,
-            "directory": copy.deepcopy(self.directory.state),
+            "directory": self.directory.state,
             "origin": self.origin,
             "policy": self.policy,
             "epoch": self.epoch,
-            "read_versions": copy.deepcopy(self.owner.reads),
+            "read_versions": self.owner.reads,
             "document": signature(self.owner.working),
-            "messages": copy.deepcopy(self.messages),
-            "frames": copy.deepcopy(self.frames),
+            "messages": self.messages,
+            "frames": self.frames,
             "seen": list(self.seen),
             "view": {
-                "forward": dict(self.view.forward),
-                "reverse": dict(self.view.reverse),
+                "forward": self.view.forward,
+                "reverse": self.view.reverse,
                 "reserved": sorted(self.view.reserved),
             },
         }

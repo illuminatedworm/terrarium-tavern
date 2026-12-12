@@ -207,7 +207,7 @@ async def test_media_intents_commit_with_review_and_keep_original_parameters(sto
     """Rejected drafts must not create paid work or overwrite the saved speaker table."""
     from tavern.media.config import SeedreamSettings
     from tavern.media.storage import config, jobs, retry, save_config
-    from tavern.storage.transfer import ExportSelection, export_package, read_package
+    from tavern.storage.transfer import ExportSelection, export_package, import_package, read_package
 
     store, session = story
     session = media_story(store, session, image_size="1536x1024")
@@ -306,10 +306,19 @@ async def test_media_intents_commit_with_review_and_keep_original_parameters(sto
         selection.speech.custom.standard.model = original_speech
         save_config(store, session["id"], store.session(session["id"])["revision"], selection)
         assert config(store, session["id"]).voices == {"艾琳": "marin"}
-        package, _ = read_package(
+        package, blobs = read_package(
             export_package(store, ExportSelection(settings=False, sessions=[session["id"]])), store
         )
         assert "media-fixture-key" not in json.dumps(package)
+        # Importing retry chains must preserve their parentage without dispatching
+        # any of the original story's queued (potentially billable) requests.
+        [sid] = import_package(store, package, blobs)["sessions"]
+        restored = jobs(store, sid, [store.session(sid)["head"]])
+        assert [job["request"] for job in restored] == [
+            job["request"] for job in jobs(store, session["id"], [current["head"]])
+        ]
+        assert restored[-1]["previous"] == restored[0]["id"] != tasks[0]["id"]
+        assert {job["status"] for job in restored} == {"failed", "interrupted"}
     finally:
         await service.close()
 
@@ -827,6 +836,8 @@ async def test_media_recovery_and_manual_operations_do_not_duplicate_paid_work(s
         await execute(redo["id"])
         assert storage.job(store, session["id"], redo["id"])["status"] == "failed"
         assert storage.job(store, session["id"], identity)["output"] == original["output"]
+        page = storage.jobs(store, session["id"], [session["head"]])
+        assert [job["output"] for job in page] == [original["output"], None]
         assert len(calls) == 2
     finally:
         await worker.close()
@@ -1459,6 +1470,37 @@ async def test_novel_web_only_uses_shared_tools_and_holds_report_while_disabled(
         await service.close()
 
 
+async def test_novel_unstarted_cancel_and_provider_timeout_preserve_remaining_budget(story):
+    from tavern.novel.service import NovelService
+
+    store, session = story
+    research = NovelService(store)
+    sid = session["id"]
+    research.data.configure(sid, 0, enabled=True, web_enabled=True, web_guidance="查公开目录")
+    config = research.snapshot_config(sid)
+    job, _ = research.data.create(sid, "first", 1, "", "查证标题", "", config)
+    responses = iter([TimeoutError("provider timeout"), "已查证标题。"])
+    research.provider_factory = lambda cfg: Model(next(responses))
+    try:
+        research.launch(job)
+        queued = research.tasks[job]
+        queued.cancel()
+        await asyncio.gather(queued, return_exceptions=True)
+        paused = research.data.job(job)
+        assert (paused["status"], paused["requests"]) == ("paused", 0)
+        research.launch(job)
+        await research.tasks[job]
+        failed = research.data.job(job)
+        assert failed["status"] == "failed" and failed["error"] == "provider timeout"
+        assert failed["requests"] == 1 and failed["elapsed"] < config["timeout_seconds"]
+        research.launch(job)
+        await research.tasks[job]
+        completed = research.data.job(job)
+        assert (completed["status"], completed["requests"]) == ("completed", 2)
+    finally:
+        await research.close()
+
+
 async def test_novel_web_revocation_cancels_inflight_tool_and_keeps_frozen_sources(story, monkeypatch):
     """Revoking the web permission must stop in-flight usage and fence off stale saves."""
     from tavern.novel.source import import_file
@@ -1690,7 +1732,7 @@ def test_novel_character_ranges_preserve_long_lines_and_unicode(tmp_path):
     from tavern.storage.store import uid
 
     source_id = uid()
-    text = "序章\r\n" + "甲" * 65527 + "跨界证据🦉" + "乙" * 9000 + "\n# 第二章\n尾部"
+    text = "序章\r\n" + "甲" * 65528 + "跨界证据🦉" + "乙" * 65539 + "\n# 第二章\n尾部"
     source = {
         "id": source_id,
         **import_file(tmp_path, source_id, io.BytesIO(text.encode("utf-8-sig")), "小说.txt"),
@@ -1705,6 +1747,8 @@ def test_novel_character_ranges_preserve_long_lines_and_unicode(tmp_path):
     # Bounded counting must stop at end and still report every hit inside the range.
     bounded = book.search("乙", offset, 1, offset + 20)
     assert (bounded["total_matches"], bounded["has_more"], bounded["next_start"]) == (15, True, offset + 6)
+    assert bounded["matches"][0]["excerpt"] == text[offset : offset + 20]
+    assert book.search("乙乙", offset + 5, 1)["total_matches"] == 65539 // 2
     assert [h["title"] for h in book.outline(0, 50)["headings"]] == ["序章", "# 第二章"]
     assert book.read(len(text), 20)["text"] == ""
     with pytest.raises(ValueError, match="超出参考文件范围"):

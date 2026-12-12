@@ -1,9 +1,7 @@
 """Media travels with personal data, never with credentials or automatic paid replays."""
 
 import copy
-import io
 import json
-import wave
 from typing import Literal
 
 from pydantic import Field
@@ -18,6 +16,7 @@ from tavern.media.config import (
     validate_voice,
 )
 from tavern.media.routing import ModelKey, StoryMediaSettings
+from tavern.media.transport import wav_result
 
 
 class AssetRecord(StrictModel):
@@ -100,7 +99,8 @@ def validate_bundle(bundle, messages, blobs, identity):
             and item.mime != "audio/wav"
         ):
             raise ValueError("媒体文件类型不一致")
-        if item.blob not in checked:
+        # A shared blob must agree with every record's declared format.
+        if (item.blob, item.mime) not in checked:
             if item.kind == "image":
                 if item.size > 32 * 1024 * 1024:
                     raise ValueError("图片超过 32 MiB")
@@ -109,13 +109,9 @@ def validate_bundle(bundle, messages, blobs, identity):
                     blobs[item.blob],
                 )
             else:
-                try:
-                    with wave.open(io.BytesIO(blobs[item.blob]), "rb") as audio:
-                        if audio.getcomptype() != "NONE":
-                            raise ValueError("不支持此 WAV 编码")
-                except (wave.Error, EOFError):
-                    raise ValueError("语音文件损坏") from None
-            checked.add(item.blob)
+                # Opening the WAV header alone accepts empty or truncated audio.
+                wav_result(blobs[item.blob])
+            checked.add((item.blob, item.mime))
     jobs, positions = {}, set()
     for raw in media["jobs"]:
         item = JobRecord.model_validate(raw)

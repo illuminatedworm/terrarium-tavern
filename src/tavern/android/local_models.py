@@ -144,6 +144,11 @@ class AndroidLocalModelManager(LocalModelManager):
         return self.devices
 
     async def _device(self, key):
+        if key == "cpu":
+            # CPU availability is known before the optional accelerator probe.
+            # Another warmup may be holding device_lock while waiting for a driver.
+            await self.initialize()
+            return self.devices[key]
         async with self.device_lock:
             await self.probed_devices()
             if not self.devices[key]["available"] and self.devices[key]["retry"]:

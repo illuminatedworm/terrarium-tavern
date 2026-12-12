@@ -143,9 +143,15 @@ class AdvisorService:
         with self.store.connection() as db:
             db.execute("BEGIN")
             document = self.store.settings_document(db=db)
-            story = self.data.frozen_story(db, sid)
+            story = self.data.frozen_story(db, sid, preview=True)
             state = self.data.state(db, sid)
             exchanges = self.data.exchanges(db, sid)
+            references = set(state["context"].get("sources", {}))
+            for exchange in exchanges:
+                references.update(exchange["story_sources"])
+            # Recompute only evidence consulted by previous answers or the
+            # summary, from this same read snapshot. No preview is persisted.
+            sources = self.data.branch_sources(db, sid, story["head"], references)
             novel_access = self.novel.advisor_access(db, sid)
             cfg, config = runtime_config(self.store, story, state["options"], document=document)
             story["advisor_window"] = freeze_window(self.store, db, story, document, cfg)
@@ -159,6 +165,7 @@ class AdvisorService:
             state["context"],
             [],
             web.definitions(definitions(novel=bool(novel_access))),
+            current_sources=prepare_history(story, exchanges, precomputed=sources),
             stats_only=stats_only,
         )
         result["image_share"] = image_share
@@ -221,12 +228,29 @@ class AdvisorService:
     def accept(self, sid, request):
         # Compile against one read snapshot. Large committed histories must not
         # hold SQLite's writer lock while narrative generation saves progress.
-        operation = "SELECT id FROM advisor_runs WHERE session=? AND operation=?"
+        def prior_operation(db):
+            row = db.execute(
+                "SELECT id FROM advisor_runs WHERE session=? AND operation=?", (sid, request.operation_id)
+            ).fetchone()
+            if row is None:
+                return None
+            prior = self.data.run(row[0], db=db)
+            saved = prior["request"]
+            fields = ("expected_revision", "resume_run_id")
+            if not request.resume_run_id:
+                fields += ("text", "compact", "image_authorization")
+            # Resumes require blank text and inherit the old question, compact
+            # mode and image grant. Those stored values are not retry inputs.
+            if (request.resume_run_id and request.text.strip()) or any(
+                saved.get(key) != getattr(request, key) for key in fields
+            ):
+                raise Conflict("相同 operation_id 不能用于不同咨询请求")
+            return prior
+
         with self.store.connection() as db:
             db.execute("BEGIN")
-            prior = db.execute(operation, (sid, request.operation_id)).fetchone()
-            if prior:
-                return self.data.run(prior[0], db=db), None
+            if prior := prior_operation(db):
+                return prior, None
             session = self.data.story_head(db, sid)
             state = self.data.state(db, sid)
             document = self.store.settings_document(db=db)
@@ -268,7 +292,7 @@ class AdvisorService:
                 progress["story"] if progress and "model_selection" in progress["story"] else session
             )
             cfg, config = runtime_config(self.store, frozen_selection, state["options"], document=document)
-            if not self.provider_factory:
+            if not self.provider_factory and not (progress or {}).get("model_completed"):
                 require_model_connection(cfg)
             # The composer can switch providers without a story revision. Keep
             # the actual recipient on the small run record for live and resumed UI.
@@ -318,9 +342,8 @@ class AdvisorService:
             encoded_progress, encoded_story = dump(mutable), dump(progress["story"])
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            prior = db.execute(operation, (sid, request.operation_id)).fetchone()
-            if prior:
-                return self.data.run(prior[0], db=db), None
+            if prior := prior_operation(db):
+                return prior, None
             self.data.ensure(db, sid, request.expected_revision)
             live = db.execute(
                 "SELECT id,status FROM advisor_runs WHERE session=? AND "
@@ -356,9 +379,18 @@ class AdvisorService:
     def start(self, accepted):
         result, owner = accepted
         if owner is not None:
+            rid = owner.rid
+
+            def completed(task):
+                self.tasks.pop(rid, None)
+                if task.cancelled():
+                    # Host shutdown can cancel the producer before run() starts.
+                    # SSE must see a terminal event before the host drains clients.
+                    self.fail(rid, "cancelled", "已停止，可继续或丢弃本次咨询")
+
             task = asyncio.create_task(self.run(owner))
-            self.tasks[owner.rid] = task
-            task.add_done_callback(lambda done: self.tasks.pop(owner.rid, None))
+            self.tasks[rid] = task
+            task.add_done_callback(completed)
         return result
 
     async def run(self, owner):
@@ -371,6 +403,13 @@ class AdvisorService:
                     "UPDATE advisor_runs SET status='running' WHERE id=? AND status='queued'", (owner.rid,)
                 ).rowcount:
                     return
+            if owner.model_completed:
+                # A stopped terminal batch or failed commit needs only its
+                # unpaired tool results and local writes, never another reply.
+                owner.event("started", {})
+                await owner.execute_pending()
+                owner.finish()
+                return
             provider = self.provider_factory() if self.provider_factory else await make_provider(owner.cfg)
             await owner.run(provider)
         except asyncio.CancelledError:
@@ -383,16 +422,21 @@ class AdvisorService:
 
     def fail(self, rid, status, message):
         with self.store.connection() as db:
-            db.execute("UPDATE advisor_runs SET status=?,error=? WHERE id=?", (status, message, rid))
-        self.data.event(rid, status, {"message": message})
+            # A late cancellation during provider.close() cannot undo a commit.
+            changed = db.execute(
+                "UPDATE advisor_runs SET status=?,error=? WHERE id=? AND status IN ('queued','running')",
+                (status, message, rid),
+            )
+            if changed.rowcount:
+                self.data.event(rid, status, {"message": message}, db=db)
 
     async def cancel(self, rid):
-        self.data.run_status(rid)
         task = self.tasks.get(rid)
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if self.data.run_status(rid) in ("queued", "running"):
+        else:
+            # accept() runs in a request worker, before start() registers the task.
             self.fail(rid, "cancelled", "已停止，可继续或丢弃本次咨询")
         return self.data.run(rid)
 
@@ -516,6 +560,12 @@ class AdvisorRun:
             story_messages=self.story_messages,
         )
 
+    def report_context(self, compiled):
+        self.event(
+            "context_stats",
+            {key: compiled[key] for key in ("context_usage", "context_limit", "story_position", "opaque")},
+        )
+
     def web_fallback(self, provider):
         self.definitions = self.web_session.definitions(self.base_definitions)
         self.request_slot()
@@ -557,24 +607,24 @@ class AdvisorRun:
         # was rejected. Reconsider that new evidence without repeating a
         # successful compaction or re-running any of its pending tools.
         if self.context_prepared and not (usage["overflow"] and not usage["pending"]):
-            return
+            return compiled
         force = self.request.get("compact", False)
         if not force and (
             not self.config.auto_compact or not exceeds(compiled["context_usage"], self.cfg.context_tokens)
         ):
             self.context_prepared = True
-            return
+            return compiled
         old = self.exchanges[: -self.config.keep_recent]
         if not old:
             self.event("context_warning", {"message": "没有可整理的旧咨询，选中的资料将完整发送。"})
             self.context_prepared = True
-            return
+            return compiled
         self.event("compacting", {"message": "正在整理旧咨询；故事记忆保持不变。"})
         through = self.context.get("through", 0) if compiled["context_valid"] else 0
         old = [e for e in old if e["seq"] > through]
         if not old:
             self.context_prepared = True
-            return
+            return compiled
         # Process whole exchanges in bounded groups. No individual source block
         # or tool result is clipped to fit a budget.
         summary = self.context.get("summary", "") if compiled["context_valid"] else ""
@@ -797,7 +847,12 @@ class AdvisorRun:
                 "UPDATE advisor_runs SET status='completed',response=?,progress=NULL,frozen_story=NULL WHERE id=?",
                 (response, self.rid),
             )
-        self.event("completed", {"preference_updated": self.preference is not None, "response": response})
+            self.data.event(
+                self.rid,
+                "completed",
+                {"preference_updated": self.preference is not None, "response": response},
+                db=db,
+            )
 
     async def run(self, provider):
         configure_operation(provider, self.request_context, self.event, "advisor")
@@ -806,7 +861,7 @@ class AdvisorRun:
         previous_purpose = getattr(provider, "operation_purpose", "advisor")
         provider.operation_purpose = "advisor_maintenance"
         try:
-            await self.prepare_context(provider)
+            compiled = await self.prepare_context(provider)
         finally:
             provider.operation_purpose = previous_purpose
         if self.request.get("compact"):
@@ -817,23 +872,16 @@ class AdvisorRun:
                 compact_only=True,
             )
             return
-        await self.execute_pending()
-        if self.model_completed:
-            return self.finish()
-        for _ in range(max(0, self.config.max_steps - self.calls)):
+        if self.pending:
+            await self.execute_pending()
+            compiled = None
+        # Without a compaction or pending tools the initial projection is
+        # already the request. Each later projection serves both stats and
+        # the next call, with no await between compilation and reuse.
+        if compiled is None:
             compiled = self.compiled()
-            self.event(
-                "context_stats",
-                {
-                    k: compiled[k]
-                    for k in (
-                        "context_usage",
-                        "context_limit",
-                        "story_position",
-                        "opaque",
-                    )
-                },
-            )
+        self.report_context(compiled)
+        for _ in range(max(0, self.config.max_steps - self.calls)):
             if exceeds(compiled["context_usage"], self.cfg.context_tokens):
                 self.event(
                     "context_warning",
@@ -888,23 +936,14 @@ class AdvisorRun:
                 raise ValueError("模型未返回完整回答，本次进度保留")
             self.trace.append(assistant)
             self.model_completed = ended
+            self.pending = assistant if calls else None
+            # Preserve complete text-only answers too. If the commit fails,
+            # an explicit resume can retry locally without paying for a rewrite.
+            self.save()
             if calls:
-                self.pending = assistant
-                self.save()
                 await self.execute_pending()
-            updated = self.compiled()
-            self.event(
-                "context_stats",
-                {
-                    key: updated[key]
-                    for key in (
-                        "context_usage",
-                        "context_limit",
-                        "story_position",
-                        "opaque",
-                    )
-                },
-            )
+            compiled = self.compiled()
+            self.report_context(compiled)
             if ended:
                 return self.finish()
         raise ValueError("本次调用额度已用完，可继续咨询；待保存偏好尚未生效")

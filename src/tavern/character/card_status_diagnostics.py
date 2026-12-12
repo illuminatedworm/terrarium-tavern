@@ -2,7 +2,8 @@
 
 import re
 
-from tavern.character.cards import is_initvar, lore_entries, normalize, variable_rule_entries
+from tavern.character.cards import card_view, is_initvar
+from tavern.character.lore_purpose import MVU_RULES, lore_purpose
 
 MACRO = re.compile(r"\{\{\s*get(?:global)?var::([^{}]+)}}", re.I)
 HTML = re.compile(r"<(?:details|div|span|table|section|style|script|html|status)\b", re.I)
@@ -20,7 +21,9 @@ OUTPUT = re.compile(
 NEGATION = re.compile(
     r"不要|不得|禁止|无需|不必|不能|不再|避免|移除|删除|do\s+not|don't|never|without|no\s+need", re.I
 )
-TABLE = re.compile(r"^\s*\|?.*\|.*\n\s*\|?\s*:?-{3,}", re.M)
+# Split on the first pipe. Trying every possible pipe as the delimiter
+# makes a long single-line table or script quadratic to rule out.
+TABLE = re.compile(r"^[^|\n]*\|.*\n\s*(?:\|\s*)?:?-{3,}", re.M)
 BINDING = re.compile(r"\b(?:getMvuData|getAllVariables)\s*\(|StatusPlaceHolder", re.I)
 INIT = re.compile(r"<initvar\b", re.I)
 
@@ -34,9 +37,8 @@ def repeats_display(text):
     )
 
 
-def status_display_warnings(document):
-    data = normalize(document)
-    entries = lore_entries(document)
+def status_display_warnings(document, entries):
+    data = card_view(document)
     openings = [data.get("first_mes", ""), *data.get("alternate_greetings", [])]
     fields = [
         (key, data.get(key, ""), None)
@@ -62,27 +64,31 @@ def status_display_warnings(document):
     )
     base_init = any(is_initvar(e) for e in entries if e.get("content", "").strip())
     initialized = [base_init or bool(INIT.search(text)) for text in openings]
-    rules = any(e.get("content", "").strip() for e in variable_rule_entries(document))
+    rules = any(
+        lore_purpose(e) == MVU_RULES and (e["enabled"] or is_initvar(e)) and e["content"].strip()
+        for e in entries
+    )
     warnings, candidates = [], []
     for location, text, opening in fields:
         macros = MACRO.findall(text)
         markup = bool(HTML.search(text) or TABLE.search(text))
         formatted = markup or bool(STATUS.search(text))
         repeated = formatted and repeats_display(text)
-        # Ignore styling and script source when looking for visible sample values.
-        visible = re.sub(r"<(style|script)\b[^>]*>[\s\S]*?</\1\s*>", " ", text, flags=re.I)
-        visible = re.sub(r"<[^>]*>", " ", visible)
-        static_panel = (
-            (opening is not None or location == "mes_example")
-            and markup
-            and (
-                STATUS.search(visible)
-                or re.search(r"<status\b", text, re.I)
-                or len(set(m.upper() for m in METRICS.findall(visible))) >= 2
+        static_panel = False
+        if markup and (opening is not None or location == "mes_example"):
+            # Only opening examples can trigger this check. Avoid scanning
+            # every worldbook body again to strip scripts and markup.
+            visible = re.sub(r"<(style|script)\b[^>]*>[\s\S]*?</\1\s*>", " ", text, flags=re.I)
+            visible = re.sub(r"<[^>]*>", " ", visible)
+            static_panel = (
+                (
+                    STATUS.search(visible)
+                    or re.search(r"<status\b", text, re.I)
+                    or len(set(m.upper() for m in METRICS.findall(visible))) >= 2
+                )
+                and not BINDING.search(text)
+                and not any(p.strip().startswith("stat_data.") for p in macros)
             )
-            and not BINDING.search(text)
-            and not any(p.strip().startswith("stat_data.") for p in macros)
-        )
         if repeated:
             warnings.append(
                 f"{location}：可能要求模型逐轮生成格式化状态栏或界面；请读取全文，分离叙事、变量更新与展示（references/status-display.md）"

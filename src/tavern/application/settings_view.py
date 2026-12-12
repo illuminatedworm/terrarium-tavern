@@ -1,5 +1,6 @@
 """Public settings documents and revision-relative field updates for local clients."""
 
+import os
 from functools import cache
 from sqlite3 import Connection
 from typing import Literal
@@ -75,7 +76,7 @@ def page_catalog():
         ("memory", "工具与记忆", ["tools"]),
         ("media", "配音与生图", ["media"]),
         ("prompts", "提示词", [p["path"] for p in prompts if p["scope"] == "story"]),
-        ("novel", "资料调查", ["novel_research", "model.message_adapter"]),
+        ("novel", "资料调查", ["novel_research", "model.message_adapter", "official_model.message_adapter"]),
     ]:
         result.append({"id": f"story.{key}", "scope": "story", "key": key, "label": label, "paths": paths})
     for key, label, paths in [
@@ -113,6 +114,11 @@ def public_scope(doc: SettingsDocument, scope: Scope, fields: set[str] | None = 
             result["web"] = public_web(doc.shared.web)
         for provider in result.get("providers", ()):
             provider["has_api_key"] = bool(provider.pop("api_key"))
+            provider["uses_env_api_key"] = (
+                provider["auth_mode"] == "api_key"
+                and not provider["has_api_key"]
+                and bool(os.environ.get("TAVERN_API_KEY"))
+            )
     return result
 
 

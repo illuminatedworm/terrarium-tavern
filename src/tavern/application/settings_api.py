@@ -3,6 +3,8 @@
 import time
 import uuid
 from copy import deepcopy
+from functools import wraps
+from threading import Lock
 from uuid import UUID
 
 from fastapi import Query
@@ -105,8 +107,27 @@ def same_probe_config(before: ModelProfile, after: ModelProfile) -> bool:
     )
 
 
+def probe_target(profile: ModelProfile | None, providers) -> tuple | None:
+    """The connection that a saved capability result describes."""
+    if profile is None or not profile.provider_id:
+        return None
+    provider = next(p for p in providers if p.id == profile.provider_id)
+    return (
+        profile.provider_id,
+        profile.model,
+        profile.api_mode,
+        profile.api_path,
+        provider.base_url,
+        provider.api_key,
+        provider.auth_mode,
+        provider.chatgpt_account_id,
+    )
+
+
 def invalidate_capabilities(old, new):
-    providers_changed = old.shared.providers != new.shared.providers
+    def changed(before, after):
+        return probe_target(before, old.shared.providers) != probe_target(after, new.shared.providers)
+
     for previous, updated in (
         (old.story.novel_research, new.story.novel_research),
         (old.shared.advisor, new.shared.advisor),
@@ -114,34 +135,32 @@ def invalidate_capabilities(old, new):
         for key in ("model", "official_model"):
             before, after = getattr(previous, key), getattr(updated, key)
             if after is not None and (
-                providers_changed or before is None or not same_probe_config(before, after)
+                before is None or changed(before, after) or not same_probe_config(before, after)
             ):
                 after.capability, after.capability_key = "unknown", ""
     for scope, key, after in new.profiles():
         before = getattr(getattr(old, scope), key)
-        if before is None or not before.provider_id or not after.provider_id:
+        if not after.provider_id or changed(before, after):
             after.capability, after.capability_key = "unknown", ""
+
+
+def merge_providers(providers, previous):
+    """Apply the same connection and secret rules to list and dotted field edits."""
+    if not isinstance(providers, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("id"), str) for item in providers
+    ):
+        raise ValueError("提供商设置须为含有标识的对象列表")
+    existing = {item.id: item for item in previous}
+    for item in providers:
+        item.pop("has_api_key", None)
+        item.pop("uses_env_api_key", None)
+        old = existing.get(item["id"])
+        if old is None:
             continue
-        old_provider = next(p for p in old.shared.providers if p.id == before.provider_id)
-        provider = next(p for p in new.shared.providers if p.id == after.provider_id)
-        if (
-            before.model,
-            before.provider_id,
-            old_provider.base_url,
-            before.api_mode,
-            before.api_path,
-            old_provider.auth_mode,
-            old_provider.chatgpt_account_id,
-        ) != (
-            after.model,
-            after.provider_id,
-            provider.base_url,
-            after.api_mode,
-            after.api_path,
-            provider.auth_mode,
-            provider.chatgpt_account_id,
-        ):
-            after.capability, after.capability_key = "unknown", ""
+        if item.get("auth_mode", "api_key") != old.auth_mode:
+            raise ValueError("提供商的连接方式创建后不可修改，请新建连接")
+        if item.get("api_key", "") == "":
+            item["api_key"] = old.api_key
 
 
 def save_changes(store, db, old: SettingsDocument, raw: dict) -> SettingsDocument:
@@ -158,6 +177,17 @@ def save_changes(store, db, old: SettingsDocument, raw: dict) -> SettingsDocumen
 def register_settings_routes(app, store):
     snapshots = {}
     pages = {page["id"]: page for page in page_catalog()}
+    editor_lock = Lock()
+
+    def serialized_edit(action):
+        # SQLite writes and undo baselines used to be serialized by blocking
+        # the SSE loop. Preserve their order even when two windows save at once.
+        @wraps(action)
+        def run(*args, **kwargs):
+            with editor_lock:
+                return action(*args, **kwargs)
+
+        return run
 
     def prune():
         for key in list(snapshots):
@@ -172,28 +202,29 @@ def register_settings_routes(app, store):
         return snapshots[token]
 
     @app.get("/api/debug/failed-requests")
-    async def failed_requests(offset: int = Query(default=0, ge=0)):
+    def failed_requests(offset: int = Query(default=0, ge=0)):
         from tavern.storage.request_debug import BODY_LIMIT, MAX_RECORDS, RequestDebugLog
 
-        log = RequestDebugLog(store.root, store.settings())
+        log = RequestDebugLog(store.root, store.settings_document().shared)
+        items, total = log.page(offset)
         return {
-            "items": log.records(offset),
-            "total": len(log.entries()),
+            "items": items,
+            "total": total,
             "body_limit_bytes": BODY_LIMIT,
             "display_limit": MAX_RECORDS,
         }
 
     @app.delete("/api/debug/failed-requests")
-    async def clear_failed_requests():
+    def clear_failed_requests():
         from tavern.storage.maintenance import clear_request_debug
 
         return clear_request_debug(store)
 
     @app.get("/api/debug/failed-requests/{identity}")
-    async def download_failed_request(identity: UUID):
+    def download_failed_request(identity: UUID):
         from tavern.storage.request_debug import RequestDebugLog
 
-        path = RequestDebugLog(store.root, store.settings()).path(identity.hex)
+        path = RequestDebugLog(store.root, store.settings_document().shared).path(identity.hex)
         if not path.is_file():
             raise NotFound("失败请求记录不存在或已清理")
         return FileResponse(
@@ -211,7 +242,8 @@ def register_settings_routes(app, store):
         return public_settings(store.settings_document())
 
     @app.post("/api/settings/edit-sessions")
-    async def open_editor(payload: SettingsRead | None = None):
+    @serialized_edit
+    def open_editor(payload: SettingsRead | None = None):
         prune()
         if len(snapshots) >= 64:
             raise Conflict("设置编辑窗口过多，请先关闭其他窗口")
@@ -225,7 +257,8 @@ def register_settings_routes(app, store):
         return {"id": token, "settings": settings_view(doc, payload.known_revisions if payload else None)}
 
     @app.delete("/api/settings/edit-sessions/{token}")
-    async def close_editor(token: str):
+    @serialized_edit
+    def close_editor(token: str):
         snapshots.pop(token, None)
         return {"ok": True}
 
@@ -253,7 +286,8 @@ def register_settings_routes(app, store):
         }
 
     @app.patch("/api/settings/{scope}")
-    async def patch(scope: Scope, payload: SettingsPatch):
+    @serialized_edit
+    def patch(scope: Scope, payload: SettingsPatch):
         editor = snapshot(payload.edit_session) if payload.edit_session else None
         with store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -270,18 +304,13 @@ def register_settings_routes(app, store):
                     original = get_path(raw[scope], path)
                 except (IndexError, KeyError, TypeError, ValueError):
                     raise ValueError("未知设置字段") from None
-                if path == "providers" and scope == "shared":
-                    existing = {p["id"]: p for p in original}
-                    value = deepcopy(value)
-                    for provider in value:
-                        provider.pop("has_api_key", None)
-                        previous = existing.get(provider.get("id"))
-                        if previous and provider.get("auth_mode", "api_key") != previous.get(
-                            "auth_mode", "api_key"
-                        ):
-                            raise ValueError("供应商渠道创建后不可修改；请在另一渠道新建连接")
-                        if not provider.get("api_key"):
-                            provider["api_key"] = existing.get(provider.get("id"), {}).get("api_key", "")
+                if (
+                    scope == "shared"
+                    and path.startswith("providers.")
+                    and path.endswith(".id")
+                    and value != original
+                ):
+                    raise ValueError("不能单独改写提供商标识，请新建连接")
                 if scope == "shared" and isinstance(value, dict):
                     from tavern.web.config import merge_web_secrets
 
@@ -293,6 +322,8 @@ def register_settings_routes(app, store):
                 if isinstance(value, dict):
                     # Parent profile writes cannot forge server-owned capability fields either.
                     def protect(v, o):
+                        if not isinstance(o, dict):
+                            o = {}
                         for k, child in v.items():
                             if k in {"capability", "capability_key"} and child != o.get(
                                 k, "unknown" if k == "capability" else ""
@@ -301,15 +332,18 @@ def register_settings_routes(app, store):
                             if isinstance(child, dict):
                                 protect(child, o.get(k, {}))
 
-                    protect(value, original if isinstance(original, dict) else {})
+                    protect(value, original)
                 put_path(raw[scope], path, value)
+            if scope == "shared" and any(path.split(".", 1)[0] == "providers" for path in payload.changes):
+                merge_providers(raw[scope]["providers"], old.shared.providers)
             new = save_changes(store, db, old, raw)
         if editor:
             remember_edits(editor, scope, payload.changes, new)
         return settings_view(new, payload.known_revisions, old)
 
     @app.post("/api/settings/edit-sessions/{token}/undo")
-    async def undo(token: str, payload: UndoRequest):
+    @serialized_edit
+    def undo(token: str, payload: UndoRequest):
         editor = snapshot(token)
         if payload.page not in pages:
             raise ValueError("未知设置页")
@@ -323,11 +357,22 @@ def register_settings_routes(app, store):
             raw = old.model_dump()
             latest = editor["baseline"][scope] | editor["latest"][scope]
             for path in page["paths"]:
+                baseline = editor["baseline"][scope]
+                if path == "official_model.message_adapter":
+                    # The model page owns creating/removing the profile. Undo
+                    # on the investigation page must only restore the mapping.
+                    if (raw[scope]["official_model"] is None) != (latest["official_model"] is None):
+                        raise Conflict("官方渠道配置已改变，未执行撤回")
+                    if raw[scope]["official_model"] is None:
+                        continue
+                    if baseline["official_model"] is None:
+                        # blankChannelProfile copies the standard profile on creation.
+                        baseline = {**baseline, "official_model": baseline["model"]}
                 current = get_path(raw[scope], path)
                 expected = get_path(latest, path)
                 if not same_json(current, expected) and not same_json(editable(current), editable(expected)):
                     raise Conflict("本页设置已被其他操作修改，未执行撤回")
-                replacement = get_path(editor["baseline"][scope], path)
+                replacement = get_path(baseline, path)
                 if current is not None and isinstance(replacement, dict) and "capability" in replacement:
                     replacement = {
                         **replacement,
@@ -341,79 +386,28 @@ def register_settings_routes(app, store):
 
 
 def save_probe(store, role, result, captured):
-    if role == "novel_research":
-        with store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            doc = SettingsDocument.model_validate_json(
-                db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0]
-            )
-            key = "official_model" if captured._settings_channel == "chatgpt" else "model"
-            profile = getattr(doc.story.novel_research, key)
-            before = captured.novel_research
-            provider = next(
-                (p for p in doc.shared.providers if profile and p.id == profile.provider_id), None
-            )
-            old_provider = next(
-                (p for p in captured.providers if before and p.id == before.provider_id), None
-            )
-            if (
-                profile is None
-                or before is None
-                or provider != old_provider
-                or not same_probe_config(before, profile)
-            ):
-                raise Conflict("检查期间资料调查模型连接已改变，请重新检查")
-            profile.capability, profile.capability_key = result.capability, result.capability_key
-            doc.revisions["story"] += 1
-            db.execute("UPDATE meta SET value=? WHERE key='settings'", (doc.model_dump_json(),))
-        return
-    if role == "advisor":
-        with store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            doc = SettingsDocument.model_validate_json(
-                db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0]
-            )
-            key = "official_model" if captured._settings_channel == "chatgpt" else "model"
-            profile = getattr(doc.shared.advisor, key)
-            current = doc.runtime(captured._settings_channel)
-            current.advisor = profile
-            from tavern.scripting.request_context import response_origin
-
-            if profile is None or response_origin(current.for_role("advisor")) != response_origin(
-                captured.for_role("advisor")
-            ):
-                raise Conflict("检查期间参谋 agent 模型连接已改变，请重新检查")
-            profile.capability, profile.capability_key = result.capability, result.capability_key
-            doc.revisions["shared"] += 1
-            db.execute("UPDATE meta SET value=? WHERE key='settings'", (doc.model_dump_json(),))
-        return
-    scope = "shared" if role == "card_author" else "story"
+    scope = "shared" if role in ("card_author", "advisor") else "story"
+    channel = captured._settings_channel
     with store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        doc = SettingsDocument.model_validate_json(
-            db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0]
-        )
-        channel = captured._settings_channel
-        key = profile_key(role, channel)
-        current = doc.runtime(channel).for_role(role)
-        before = captured.for_role(role)
+        doc = store.settings_document(db=db)
+        owner = getattr(doc, scope)
+        if role in ("advisor", "novel_research"):
+            owner = getattr(owner, role)
+            key = "official_model" if channel == "chatgpt" else "model"
+        else:
+            key = profile_key(role, channel)
+        profile, before = getattr(owner, key), getattr(captured, role)
         if (
-            current.model,
-            current.base_url,
-            current.api_mode,
-            current.api_key,
-            current.auth_mode,
-            current.chatgpt_account_id,
-        ) != (
-            before.model,
-            before.base_url,
-            before.api_mode,
-            before.api_key,
-            before.auth_mode,
-            before.chatgpt_account_id,
+            profile is None
+            or probe_target(profile, doc.shared.providers) != probe_target(before, captured.providers)
+            or (role in ("advisor", "novel_research") and not same_probe_config(before, profile))
         ):
             raise Conflict("检查期间模型连接已改变，请重新检查")
-        profile = getattr(getattr(doc, scope), key)
+        # A SettingsDocument alone has no active login. Verify the same live
+        # grant used for the request, including a logout or reauthorization.
+        if result.auth_mode == "chatgpt_subscription":
+            store.chatgpt.require_account(result.chatgpt_account_id, result._auth_generation)
         profile.capability, profile.capability_key = result.capability, result.capability_key
         doc.revisions[scope] += 1
         db.execute("UPDATE meta SET value=? WHERE key='settings'", (doc.model_dump_json(),))

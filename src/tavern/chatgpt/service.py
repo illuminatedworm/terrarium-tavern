@@ -129,6 +129,22 @@ class ChatGPTAccounts:
             raise ChatGPTError("SIWC 已登录，请授权使用订阅额度", code="plan_permission_required")
         return account
 
+    async def check_stream(
+        self, account_id: str, generation: str, previous: tuple[int, int, int, int] | None
+    ) -> tuple[int, int, int, int]:
+        """Watch this request's grant without unlocking the vault for every text delta."""
+        try:
+            stat = self.vault.path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            raise ChatGPTError("请连接此安装中的 ChatGPT 账号", code="account_missing") from None
+        # Vault writes use atomic replacement, including writes by another
+        # process. Sample *before* checking so a concurrent replacement forces
+        # another check. The first event and final response always revalidate.
+        current = stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size
+        if previous != current or account_id in self._blocked:
+            await asyncio.to_thread(self.require_account, account_id, generation)
+        return current
+
     def public(self):
         if not self.vault.path.exists():
             return {"accounts": [], "welcome_required": False, "usage_url": USAGE_URL}

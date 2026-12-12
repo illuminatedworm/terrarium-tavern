@@ -48,7 +48,8 @@ def card_summaries(store):
         return _summaries(
             db.execute(
                 "SELECT id,name,revision,json_extract(report,'$.variables') AS variables,"
-                "substr(CASE WHEN json_type(document,'$.data')='object' THEN json_extract(document,'$.data.description') "
+                "substr(CASE WHEN coalesce(json_extract(document,'$.spec'),'')!='' "
+                "AND json_type(document,'$.data')='object' THEN json_extract(document,'$.data.description') "
                 "ELSE json_extract(document,'$.description') END,1,400) "
                 f"AS description,{CARD_IMAGE} FROM cards ORDER BY rowid DESC"
             )

@@ -288,6 +288,11 @@ async def test_cancelled_replay_is_resumable_and_blocks_story_requests(tmp_path)
                 kind="compact", operation_id="cancel", expected_revision=session["revision"]
             ),
         )
+        # A cancel in the same event-loop turn must not strand the operation
+        # in the queue, where it would block both resume and new story turns.
+        assert (await operations.cancel(op["id"]))["status"] == "cancelled"
+        assert op["id"] not in operations.tasks
+        operations.resume(op["id"])
         await asyncio.wait_for(entered.wait(), 3)
         from tavern.core.models import TurnRequest
 

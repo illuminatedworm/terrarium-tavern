@@ -371,11 +371,13 @@ class WebTools:
     async def read(self, url, offset=0, limit=READ_DEFAULT_LIMIT, *, service=None):
         self.require_enabled()
         args = WebRead(url=url, offset=offset, limit=limit, service=service)
-        await public_url(url)
 
         async def call(name):
             if name == "local":
                 return await self.local_read(url)
+            # DNS is part of the service deadline. The local fetch path checks
+            # its own initial URL and every redirect under that same deadline.
+            await public_url(url)
             async with self.client() as client:
                 if name == "exa":
                     mcp = ExaMCP(client, self.request, self.auth(name))

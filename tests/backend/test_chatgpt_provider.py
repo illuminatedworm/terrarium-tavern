@@ -166,6 +166,25 @@ async def test_public_wire_is_streamed_allowlisted_complete_and_stable_across_to
         await provider.close()
 
 
+async def test_subscription_stream_stops_before_next_delta_after_reauthorization(tmp_path):
+    service = IdentityFixture().service(tmp_path)
+    account_id, account = seed_account(service)
+    events = [{"type": "response.output_text.delta", "delta": text} for text in ("开始", "不能继续输出")]
+    service.http_transport = httpx.MockTransport(lambda _: sse(events=events))
+    provider = await make_provider(configuration(service, account_id, account))
+    received = []
+    try:
+        with pytest.raises(ChatGPTError, match="sign_in_required"):
+            async for text in provider.chat([{"role": "user", "content": "test"}]):
+                received.append(text)
+                # Simulate a second process replacing the grant without
+                # notifying this process's in-memory task registry.
+                seed_account(service, account_id=account_id)
+        assert received == ["开始"] and provider.last_native_response is None
+    finally:
+        await provider.close()
+
+
 async def test_namespace_tools_forced_selection_and_lossless_native_continuation(tmp_path):
     service = IdentityFixture().service(tmp_path)
     account_id, account = seed_account(service)

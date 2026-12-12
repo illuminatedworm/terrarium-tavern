@@ -6,7 +6,7 @@ import jsonpointer
 
 from tavern.character.cards import card_view
 from tavern.character.editor_documents import child, preview
-from tavern.character.editor_reads import remember
+from tavern.character.editor_reads import remember_values
 from tavern.core.model_view import IDENTITY_FIELDS, hidden_field
 
 
@@ -143,9 +143,11 @@ class DocumentTools:
         elif not nodes:
             raise ValueError("请选择文档引用，或指定 all_constants 读取全部常驻叙事条目")
 
+        values = {}
+
         def read(path):
-            remember(self.owner.reads, args.card_ref, card["document"], path)
-            return jsonpointer.resolve_pointer(card["document"], path)
+            values[path] = jsonpointer.resolve_pointer(card["document"], path)
+            return values[path]
 
         result = []
         for n in nodes:
@@ -175,6 +177,8 @@ class DocumentTools:
                             for sub in n.attribute_paths()
                         ]
             result.append(row)
+        if values:
+            remember_values(self.owner.reads, args.card_ref, values)
         return {"card_ref": args.card_ref, "documents": result}
 
     async def edit_document_text(self, args):

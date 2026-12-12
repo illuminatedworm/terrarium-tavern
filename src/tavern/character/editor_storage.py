@@ -5,7 +5,7 @@ import json
 import time
 
 from tavern.character.card_workflow import validate_document, validation_report
-from tavern.character.cards import diagnose, normalize
+from tavern.character.cards import card_view, diagnose
 from tavern.character.editor_cache import DEFAULT_FOLLOW
 from tavern.character.editor_environment import capture_environment
 from tavern.character.editor_worldbook import (
@@ -15,7 +15,9 @@ from tavern.character.editor_worldbook import (
     reject_worldbook,
     validate_worldbook_document,
 )
+from tavern.character.resources import draft_assets, prune_assets
 from tavern.core.errors import NotFound
+from tavern.core.json_values import same_json
 from tavern.core.model_view import ModelView
 from tavern.storage import worldbooks
 from tavern.storage.store import Conflict, dump, uid
@@ -297,6 +299,40 @@ class Conversations:
         return f"H{seq}"
 
     @staticmethod
+    def exchange_runs(db, wid: str, completed: list[str]) -> set[str]:
+        # Continuing a failed attempt creates a new run. Follow the explicit
+        # chain so earlier inputs stay with their answer and discarded requests
+        # are never assigned to the next unrelated reply.
+        return {
+            row[0]
+            for row in db.execute(
+                """WITH RECURSIVE attempts(id) AS (
+                    SELECT value FROM json_each(?)
+                    UNION
+                    SELECT json_extract(r.request,'$.resume_run_id')
+                    FROM attempts a JOIN card_edit_runs r ON r.id=a.id
+                    WHERE r.workspace=? AND json_extract(r.request,'$.resume_run_id') IS NOT NULL
+                ) SELECT id FROM attempts""",
+                (dump(completed), wid),
+            )
+        }
+
+    def message_trace(self, wid: str, message: dict) -> list[dict]:
+        with self.store.connection() as db:
+            rid = message["run"]
+            if message["role"] == "user":
+                reply = db.execute(
+                    "SELECT run FROM card_author_messages WHERE workspace=? AND seq>? "
+                    "AND role='assistant' ORDER BY seq LIMIT 1",
+                    (wid, message["seq"]),
+                ).fetchone()
+                if not reply or rid not in self.exchange_runs(db, wid, [reply["run"]]):
+                    return []
+                rid = reply["run"]
+            trace = db.execute("SELECT payload FROM card_author_traces WHERE run=?", (rid,)).fetchone()
+        return json.loads(trace[0]) if trace else []
+
+    @staticmethod
     def pending_drafts(db, wid):
         row = db.execute(
             """SELECT run,json_extract(payload,'$.working') AS working,
@@ -366,15 +402,12 @@ class Conversations:
             ]
             pending = result["pending"] = self.pending_drafts(db, wid)
             self.source_status(db, result["cards"] + (pending["cards"] if pending else []))
-            for item in result["cards"]:
-                item.update(
-                    validation=validation_report(item["document"]),
-                    can_undo=bool(
-                        db.execute(
-                            "SELECT 1 FROM card_edit_versions WHERE workspace=? AND ref=?", (wid, item["ref"])
-                        ).fetchone()
-                    ),
-                )
+            undoable = {
+                row[0]
+                for row in db.execute("SELECT DISTINCT ref FROM card_edit_versions WHERE workspace=?", (wid,))
+            }
+        for item in result["cards"]:
+            item.update(validation=validation_report(item["document"]), can_undo=item["ref"] in undoable)
         return result
 
     def title(self, wid, title, revision):
@@ -419,7 +452,7 @@ class Conversations:
                         "ref": f"C{workspace['next_ref']}",
                         "card": cid,
                         "source": source,
-                        "kind": "draft" if document != source["document"] else "reference",
+                        "kind": "reference" if same_json(document, source["document"]) else "draft",
                         "base_revision": source["revision"],
                         "base_document": source["document"],
                         "document": document,
@@ -494,7 +527,7 @@ class Conversations:
             workspace = self.check(db, wid, revision)
             item = self.item(workspace, ref)
             (validate_worldbook_document if is_worldbook(item) else validate_document)(document)
-            if document != item["document"]:
+            if not same_json(document, item["document"]):
                 self.version(db, wid, item, reason)
                 item.update(document=document, kind="draft")
                 self.write(db, workspace)
@@ -519,7 +552,8 @@ class Conversations:
         return self.conversation(wid)
 
     def reload_card(self, wid, ref, revision):
-        item = self.item(self.conversation(wid), ref)
+        with self.store.connection() as db:
+            item = self.item(self.load(db, wid), ref)
         if is_worldbook(item):
             return self.reload_worldbook(wid, ref, revision)
         source = self.store.card(item["card"])
@@ -598,21 +632,11 @@ class Conversations:
             db.execute("BEGIN IMMEDIATE")
             workspace = self.check(db, wid, revision)
             item = self.item(workspace, ref)
-            sources = [
-                item["source"],
-                *[
-                    json.loads(r[0]).get("source", {})
-                    for r in db.execute(
-                        "SELECT snapshot FROM card_edit_versions WHERE workspace=? AND ref=? AND snapshot IS NOT NULL",
-                        (wid, ref),
-                    )
-                ],
-            ]
+            candidates = draft_assets(db, wid, [item], ref)
             workspace["cards"].remove(item)
             db.execute("DELETE FROM card_edit_versions WHERE workspace=? AND ref=?", (wid, ref))
             self.write(db, workspace)
-        for source in sources:
-            self.store.prune_card_assets({**source, "id": wid}, source.get("dependencies", {}))
+        prune_assets(self.store, *candidates)
         return self.conversation(wid)
 
     def save_card(self, wid, ref, revision, mode, operation):
@@ -645,7 +669,7 @@ class Conversations:
                     "UPDATE cards SET document=?,name=?,report=?,original=?,container=?,revision=revision+1 WHERE id=?",
                     (
                         dump(document),
-                        normalize(document)["name"],
+                        card_view(document)["name"],
                         dump(diagnose(document)),
                         original,
                         source["container"],
@@ -670,7 +694,7 @@ class Conversations:
                     "INSERT INTO cards(id,name,original,container,resources,permission,document,report) VALUES (?,?,?,?,?,?,?,?)",
                     (
                         cid,
-                        normalize(document)["name"],
+                        card_view(document)["name"],
                         original,
                         source.get("container", "json"),
                         dump(source.get("resources", {})),
@@ -736,14 +760,7 @@ class Conversations:
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             workspace = self.check(db, wid, revision)
-            sources = [c["source"] for c in workspace["cards"]]
-            sources.extend(
-                json.loads(r[0]).get("source", {})
-                for r in db.execute(
-                    "SELECT snapshot FROM card_edit_versions WHERE workspace=? AND snapshot IS NOT NULL",
-                    (wid,),
-                )
-            )
+            candidates = draft_assets(db, wid, workspace["cards"])
             db.execute(
                 "DELETE FROM card_edit_events WHERE run IN (SELECT id FROM card_edit_runs WHERE workspace=?)",
                 (wid,),
@@ -764,8 +781,7 @@ class Conversations:
             db.execute("DELETE FROM card_author_conversations WHERE id=?", (wid,))
             db.execute("DELETE FROM sent_cache_breakpoints WHERE owner=?", (wid,))
             db.execute("DELETE FROM context_token_samples WHERE owner=?", ("editor:" + wid,))
-        for source in sources:
-            self.store.prune_card_assets({**source, "id": wid}, source.get("dependencies", {}))
+        prune_assets(self.store, *candidates)
         from tavern.character.editor_attachments import remove_files
 
         remove_files(self.store, wid, workspace.get("files", []), conversation_deleted=True)
@@ -785,14 +801,25 @@ class Conversations:
             )
         return self.conversation(wid)
 
-    def reserve_ref(self, wid, prefix="C"):
+    def reserve_refs(self, wid: str, count: int, prefix: str) -> list[str]:
+        if not count:
+            return []
         with self.store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            number = db.execute(
-                "SELECT next_ref FROM card_author_conversations WHERE id=?", (wid,)
+            end = db.execute(
+                "UPDATE card_author_conversations SET next_ref=next_ref+? WHERE id=? RETURNING next_ref",
+                (count, wid),
             ).fetchone()[0]
-            db.execute("UPDATE card_author_conversations SET next_ref=next_ref+1 WHERE id=?", (wid,))
-        return f"{prefix}{number}"
+        return [f"{prefix}{number}" for number in range(end - count, end)]
+
+    def reserve_ref(self, wid, prefix="C"):
+        return self.reserve_refs(wid, 1, prefix)[0]
+
+    def persona_headers(self) -> dict[str, dict]:
+        with self.store.connection() as db:
+            return {
+                row["id"]: dict(row)
+                for row in db.execute("SELECT id,name,version FROM personas ORDER BY name")
+            }
 
     def progress(self, wid):
         with self.store.connection() as db:

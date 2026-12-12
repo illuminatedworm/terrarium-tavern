@@ -105,6 +105,17 @@ async def test_cache_breakpoint_endpoint_and_schema_migration(story):
         )
         assert result.status_code == 200
         assert result.json()["cache_breakpoint_effective_id"] == replies[2]
+        changed = await client.put(
+            f"/api/sessions/{session['id']}/cache-breakpoint?changes_only=true",
+            json={"automatic": True, "reply_offset": 3, "expected_revision": result.json()["revision"]},
+        )
+        current = store.session(session["id"])
+        assert changed.json() == {
+            key: value
+            for key, value in current.items()
+            if key == "revision" or key.startswith("cache_breakpoint_")
+        }
+        assert changed.json()["cache_breakpoint_effective_id"] == replies[0]
     with store.connection() as db:
         db.execute("ALTER TABLE sessions DROP COLUMN cache_breakpoint_message")
         db.execute("ALTER TABLE sessions DROP COLUMN cache_breakpoint_auto")

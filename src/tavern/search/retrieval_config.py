@@ -148,6 +148,8 @@ class RetrievalSettings(BaseModel):
     rerank_min_score: float = Field(0.5, ge=0, le=1)
     facet_rerank: bool = Field(default=True, strict=True)
     query_lookback: int = Field(1, ge=0, le=20)
+    # Retained for older settings documents. The retired inline clue parser
+    # used these thresholds. Retrieval consumes the complete input and clues.
     query_chars: int = Field(512, ge=32, le=4096)
     input_chars: int = Field(2000, ge=64, le=20000)
     chunk_tokens: int = Field(512, ge=64, le=4096)

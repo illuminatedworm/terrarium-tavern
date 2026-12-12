@@ -542,7 +542,7 @@ async def test_invalid_result_url_falls_back_and_known_keys_never_enter_results(
     assert "fixture-key" not in json.dumps([result, events])
 
 
-async def test_total_service_timeout_moves_to_next_candidate(make_web):
+async def test_total_service_timeout_moves_to_next_candidate(make_web, monkeypatch):
     seen = []
 
     async def route(request):
@@ -555,4 +555,12 @@ async def test_total_service_timeout_moves_to_next_candidate(make_web):
     web.config = web.config.model_copy(update={"timeout_seconds": 0.01})
     result = await web.search("q", 1)
     assert result["service"] == "tavily" and "超时" in result["attempts"][0]["reason"]
+    assert seen == ["mcp.exa.ai", "api.tavily.com"]
+
+    async def delayed_dns(url):
+        await asyncio.Future()
+
+    monkeypatch.setattr("tavern.web.client.public_url", delayed_dns)
+    with pytest.raises(ValueError, match="超时"):
+        await asyncio.wait_for(web.read("https://example.org/", service="tavily"), 0.5)
     assert seen == ["mcp.exa.ai", "api.tavily.com"]

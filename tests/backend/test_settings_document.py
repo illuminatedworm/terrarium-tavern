@@ -104,13 +104,17 @@ async def test_composer_shortcut_persistence_validation_and_page_undo(tmp_path):
         assert undo.status_code == 200, undo.text
         assert undo.json()["shared"]["send_shortcut"] == "ctrl_enter"
         assert undo.json()["story"] == original["story"]
-        assert undo.json()["story"] == original["story"]
 
 
 async def test_novel_delivery_defaults_share_main_mapping_and_page_undo(tmp_path):
     """Both global entry points must save and undo one mapping without changing existing stories."""
+    from tavern.search.retrieval_config import ModelProfile, Provider
+
     app = create_app(tmp_path)
     store = app.state.store
+    document = store.settings_document()
+    document.shared.providers.append(Provider(id="official", auth_mode="openai_api_key"))
+    store.save_settings(document)
     card = store.import_card(b'{"name":"fixture","first_mes":"Opening"}')
     existing = store.new_session(SessionCreate(card_id=card["id"]))
     before = store.message_adapter("story", existing["id"], "story")["config"]
@@ -118,7 +122,7 @@ async def test_novel_delivery_defaults_share_main_mapping_and_page_undo(tmp_path
         opened = (await client.post("/api/settings/edit-sessions", json={})).json()
         original = opened["settings"]
         page = next(page for page in original["pages"] if page["id"] == "story.novel")
-        assert page["paths"] == ["novel_research", "model.message_adapter"]
+        assert page["paths"] == ["novel_research", "model.message_adapter", "official_model.message_adapter"]
         mapping = {
             "version": 1,
             "mappings": {"gemini": {"novel_research": {"role": "assistant", "wrap": False}}},
@@ -143,6 +147,29 @@ async def test_novel_delivery_defaults_share_main_mapping_and_page_undo(tmp_path
         assert undo.json()["story"] == original["story"]
         assert store.message_adapter("story", created["id"], "story")["config"] == mapping
         assert store.message_adapter("story", existing["id"], "story")["config"] == before
+
+        # Creating the official profile while this settings window is open
+        # must not make undo remove that profile or overwrite existing stories.
+        profile = ModelProfile(provider_id="official", api_mode="responses", api_path="v1")
+        official = {"version": 1, "mappings": {"responses": mapping["mappings"]["gemini"]}}
+        changed = await client.patch(
+            "/api/settings/story",
+            json={
+                "expected_revision": undo.json()["revisions"]["story"],
+                "edit_session": opened["id"],
+                "changes": {"official_model": {**profile.model_dump(), "message_adapter": official}},
+            },
+        )
+        changed.raise_for_status()
+        created = store.new_session(SessionCreate(card_id=card["id"], channel_origin="chatgpt"))
+        saved = store.message_adapter_settings("story", created["id"])
+        assert saved["config"]["story"] == official and saved["lanes"][0]["api_mode"] == "responses"
+        undo = await client.post(
+            f"/api/settings/edit-sessions/{opened['id']}/undo",
+            json={"page": page["id"], "expected_revision": changed.json()["revisions"]["story"]},
+        )
+        assert undo.json()["story"]["official_model"] == profile.model_dump()
+        assert store.message_adapter_settings("story", created["id"]) == saved
 
 
 async def test_sidebar_retention_persists_with_revision_and_scope_isolation(tmp_path):
@@ -307,8 +334,13 @@ def test_explicit_story_model_and_operation_snapshot_are_independent():
     assert "embedding" not in doc.story.retrieval.channels
 
 
-async def test_scoped_updates_undo_and_secret_preservation(tmp_path):
+async def test_scoped_updates_undo_and_secret_preservation(tmp_path, monkeypatch):
     app = create_app(tmp_path)
+    monkeypatch.setenv("TAVERN_API_KEY", "test-fallback-secret")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        settings = await client.get("/api/settings")
+        assert settings.json()["shared"]["providers"][0]["uses_env_api_key"]
+        assert "test-fallback-secret" not in settings.text
     doc = app.state.store.settings_document()
     doc.shared.providers[0].api_key = "old-secret"
     app.state.store.save_settings(doc)
@@ -316,6 +348,7 @@ async def test_scoped_updates_undo_and_secret_preservation(tmp_path):
         opened = (await client.post("/api/settings/edit-sessions", json={})).json()
         token, original = opened["id"], opened["settings"]
         assert "old-secret" not in json.dumps(opened)
+        assert not original["shared"]["providers"][0]["uses_env_api_key"]
 
         async def patch(scope, changes, revision=None):
             current = (await client.get("/api/settings")).json()
@@ -428,6 +461,17 @@ async def test_settings_delta_preserves_other_scopes_and_redacts_rotated_keys(tm
         assert undo.json()["changes"]["story"] == current["story"]
         assert undo.json()["revisions"] == current["revisions"] and "private" not in undo.text
         assert current["story"]["lore_preview_chars"] == 51
+        assert store.settings_document().shared.providers[0].api_key == "old-private"
+        # A nested field update has the same secret preservation rules as
+        # editing the complete list, even though the public value omits the key.
+        kept = await client.patch(
+            "/api/settings/shared",
+            json={
+                "expected_revision": current["revisions"]["shared"],
+                "changes": {"providers.0.api_key": ""},
+            },
+        )
+        kept.raise_for_status()
         assert store.settings_document().shared.providers[0].api_key == "old-private"
 
 

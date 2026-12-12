@@ -352,9 +352,10 @@ class ChatGPTProvider(ModelTransport):
         try:
             response = await self._send(messages, tools, True, kwargs)
             state = StreamState("responses", secret=self.key)
+            checked = None
             async for event in stream_events(response):
                 if self.subscription:
-                    self.accounts.require_account(self.account_id, self.generation)
+                    checked = await self.accounts.check_stream(self.account_id, self.generation, checked)
                 if not isinstance(event, dict):
                     raise ChatGPTError("Responses 流事件格式无效，本轮未提交", code="invalid_stream")
                 kind = event.get("type")

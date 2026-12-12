@@ -99,12 +99,19 @@ class CardAuthorService:
             owner = EditorRun(self, rid, workspace, cfg, payload, progress)
             owner.save()
         except Exception as error:
-            with self.store.connection() as db:
-                db.execute("UPDATE card_edit_runs SET status='error',error=? WHERE id=?", (str(error), rid))
+            self.edits.stop_run(rid, "error", str(error))
             raise
         task = asyncio.create_task(self.run(rid, owner))
         self.tasks[rid] = task
-        task.add_done_callback(lambda done: self.tasks.pop(rid, None))
+
+        def finished(done):
+            self.tasks.pop(rid, None)
+            # Host shutdown can cancel a queued task before run() starts.
+            # Its own cancellation handler cannot then release the workspace.
+            if done.cancelled():
+                self.edits.stop_run(rid, "cancelled", "已停止，可继续或丢弃本轮")
+
+        task.add_done_callback(finished)
         return self.edits.run(rid)
 
     async def cancel(self, rid):
@@ -113,13 +120,8 @@ class CardAuthorService:
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        with self.store.connection() as db:
-            changed = db.execute(
-                "UPDATE card_edit_runs SET status='cancelled',error='已停止，可继续或丢弃本轮' WHERE id=? AND status IN ('queued','running')",
-                (rid,),
-            ).rowcount
-        if changed:
-            self.edits.event(rid, "cancelled", {})
+        else:
+            self.edits.stop_run(rid, "cancelled", "已停止，可继续或丢弃本轮")
         return self.edits.run(rid)
 
     async def run(self, rid, owner):
@@ -147,12 +149,7 @@ class CardAuthorService:
             )
             await owner.run(provider)
         except asyncio.CancelledError:
-            with self.store.connection() as db:
-                db.execute(
-                    "UPDATE card_edit_runs SET status='cancelled',error='已停止，未提交进度保留，可继续或丢弃' WHERE id=?",
-                    (rid,),
-                )
-            self.edits.event(rid, "cancelled", {})
+            self.edits.stop_run(rid, "cancelled", "已停止，未提交进度保留，可继续或丢弃")
         except Exception as error:
             # Transport timeouts/disconnects can stringify to "", which would
             # leave the failed run without any visible reason.
@@ -164,12 +161,7 @@ class CardAuthorService:
                 and owner.context.image_stats()["image_count"]
             ):
                 detail += "\n请求包含图片，请确认所选模型支持图片输入，并符合服务商的尺寸与请求大小限制。原图与本轮进度已保留。"
-            with self.store.connection() as db:
-                db.execute(
-                    "UPDATE card_edit_runs SET status=?,error=? WHERE id=?",
-                    ("pending" if isinstance(error, PendingWrite) else "error", detail, rid),
-                )
-            self.edits.event(rid, "error", {"message": detail})
+            self.edits.stop_run(rid, "pending" if isinstance(error, PendingWrite) else "error", detail)
         finally:
             if provider:
                 await provider.close()

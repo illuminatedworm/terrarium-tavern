@@ -7,6 +7,7 @@ replacement texts. Nothing from this bookkeeping is added to model messages.
 """
 
 import json
+from functools import cache
 
 import jsonpatch
 import jsonpointer
@@ -21,6 +22,20 @@ from tavern.story.content import CHARACTER_FIELDS, card_data, editable_entry, en
 from tavern.story.lore import runtime_lore_entry
 from tavern.story.protocol import encoded, succeeded
 from tavern.story.read_guards import state_scope
+
+EVIDENCE_TOOLS = frozenset(
+    {
+        "write_note",
+        "revise_content",
+        "patch_state",
+        "read_note",
+        "read_character",
+        "read_lore_entry",
+        "read_lore_full",
+        "recall_lore",
+        "read_state",
+    }
+)
 
 
 def parsed_json(text):
@@ -48,10 +63,7 @@ def context_messages(compiled):
     """
     from tavern.conversation.compaction import canonical
 
-    originals = {}
-    complete = compiled.get("_compact_header", []) + compiled.get("_compact_body", [])
-    for wire, row in zip(complete, compiled.get("runtime_trace", [])):
-        originals.setdefault(fingerprint(canonical(wire)), []).append(row)
+    originals = None
     for row, wire in zip(compiled["trace"], compiled["messages"], strict=True):
         if not row.get("opaque"):
             yield row
@@ -87,7 +99,13 @@ def context_messages(compiled):
                 )
                 message = {"role": item["role"], "content": content}
                 # Recover source identity only for an exact original message
-                # still present in the actual native plaintext input.
+                # still present in the actual native plaintext input. Most
+                # checkpoints contain no such tail and need no second hash pass.
+                if originals is None:
+                    originals = {}
+                    complete = compiled.get("_compact_header", []) + compiled.get("_compact_body", [])
+                    for original, source in zip(complete, compiled.get("runtime_trace", [])):
+                        originals.setdefault(fingerprint(canonical(original)), []).append(source)
                 yield from originals.get(fingerprint(canonical(message)), [message])
 
 
@@ -97,12 +115,17 @@ def observe_context(reads, messages):
     expose = owner.model_view.expose
     rows = entry_rows(owner.document)
     refs = lore_references(owner.document, owner.state, rows=rows)
-    entries = {entry["id"]: (raw, entry) for _, raw, entry in rows if editable_entry(raw, entry)}
+    entries = {entry["id"]: (raw, entry) for _, raw, entry in rows}
     reverse = {identity: ref for ref, identity in refs.items()}
-    projected = state_for_model(owner.snapshot.get("state", {}))
-    variables = expose(projected.get("stat_data", {}))
-    variables_fingerprint = fingerprint(variables)
+    variables_fingerprint = None
     calls, known_variables = {}, None
+
+    @cache
+    def editable(ref):
+        # Script inspection walks the full entry. Only inspect actual evidence
+        # in this compilation, never reuse permissions across windows or edits.
+        row = entries.get(refs.get(ref))
+        return row if row is not None and editable_entry(*row) else None
 
     def character(field, text, *, expanded=False):
         if field not in CHARACTER_FIELDS:
@@ -123,7 +146,7 @@ def observe_context(reads, messages):
     def entry(ref, text, *, expanded=False, injected=False):
         if not isinstance(ref, str):
             return
-        row = entries.get(refs.get(ref))
+        row = editable(ref)
         if row is None:
             return
         raw, normalized = row
@@ -151,6 +174,10 @@ def observe_context(reads, messages):
             reads.read_entry(ref, raw)
 
     def state(value):
+        nonlocal variables_fingerprint
+        if variables_fingerprint is None:
+            projected = state_for_model(owner.snapshot.get("state", {}))
+            variables_fingerprint = fingerprint(expose(projected.get("stat_data", {})))
         if fingerprint(value) == variables_fingerprint:
             reads.read_state()
 
@@ -167,10 +194,12 @@ def observe_context(reads, messages):
 
         for call in message.get("tool_calls", []):
             function = call.get("function", {})
+            name = function.get("name")
+            if name not in EVIDENCE_TOOLS:
+                continue
             args = object_json(function.get("arguments"))
             if args is None:
                 continue
-            name = function.get("name")
             calls[call["id"]] = (name, args)
             # These are complete texts the model itself supplied. They qualify
             # only when equal to the version currently being edited; a proposal
@@ -199,7 +228,7 @@ def observe_context(reads, messages):
                     ):
                         state(operation.get("value"))
 
-        call = calls.get(message.get("tool_call_id")) if message.get("role") == "tool" else None
+        call = calls.pop(message.get("tool_call_id"), None) if message.get("role") == "tool" else None
         result = object_json(message.get("content")) if call else None
         if not succeeded(result) or not isinstance(result.get("data"), dict):
             continue

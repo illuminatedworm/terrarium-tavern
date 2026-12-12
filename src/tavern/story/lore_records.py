@@ -34,7 +34,7 @@ def freeze_admissions(
         )
         titles = {r["id"]: r["title"] for r in records}
         if "世界书" in titles.values():
-            for e in lore_entries(document):
+            for e in lore_entries(document, read_only=True):
                 if titles.get(e["id"]) == "世界书" and not lore_title(e):
                     titles[e["id"]] = ""
     card = card_view(document)

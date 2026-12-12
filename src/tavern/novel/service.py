@@ -124,11 +124,7 @@ class NovelService:
         for job in jobs:
             if job["status"] != "destroyed":
                 job["access_error"] = job_access_error(enabled, file, web, job)
-            # SQLite only records elapsed at each save; a model request can run for a long time
-            # between saves, so the panel's clock starts from the worker's live reading.
-            worker = self.workers.get(job["id"])
-            if worker and job["status"] == "running":
-                job["elapsed"] = min(worker.live_elapsed(), job["config"]["timeout_seconds"])
+            job["elapsed"] = self.elapsed(job)
         with self.store.connection() as db:
             history = [
                 dict(r)
@@ -165,6 +161,14 @@ class NovelService:
             "effective": self.snapshot_config(sid),
         }
 
+    def elapsed(self, job: dict) -> float:
+        # SQLite records elapsed at each checkpoint. During a long request,
+        # report the same live budget to the panel and to the delegator.
+        worker = self.workers.get(job["id"])
+        if worker and job["status"] == "running":
+            return min(worker.live_elapsed(), job["config"]["timeout_seconds"])
+        return job["elapsed"]
+
     def summaries(self, sid):
         return [
             {
@@ -174,7 +178,7 @@ class NovelService:
                 "origin": f"H{j['round_position']}",
                 "message_pending": bool(j["pending_messages"]),
                 "requests_remaining": max(0, j["config"]["max_requests"] - j["requests"]),
-                "seconds_remaining": max(0, round(j["config"]["timeout_seconds"] - j["elapsed"], 1)),
+                "seconds_remaining": max(0, round(j["config"]["timeout_seconds"] - self.elapsed(j), 1)),
                 **({"error": j["error"]} if j["status"] in {"failed", "paused"} and j["error"] else {}),
             }
             for j in self.data.jobs(sid, living_only=True)
@@ -249,6 +253,11 @@ class NovelService:
             self.tasks.pop(job_id, None)
             requested = job_id in self.restart_requested
             self.restart_requested.discard(job_id)
+            if task.cancelled():
+                # The host may cancel before drive() can enter its try block.
+                # Settle before discarding the task, including during shutdown.
+                self.data.settle_unstarted_pause(job_id)
+                self.notify()
             if self.closed:
                 return
             state = self.data.dispatch_state(job_id)
@@ -271,6 +280,7 @@ class NovelService:
 
     async def drive(self, job_id):
         job, worker, provider = self.data.job(job_id), None, None
+        deadline = None
         try:
             if job["status"] != "running":
                 return
@@ -283,7 +293,7 @@ class NovelService:
                 job_id, job_id, "research", self.store.device_id(), routing=job["progress"].get("routing", {})
             )
             worker = self.workers[job_id] = NovelWorker(self, job, cfg, context)
-            async with asyncio.timeout(job["config"]["timeout_seconds"] - job["elapsed"]):
+            async with asyncio.timeout(job["config"]["timeout_seconds"] - job["elapsed"]) as deadline:
                 provider = (
                     self.provider_factory(cfg)
                     if self.provider_factory
@@ -300,9 +310,9 @@ class NovelService:
             if worker:
                 worker.account_time()
             job["status"] = "failed"
-            if isinstance(error, TimeoutError):
-                # The deadline fired at the remaining budget; monotonic accounting can land a hair
-                # short, which would otherwise offer a resume that times out immediately.
+            if isinstance(error, TimeoutError) and deadline is not None and deadline.expired():
+                # An individual provider or tool can also raise TimeoutError.
+                # Only our cumulative deadline consumes the remaining budget.
                 job["elapsed"] = max(job["elapsed"], job["config"]["timeout_seconds"])
                 job["error"] = "调查者累计运行时限已耗尽"
             else:
@@ -338,8 +348,6 @@ class NovelService:
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            if job_id not in self.tasks or self.tasks.get(job_id) is task:
-                self.data.settle_unstarted_pause(job_id)
         else:
             job = self.data.job(job_id)
             if job["status"] != "destroyed":
@@ -391,12 +399,10 @@ class NovelService:
     async def close(self):
         self.closed = True
         self.restart_requested.clear()
-        running = list(self.tasks)
-        for task in list(self.tasks.values()):
+        running = list(self.tasks.values())
+        for task in running:
             task.cancel()
-        await asyncio.gather(*list(self.tasks.values()), return_exceptions=True)
-        for job_id in running:
-            self.data.settle_unstarted_pause(job_id)
+        await asyncio.gather(*running, return_exceptions=True)
         self.notify()
 
     async def execute(self, owner, name, args):
@@ -450,7 +456,7 @@ class NovelService:
                 ):
                     break
                 generation = self.generation
-                if any(row["job"] == job["id"] for row in self.data.inbox(sid)):
+                if state["outgoing"]:
                     break
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:

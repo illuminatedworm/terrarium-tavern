@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 
 from tavern.character.editor_cache import follows_replies
 from tavern.character.editor_context import EditorContext
@@ -149,9 +150,12 @@ def register_conversation_routes(app, editor):
                 data.extend(chunk)
                 if len(data) > MAX_FILE_BYTES:
                     raise ValueError("文件超过 32 MiB，请先拆分。")
-            return workspace_view(
-                attach_file(editor.edits, wid, expected_revision, file.filename, data), reader
+            # Image verification decodes the original pixels and can be
+            # expensive. Keep it and the file publication off the SSE loop.
+            workspace = await run_in_threadpool(
+                attach_file, editor.edits, wid, expected_revision, file.filename, data
             )
+            return workspace_view(workspace, reader)
         finally:
             await file.close()
 

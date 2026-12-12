@@ -86,11 +86,15 @@ class ContextOperations:
         return bind_adapter(self.store.session_settings(sid).for_role("story"), self.store, "story", sid)
 
     def start(self, sid, request):
-        session = self.store.session(sid)
-        if session["channel_origin"] != "chatgpt":
-            raise ValueError("此操作仅适用于 OpenAI 官方渠道的对话")
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            session = db.execute(
+                "SELECT head,channel_origin,context_strategy,revision FROM sessions WHERE id=?", (sid,)
+            ).fetchone()
+            if session is None:
+                raise NotFound("会话不存在")
+            if session["channel_origin"] != "chatgpt":
+                raise ValueError("此操作仅适用于 OpenAI 官方渠道的对话")
             previous = db.execute(
                 "SELECT id,kind,expected_revision FROM context_operations WHERE session=? AND operation=?",
                 (sid, request.operation_id),
@@ -115,8 +119,7 @@ class ContextOperations:
                 "SELECT 1 FROM context_operations WHERE session=? AND status IN ('queued','running')", (sid,)
             ).fetchone():
                 raise Conflict("此对话已有上下文操作")
-            row = db.execute("SELECT revision FROM sessions WHERE id=?", (sid,)).fetchone()
-            if row[0] != request.expected_revision:
+            if session["revision"] != request.expected_revision:
                 raise Conflict("会话已改变，请刷新后重试")
             # Persist the identity before queueing so a restart before the first
             # request can still check the original settings on resume.
@@ -136,7 +139,26 @@ class ContextOperations:
                 ),
             )
             db.execute("UPDATE sessions SET opening_locked=1 WHERE id=?", (sid,))
+        return self._launch(oid)
+
+    def _launch(self, oid):
+        def finished(task):
+            # A failed attempt can be resumed while its provider is closing.
+            # Its callback must never retire the new task under the same ID.
+            if self.tasks.get(oid) is not task:
+                return
+            del self.tasks[oid]
+            if task.cancelled():
+                # Cancellation before run() first executes bypasses its handlers.
+                with self.store.connection() as db:
+                    db.execute(
+                        "UPDATE context_operations SET status='cancelled',error=? "
+                        "WHERE id=? AND status='queued'",
+                        ("整理已取消，原上下文保持不变", oid),
+                    )
+
         self.tasks[oid] = asyncio.create_task(self.run(oid))
+        self.tasks[oid].add_done_callback(finished)
         return self.get(oid)
 
     def save(self, sid, oid, payload, *, status="running", error=None, cache=None):
@@ -184,9 +206,7 @@ class ContextOperations:
                 # is the evidence that the originals need a handoff on return.
                 payload.setdefault("source_compacted", bool(previous and previous.get("items")))
                 state.pop("compact_replay", None)
-            document = (snapshot.get("content") or {}).get(
-                "document", self.store.session_card(session["id"])["document"]
-            )
+            document = (snapshot.get("content") or {}).get("document", session["card_data"]["document"])
             tools = tool_definitions(source, settings.story_config, settings=settings)
 
             compiled = compile_window(
@@ -325,7 +345,6 @@ class ContextOperations:
         finally:
             if provider is not None:
                 await provider.close()
-            self.tasks.pop(oid, None)
 
     async def cancel(self, oid):
         if oid in self.tasks:
@@ -350,8 +369,7 @@ class ContextOperations:
             ).fetchone():
                 raise Conflict("此对话已有上下文操作")
             db.execute("UPDATE context_operations SET status='queued',error=NULL WHERE id=?", (oid,))
-        self.tasks[oid] = asyncio.create_task(self.run(oid))
-        return self.get(oid)
+        return self._launch(oid)
 
     async def close(self):
         tasks = list(self.tasks.values())

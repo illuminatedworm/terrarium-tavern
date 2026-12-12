@@ -60,20 +60,27 @@ def worldbook(store, wid):
 
 def insert(db, name, book):
     """Write inside the caller's transaction; callers validate the book first."""
-    wid = uid()
+    wid, created = uid(), time.time()
     db.execute(
-        "INSERT INTO worldbooks(id,name,book,created) VALUES (?,?,?,?)", (wid, name, dump(book), time.time())
+        "INSERT INTO worldbooks(id,name,book,created) VALUES (?,?,?,?)", (wid, name, dump(book), created)
     )
-    return read(db, wid)
+    return {"id": wid, "name": name, "book": book, "revision": 0, "created": created}
 
 
 def update(db, wid, name, book, expected_revision):
     """Write inside the caller's transaction; Card Author saves share it with its draft."""
-    current = read(db, wid)
-    if expected_revision != current["revision"]:
+    # Only metadata is needed from SQLite. Parsing both the old and the
+    # newly saved book holds the writer lock for two extra full JSON reads.
+    saved = db.execute(
+        "UPDATE worldbooks SET name=?,book=?,revision=revision+1 WHERE id=? AND revision=? "
+        "RETURNING id,name,revision,created",
+        (name, dump(book), wid, expected_revision),
+    ).fetchone()
+    if saved is None:
+        if not db.execute("SELECT 1 FROM worldbooks WHERE id=?", (wid,)).fetchone():
+            raise NotFound("世界书不存在或已删除")
         raise Conflict("世界书已改变；草稿已保留，请重新载入")
-    db.execute("UPDATE worldbooks SET name=?,book=?,revision=revision+1 WHERE id=?", (name, dump(book), wid))
-    return read(db, wid)
+    return {**dict(saved), "book": book}
 
 
 def save(store, wid, edit):
@@ -109,21 +116,23 @@ def read_defaults(db, cid):
 
 def card_defaults(store, cid):
     with store.connection() as db:
+        db.execute("BEGIN")
         return read_defaults(db, cid)
 
 
-def cards_defaults(store, cids):
+def cards_defaults(store, cids, *, db=None):
     """Defaults for many cards in one read; cards without a row get empty defaults."""
+    if db is None:
+        with store.connection() as connection:
+            connection.execute("BEGIN")
+            return cards_defaults(store, cids, db=connection)
     result = {cid: {"persona_id": None, "worldbook_ids": [], "version": 0} for cid in cids}
-    with store.connection() as db:
-        for row in db.execute("SELECT card,persona,version FROM card_defaults"):
-            if row["card"] in result:
-                result[row["card"]].update(persona_id=row["persona"], version=row["version"])
-        for card, wid in db.execute(
-            "SELECT card,worldbook FROM card_default_worldbooks ORDER BY card,position"
-        ):
-            if card in result:
-                result[card]["worldbook_ids"].append(wid)
+    for row in db.execute("SELECT card,persona,version FROM card_defaults"):
+        if row["card"] in result:
+            result[row["card"]].update(persona_id=row["persona"], version=row["version"])
+    for card, wid in db.execute("SELECT card,worldbook FROM card_default_worldbooks ORDER BY card,position"):
+        if card in result:
+            result[card]["worldbook_ids"].append(wid)
     return result
 
 
@@ -152,8 +161,15 @@ def save_defaults(store, cid, edit):
             and not db.execute("SELECT 1 FROM personas WHERE id=?", (edit.persona_id,)).fetchone()
         ):
             raise NotFound("用户角色不存在或已删除")
-        for wid in edit.worldbook_ids:
-            read(db, wid)
+        if (
+            edit.worldbook_ids
+            and db.execute(
+                "SELECT 1 FROM json_each(?) selected WHERE NOT EXISTS "
+                "(SELECT 1 FROM worldbooks w WHERE w.id=selected.value) LIMIT 1",
+                (dump(edit.worldbook_ids),),
+            ).fetchone()
+        ):
+            raise NotFound("世界书不存在或已删除")
         write_defaults(db, cid, edit.persona_id, edit.worldbook_ids, current["version"] + 1)
         return read_defaults(db, cid)
 

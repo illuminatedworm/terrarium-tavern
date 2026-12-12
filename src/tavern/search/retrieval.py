@@ -92,18 +92,33 @@ def entry_order(entry):
     eid = str(entry["id"])
     return (
         entry.get("insertion_order", entry.get("order", 100)),
-        (0, int(eid)) if eid.isdigit() else (1, eid),
+        (0, int(eid)) if eid.isdecimal() else (1, eid),
     )
 
 
 class BM25:
     def __init__(self, documents):
-        self.lengths = [len(tokens) for tokens in documents]
-        self.average = sum(self.lengths) / max(1, len(documents)) or 1
+        self.lengths = []
         self.postings = defaultdict(list)
         for index, tokens in enumerate(documents):
+            self.lengths.append(len(tokens))
             for term, count in Counter(tokens).items():
                 self.postings[term].append((index, count))
+        self.average = sum(self.lengths) / max(1, len(self.lengths)) or 1
+
+    def eligible(self, terms: set[str], min_coverage: float) -> set[int]:
+        # Each posting records a distinct term/fragment pair. Counting them
+        # directly avoids tokenizing every fragment sharing even one bigram.
+        counts = defaultdict(int)
+        informative = set()
+        for term in terms:
+            posting = self.postings.get(term, ())
+            rare = len(posting) < 3 or len(posting) <= len(self.lengths) * 0.25
+            for index, _ in posting:
+                counts[index] += 1
+                if rare:
+                    informative.add(index)
+        return {i for i in informative if counts[i] / len(terms) >= min_coverage}
 
     def score(self, query, k1, b):
         scores = defaultdict(float)
@@ -120,43 +135,49 @@ class BM25:
 
 class SparseIndex:
     def __init__(self, entries, config):
-        self.entries = {e["id"]: e for e in entries}
+        self.order = {e["id"]: entry_order(e) for e in entries}
         self.fragments = []
+        self.uses_japanese = False
+
+        def index_tokens(text):
+            words, japanese = _tokenize(text)
+            if japanese and not self.uses_japanese:
+                dictionary_path()
+                self.uses_japanese = True
+            return words
+
         for entry in entries:
             title = " ".join([retrieval_title(entry, config), *entry.get("keys", [])])
-            tokens = tokenize(entry.get("content", ""))
+            tokens = index_tokens(entry.get("content", ""))
             stride = config.chunk_tokens - config.chunk_overlap
             for start in range(0, max(1, len(tokens)), stride):
                 text = title + " " + " ".join(tokens[start : start + config.chunk_tokens])
                 self.fragments.append({"id": entry["id"], "text": text})
-        self.words = BM25([tokenize(f["text"]) for f in self.fragments])
-        self.characters = BM25([grams(f["text"]) for f in self.fragments])
+        self.words = BM25(index_tokens(f["text"]) for f in self.fragments)
+        self.characters = BM25(grams(f["text"]) for f in self.fragments)
 
     def search(self, query, config):
+        # A shared index must not let another data directory borrow readiness.
+        if self.uses_japanese:
+            dictionary_path()
         query_tokens = {token for token in tokenize(query) if len(token) >= 2 or token.isdigit()}
+        eligible = self.words.eligible(query_tokens, config.bm25_min_coverage)
+        if not eligible:
+            return [], {}
+        # Keep the original normalization across all fragments, including
+        # relative winners without independent lexical evidence.
         words = self.words.score(query_tokens, config.bm25_k1, config.bm25_b)
         chars = self.characters.score(grams(query), config.bm25_k1, config.bm25_b)
-        # Normalize each field independently; raw scores across token vocabularies are incomparable.
         wm, cm = max(words.values(), default=1), max(chars.values(), default=1)
         scores = defaultdict(float)
-        for i in words.keys() | chars.keys():
+        for i in eligible:
             score = (1 - config.gram_weight) * words.get(i, 0) / wm + config.gram_weight * chars.get(
                 i, 0
             ) / cm
-            matched = query_tokens & set(tokenize(self.fragments[i]["text"]))
-            informative = {
-                term
-                for term in matched
-                if len(self.words.postings[term]) < 3
-                or len(self.words.postings[term]) / max(1, len(self.fragments)) <= 0.25
-            }
-            # Relative rank alone cannot establish relevance: require meaningful lexical coverage.
-            if not informative or len(matched) / max(1, len(query_tokens)) < config.bm25_min_coverage:
-                continue
             eid = self.fragments[i]["id"]
             scores[eid] = max(scores[eid], score)
         scores = {eid: score for eid, score in scores.items() if score >= config.bm25_min_score}
-        return sorted(scores, key=lambda eid: (-scores[eid], entry_order(self.entries[eid]))), dict(scores)
+        return sorted(scores, key=lambda eid: (-scores[eid], self.order[eid])), scores
 
 
 _indexes = OrderedDict()
@@ -169,11 +190,14 @@ def sparse_key(entries, config):
     )
 
 
-def sparse_index(entries, config):
-    key = sparse_key(entries, config)
+def sparse_index(entries, config, *, key=None):
+    if key is None:
+        key = sparse_key(entries, config)
     with _index_lock:
         if key not in _indexes:
             _indexes[key] = SparseIndex(entries, config)
+        elif _indexes[key].uses_japanese:
+            dictionary_path()
         _indexes.move_to_end(key)
         while len(_indexes) > 16:
             _indexes.popitem(last=False)
@@ -199,16 +223,16 @@ def fusion_scores(rankings, config):
     return dict(scores)
 
 
-def index_entries(document, state, persona, *, rows=None):
+def index_entries(document, state, persona, *, scopes=None, rows=None):
     from tavern.character.cards import card_view, is_initvar, lore_entries
     from tavern.conversation.context import get_path, macros
 
     timeline = get_path(state, "世界.当前时间线", "")
     card = card_view(document)
     if rows is None:
-        rows = lore_entries(document, "narrative")
+        rows = lore_entries(document, "narrative", read_only=True)
     return [
-        dict(e, content=macros(e.get("content", ""), card, persona, state))
+        dict(e, content=macros(e.get("content", ""), card, persona, state, scopes))
         for e in rows
         if e["enabled"]
         and not e.get("constant")
@@ -238,7 +262,7 @@ class _Recall:
             eid for eid, v in self.lore.items() if isinstance(v, dict) and v.get("present")
         }
         state = snapshot.get("state", {})
-        rows = lore_entries(document, "narrative")
+        rows = lore_entries(document, "narrative", read_only=True)
         self.gate_args = dict(
             session_id=session.get("id", ""),
             turn_number=turn_number,
@@ -247,7 +271,9 @@ class _Recall:
             title_heading=cfg.title_in_retrieval,
         )
         self.rows = {e["id"]: e for e in rows}
-        self.entries = index_entries(document, state, session.get("persona", ""), rows=rows)
+        self.entries = index_entries(
+            document, state, session.get("persona", ""), scopes=snapshot.get("scopes"), rows=rows
+        )
         self.frequencies = Counter(k.casefold() for e in self.entries for k in set(e["keys"]))
         self.by_id = {e["id"]: e for e in self.entries}
         self.plan = plan_query(
@@ -263,8 +289,10 @@ class _Recall:
         if self.clues and self.plan.route == "follow" and not selected:
             self.clues[-1]["model"] = self.plan.primary
         self.sparse = None
+        self.index_key = sparse_key(self.entries, cfg) if "bm25" in cfg.channels else None
         self.keywords = None
         self.examined = set()
+        self.degraded = False
 
     def activate(self, ids=None):
         from tavern.conversation.context import activate_lore
@@ -330,13 +358,12 @@ class _Recall:
             try:
                 if self.sparse is None:
                     if cached_only:
-                        key = sparse_key(self.entries, cfg)
                         with _index_lock:
-                            self.sparse = _indexes.get(key)
+                            self.sparse = _indexes.get(self.index_key)
                         if self.sparse is None:
                             raise ValueError("当前世界书索引未准备，只读预览不建立索引")
                     else:
-                        _, self.sparse = sparse_index(self.entries, cfg)
+                        _, self.sparse = sparse_index(self.entries, cfg, key=self.index_key)
                 ranks["bm25"], scores = self.sparse.search(query, cfg)
             except DictionaryUnavailable:
                 raise
@@ -361,7 +388,6 @@ class _Recall:
         return {
             "query": query,
             "rankings": ranks,
-            "entries": self.entries,
             "keyword_only": cfg.channels == ["keyword"],
             "evidence": evidence,
             "bm25_scores": scores,
@@ -388,6 +414,7 @@ def lexical_recall(
 ):
     recall = _Recall(document, history, user_input, snapshot, settings, session, seed, turn_number, story)
     result = recall.lexical(recall.plan.query, cached_only=cached_only)
+    result["entries"] = recall.entries
     recall.gate(result)
     return result
 
@@ -409,7 +436,7 @@ class RetrievalEngine:
                 "CREATE TABLE IF NOT EXISTS retrieval_collections (session TEXT PRIMARY KEY, keys TEXT NOT NULL)"
             )
 
-    def dense_vectors(self, entries, config_key, sid):
+    def dense_vectors(self, entries, keys, config_key, sid):
         """Reuse unchanged entries, including while this source is only partly indexed."""
         import numpy as np
 
@@ -417,8 +444,7 @@ class RetrievalEngine:
         cached = self.dense_cache.get(collection, {})
         current, vectors, missing = {}, [], []
         with self.store.connection() as db:
-            for entry in entries:
-                key = digest([config_key, entry])
+            for entry, key in zip(entries, keys, strict=True):
                 value = cached.get(key)
                 if value is None:
                     row = db.execute("SELECT value FROM retrieval_vectors WHERE key=?", (key,)).fetchone()
@@ -455,6 +481,7 @@ class RetrievalEngine:
     def _vectors(self, entries, settings, sid, index_key, record_collection, notes):
         config = settings.retrieval
         use_vectors = "embedding" in config.channels
+        vector_keys = []
         if use_vectors:
             config_key = digest(
                 [
@@ -465,20 +492,21 @@ class RetrievalEngine:
                     config.title_in_retrieval,
                 ]
             )
+            vector_keys = [digest([config_key, entry]) for entry in entries]
         if record_collection:
-            keys = [index_key]
-            if use_vectors:
-                keys.extend(digest([config_key, e]) for e in entries)
+            keys = [index_key, *vector_keys] if index_key else vector_keys
             # A queued task can outlive its session. Check ownership in the write itself.
             with self.store.connection() as db:
                 db.execute(
-                    """INSERT OR REPLACE INTO retrieval_collections(session,keys)
-                    SELECT ?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)""",
+                    """INSERT INTO retrieval_collections(session,keys)
+                    SELECT ?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)
+                    ON CONFLICT(session) DO UPDATE SET keys=excluded.keys
+                    WHERE retrieval_collections.keys != excluded.keys""",
                     (sid, json.dumps(keys), sid),
                 )
         if not use_vectors:
             return None
-        vectors, missing = self.dense_vectors(entries, config_key, sid)
+        vectors, missing = self.dense_vectors(entries, vector_keys, config_key, sid)
         if missing:
             self.models.schedule_index(self, missing, settings)
             notes.append(
@@ -588,6 +616,8 @@ class RetrievalEngine:
                     if scores[i] < cfg.rerank_min_score
                 )
             result["channel_ms"]["reranker"] = round((time.perf_counter() - start) * 1000, 2)
+        if not complete:
+            recall.degraded = True
         return result, complete
 
     async def _supplement(self, recall: _Recall, result, vectors):
@@ -695,6 +725,7 @@ class RetrievalEngine:
                     )
                     scored = dict(zip(ids, scores, strict=True))
                 except Exception as exc:
+                    recall.degraded = True
                     result["diagnostics"].append(
                         {"reason": "递归重排不可用，仅保留独立词法证据", "detail": str(exc)}
                     )
@@ -732,7 +763,11 @@ class RetrievalEngine:
         sid = session.get("id", "")
         if index_only:
             entries = await self.dictionary.run(
-                index_entries, document, snapshot.get("state", {}), session.get("persona", "")
+                index_entries,
+                document,
+                snapshot.get("state", {}),
+                session.get("persona", ""),
+                scopes=snapshot.get("scopes"),
             )
         else:
             story, user_input = user_input, query_input(user_input, ooc)
@@ -748,7 +783,13 @@ class RetrievalEngine:
                     else None,
                     user_input,
                     story,
-                    snapshot,
+                    # Only these snapshot fields affect expansion and admission.
+                    # The full snapshot can include a second copy of the book,
+                    # all frozen bodies, and the entire compacted story.
+                    snapshot.get("state", {}),
+                    snapshot.get("scopes"),
+                    snapshot.get("lore", {}),
+                    [row["id"] for row in snapshot.get("lore_injections", ())],
                     cfg.model_dump(),
                     settings.local_models.model_dump(),
                     settings.lore_recursive,
@@ -767,17 +808,16 @@ class RetrievalEngine:
                 _Recall, document, history, user_input, snapshot, settings, session, seed, turn_number, story
             )
             entries = recall.entries
-        # A change to the optional query passes never invalidates an existing index.
-        index_key = digest([entries, cfg.model_dump(exclude={"facet_rerank"}), "jieba-sudachi-v1"])
         notes = []
         if index_only:
+            index_key = None
             if "bm25" in cfg.channels:
-                _, sparse = await self.dictionary.run(sparse_index, entries, cfg)
+                index_key, sparse = await self.dictionary.run(sparse_index, entries, cfg)
                 self._persist_sparse(index_key, entries, sparse)
             self._vectors(entries, settings, sid, index_key, record_collection, notes)
             return {"diagnostics": notes, "channel_ms": {}}
         try:
-            vectors = self._vectors(entries, settings, sid, index_key, record_collection, notes)
+            vectors = self._vectors(entries, settings, sid, recall.index_key, record_collection, notes)
         except Exception as exc:
             if "embedding" not in cfg.channels:
                 raise
@@ -786,7 +826,7 @@ class RetrievalEngine:
         plan = recall.plan
         result, complete = await self._direct(recall, plan.primary, vectors)
         if recall.sparse is not None:
-            self._persist_sparse(index_key, entries, recall.sparse)
+            self._persist_sparse(recall.index_key, entries, recall.sparse)
         result["diagnostics"].extend(notes)
         result["query"] = plan.query
         result["query_route"] = plan.route
@@ -820,7 +860,11 @@ class RetrievalEngine:
                 i: result["fragment_hits"][i] for i in result["ids"] if i in result["fragment_hits"]
             }
         result["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 2)
-        self.cache[key] = result
-        while len(self.cache) > 32:
-            self.cache.popitem(last=False)
+        # The final gate uses original author flags and expands admitted
+        # bodies once. Do not keep a copy of every entry per cached query.
+        result["entries"] = [recall.rows[i] for i in result["ids"]]
+        if not recall.degraded:
+            self.cache[key] = result
+            while len(self.cache) > 32:
+                self.cache.popitem(last=False)
         return result

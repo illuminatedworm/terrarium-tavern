@@ -6,7 +6,7 @@ import json
 import re
 
 from tavern.character.card_workflow import validate_document
-from tavern.character.cards import normalize, regex_scripts
+from tavern.character.cards import card_view, regex_scripts
 from tavern.core.model_view import state_for_model
 from tavern.scripting.dependencies import IMPORTS, Dependencies
 from tavern.scripting.realm import default_backend
@@ -23,7 +23,10 @@ async def check_display(session, html, mirror, assertions, host, *, after=False)
     parts = presentation["panel"] or presentation["body"]
     frames, errors = [], []
     try:
-        data = {**mirror, "ui": True, "serverMain": False, "currentMessage": len(mirror["messages"]) - 1}
+        # Match StoryFrame's display contract. Only the backend script mirror
+        # has access to the card's live worldbook.
+        data = {key: mirror[key] for key in ("state", "scopes", "messages", "persona", "character")}
+        data.update(ui=True, serverMain=False, currentMessage=len(mirror["messages"]) - 1)
         bootstrap = "TavernRuntime.install(" + json.dumps(data) + ", (m,a)=>__tavernHost(m,a));"
         scripts = [
             SDK.read_text(encoding="utf-8"),
@@ -85,7 +88,7 @@ async def check_display(session, html, mirror, assertions, host, *, after=False)
 async def test_card(store, item, index=0, samples=(), display_assertions=(), state_patch=()):
     document = copy.deepcopy(item["document"])
     validate_document(document)
-    data = normalize(document)
+    data = card_view(document)
     greetings = [data.get("first_mes", ""), *data.get("alternate_greetings", [])]
     if index >= len(greetings):
         raise ValueError("开场编号不存在")

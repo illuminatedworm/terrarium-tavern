@@ -9,6 +9,7 @@ import httpx
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 
 class ImageRequest(BaseModel):
@@ -40,20 +41,14 @@ def register_image_routes(app, store, dependencies):
             gone.cancel()
             await asyncio.gather(operation, gone, return_exceptions=True)
 
-    def source_card(sid, message_id):
-        # Each image request needs only branch membership and that message's
-        # revision; loading the full session view per image made galleries slow.
-        on_branch, revised = store.branch_message_revision(sid, message_id)
-        if not on_branch:
-            raise HTTPException(404, "图片所属消息不在当前分支")
-        card = store.session_card(sid)
-        return {**card, "document": card["document"] if revised is None else revised}
+    async def source_card(sid, message_id):
+        return await run_in_threadpool(store.branch_message_card, sid, message_id)
 
     @app.post("/api/sessions/{sid}/images")
     async def image(sid: str, payload: ImageRequest, request: Request):
         try:
             result = await connected(
-                request, dependencies.image(source_card(sid, payload.message_id), payload.url)
+                request, dependencies.image(await source_card(sid, payload.message_id), payload.url)
             )
         except httpx.HTTPError as error:
             raise HTTPException(502, "图片加载失败：" + str(error)) from error
@@ -66,7 +61,7 @@ def register_image_routes(app, store, dependencies):
     async def markup(sid: str, payload: MarkupRequest, request: Request):
         try:
             html = await connected(
-                request, dependencies.prepare_markup(source_card(sid, payload.message_id), payload.html)
+                request, dependencies.prepare_markup(await source_card(sid, payload.message_id), payload.html)
             )
         except httpx.HTTPError as error:
             raise HTTPException(502, "图片加载失败：" + str(error)) from error
@@ -78,7 +73,7 @@ def register_image_routes(app, store, dependencies):
     async def stream(sid: str, payload: MarkupRequest):
         """NDJSON: first the locally prepared HTML and its remote image URLs, then one
         line per image as it finishes, so prose shows images progressively."""
-        card = source_card(sid, payload.message_id)
+        card = await source_card(sid, payload.message_id)
         html = dependencies.markup(card, payload.html)
         urls = dependencies.remote_images(html)
 

@@ -1,5 +1,4 @@
 import asyncio
-import json
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -14,10 +13,10 @@ from starlette.concurrency import run_in_threadpool
 
 from tavern.android.platform import is_android
 from tavern.application.service import StoryService
-from tavern.character.cards import append_lorebook, export_card, normalize
-from tavern.character.lore_purpose import upgrade_lore_purposes
+from tavern.character.cards import MAX_BYTES, card_view, export_card
 from tavern.core.errors import Gone, NotFound
 from tavern.core.models import (
+    CardScriptPermission,
     CardSync,
     ContentEdit,
     LoreInjectionRemoval,
@@ -33,6 +32,7 @@ from tavern.core.models import (
     SessionTitle,
     SessionWorldbooks,
     TurnRequest,
+    TurnReview,
 )
 from tavern.core.ooc import with_ooc
 from tavern.storage import library
@@ -47,9 +47,7 @@ def reader_snapshot(snapshot: dict) -> dict:
     view = {key: snapshot[key] for key in ("state", "scopes", "lore_injections") if key in snapshot}
     document = (snapshot.get("content") or {}).get("document")
     if document is not None:
-        card = document.get("data")
-        if not isinstance(card, dict):
-            card = document
+        card = card_view(document)
         # A frozen card revision may use a different name from the current card.
         view["content"] = {"document": {key: card[key] for key in ("name", "nickname") if key in card}}
     return view
@@ -134,7 +132,7 @@ def create_app(data_dir=None):
                     not t.done() for t in service.local_models.tasks.values()
                 ):
                     try:
-                        cleanup(store)
+                        await run_in_threadpool(cleanup, store)
                         service.retrieval.cache.clear()
                         service.retrieval.dense_cache.clear()
                     except (OSError, Conflict):
@@ -271,7 +269,7 @@ def create_app(data_dir=None):
     async def storage():
         from tavern.storage.maintenance import storage_report
 
-        return storage_report(store)
+        return await run_in_threadpool(storage_report, store)
 
     @app.post("/api/storage/cleanup")
     async def storage_cleanup(payload: dict):
@@ -279,7 +277,7 @@ def create_app(data_dir=None):
 
         if any(not t.done() for t in service.local_models.tasks.values()):
             raise Conflict("请先结束本地模型或索引任务")
-        cleanup(store, vacuum=payload.get("vacuum") is True)
+        await run_in_threadpool(cleanup, store, vacuum=payload.get("vacuum") is True)
         service.retrieval.cache.clear()
         service.retrieval.dense_cache.clear()
         return await storage()
@@ -416,9 +414,10 @@ def create_app(data_dir=None):
     ):
         from tavern.core.provider import make_provider
 
-        saved_config = store.settings(channel)
+        document = store.settings_document()
+        saved_config = store.settings(channel, document=document)
         if role == "novel_research":
-            novel_config = store.settings_document().story.novel_research
+            novel_config = document.story.novel_research
             saved_config.novel_research = (
                 novel_config.official_model
                 if saved_config._settings_channel == "chatgpt"
@@ -427,7 +426,7 @@ def create_app(data_dir=None):
             if saved_config.novel_research is None:
                 raise ValueError("此渠道的调查模型跟随剧情模型，请检查剧情模型连接")
         if role == "advisor":
-            advisor_config = store.settings_document().shared.advisor
+            advisor_config = document.shared.advisor
             saved_config.advisor = (
                 advisor_config.official_model
                 if saved_config._settings_channel == "chatgpt"
@@ -473,7 +472,7 @@ def create_app(data_dir=None):
             config.capability_key = f"{config.base_url.rstrip('/')}|{config.model}|{mode_key}"
             from tavern.application.settings_api import save_probe
 
-            save_probe(store, role, config, saved_config)
+            await run_in_threadpool(save_probe, store, role, config, saved_config)
             return {
                 "capability": config.capability,
                 "request": captured,
@@ -488,56 +487,41 @@ def create_app(data_dir=None):
         return library.card_summaries(store) if summary else store.cards()
 
     @app.post("/api/cards", status_code=201)
-    async def create_card():
+    def create_card():
         return store.create_card()
 
     @app.post("/api/cards/import")
-    async def import_card(file: UploadFile = File(...)):
-        return store.import_card(await file.read(32 * 1024 * 1024 + 1))
+    def import_card(file: UploadFile = File(...)):
+        return JSONResponse(store.import_card(file.file.read(MAX_BYTES + 1)))
 
     @app.get("/api/cards/{cid}")
-    async def card(cid: str):
-        return store.card(cid)
+    def card(cid: str):
+        return JSONResponse(store.card(cid))
 
     @app.put("/api/cards/{cid}")
-    async def edit_card(cid: str, edit: ContentEdit):
+    def edit_card(cid: str, edit: ContentEdit):
         if edit.expected_revision is None:
             raise ValueError("缺少角色卡版本，请刷新后保存")
-        return store.edit_card(cid, edit.document, edit.expected_revision)
+        return JSONResponse(store.edit_card(cid, edit.document, edit.expected_revision))
 
     @app.post("/api/cards/{cid}/copy")
-    async def copy_card(cid: str):
-        return store.copy_card(cid)
+    def copy_card(cid: str):
+        return JSONResponse(store.copy_card(cid))
 
     @app.put("/api/cards/{cid}/permission")
-    async def permission(cid: str, payload: dict):
-        store.card(cid)
-        with store.connection() as db:
-            db.execute(
-                "UPDATE cards SET permission=?,revision=revision+1 WHERE id=?",
-                (bool(payload.get("enabled")), cid),
-            )
-        return store.card(cid)
+    def permission(cid: str, payload: CardScriptPermission):
+        return JSONResponse(store.set_card_permission(cid, payload.enabled, payload.expected_revision))
 
     @app.post("/api/cards/{cid}/dependencies")
     async def resolve_dependencies(cid: str):
-        return await service.dependencies.resolve(store.card(cid))
+        return await service.dependencies.resolve(await run_in_threadpool(store.card, cid))
 
     @app.get("/api/cards/{cid}/dependencies")
-    async def dependency_manifest(cid: str):
+    def dependency_manifest(cid: str):
         return service.dependencies.read(store.card(cid))
 
-    @app.post("/api/cards/{cid}/lorebook")
-    async def import_lore(cid: str, file: UploadFile = File(...)):
-        card = store.card(cid)
-        book = json.loads(await file.read(4 * 1024 * 1024))
-        upgrade_lore_purposes(book)
-        data = card["document"].get("data", card["document"])
-        data["character_book"] = append_lorebook(data.get("character_book"), book)
-        return store.edit_card(cid, card["document"], card["revision"])
-
     @app.get("/api/cards/{cid}/export")
-    async def export(cid: str):
+    def export(cid: str):
         card = store.card(cid)
         original = (store.root / "blobs" / card["original"]).read_bytes()
         resources = {
@@ -575,20 +559,20 @@ def create_app(data_dir=None):
         return library.session_summaries(store) if summary else store.sessions()
 
     @app.get("/api/personas")
-    async def personas():
+    def personas():
         return store.personas()
 
     @app.post("/api/personas")
-    async def new_persona(edit: PersonaEdit):
+    def new_persona(edit: PersonaEdit):
         return store.save_persona(None, edit)
 
     @app.put("/api/personas/{pid}")
-    async def edit_persona(pid: str, edit: PersonaEdit):
+    def edit_persona(pid: str, edit: PersonaEdit):
         return store.save_persona(pid, edit)
 
     @app.delete("/api/personas/{pid}")
-    async def delete_persona(pid: str):
-        store.delete_persona(pid)
+    def delete_persona(pid: str, expected_version: int | None = Query(None, ge=0)):
+        store.delete_persona(pid, expected_version)
         return {"deleted": True}
 
     @app.post("/api/sessions")
@@ -618,7 +602,7 @@ def create_app(data_dir=None):
         result = await run_in_threadpool(store.session, sid, view="reader" if reader else "full")
         card = result["card_data"]
         if card["permission"] and any("<" in message.get("display", "") for message in result["messages"]):
-            await service.dependencies.resolve(card)
+            manifest = await service.dependencies.resolve(card)
             for message in result["messages"]:
                 if "<" in message.get("display", ""):
                     source = {
@@ -631,7 +615,7 @@ def create_app(data_dir=None):
 
                     parts = split_segments(message["display"], message["story_segments"]["display"])
                     message["display"], message["story_segments"]["display"] = join_segments(
-                        [service.dependencies.markup(source, part) for part in parts]
+                        [service.dependencies.markup(source, part, manifest=manifest) for part in parts]
                     )
                     if reader:
                         message["snapshot"] = reader_snapshot(message["snapshot"])
@@ -647,15 +631,17 @@ def create_app(data_dir=None):
         )
 
     @app.put("/api/sessions/{sid}/cache-breakpoint")
-    async def session_cache_breakpoint(sid: str, payload: SessionCacheBreakpoint):
-        return store.set_cache_breakpoint(
+    def session_cache_breakpoint(sid: str, payload: SessionCacheBreakpoint, changes_only: bool = False):
+        result = store.set_cache_breakpoint(
             sid,
             payload.expected_revision,
             payload.automatic,
             payload.message_id,
             payload.follow_interval,
             payload.reply_offset,
+            changes_only=changes_only,
         )
+        return JSONResponse(result)
 
     @app.delete("/api/sessions/{sid}")
     async def delete_session(sid: str):
@@ -663,12 +649,12 @@ def create_app(data_dir=None):
         return {"deleted": sid}
 
     @app.get("/api/sessions/{sid}/branches")
-    async def branches(sid: str):
+    def branches(sid: str):
         return store.branches(sid)
 
     @app.get("/api/sessions/{sid}/card")
-    async def session_card(sid: str):
-        return store.session_card(sid)
+    def session_card(sid: str):
+        return JSONResponse(store.session_card(sid))
 
     @app.put("/api/sessions/{sid}/script-permission")
     def session_script_permission(sid: str, change: SessionScriptPermission, changes_only: bool = False):
@@ -677,20 +663,37 @@ def create_app(data_dir=None):
         )
 
     @app.post("/api/sessions/{sid}/fork", status_code=201)
-    async def fork_session(sid: str, payload: SessionFork):
-        return store.fork_session(
-            sid, payload.message_id, payload.expected_revision, confirm_novel=payload.confirm_novel
+    def fork_session(sid: str, payload: SessionFork, changes_only: bool = False):
+        result = store.fork_session(
+            sid,
+            payload.message_id,
+            payload.expected_revision,
+            confirm_novel=payload.confirm_novel,
+            changes_only=changes_only,
         )
+        return JSONResponse(result, status_code=201)
 
     @app.put("/api/sessions/{sid}/messages/{mid}/version")
-    async def switch_message_version(sid: str, mid: str, change: RevisionRequest):
-        result = store.switch_message_version(sid, mid, change.head, change.expected_revision)
+    async def switch_message_version(sid: str, mid: str, change: RevisionRequest, reader: bool = False):
+        result = await run_in_threadpool(
+            store.switch_message_version, sid, mid, change.head, change.expected_revision, changes_only=reader
+        )
         await service.story.novel.cancel_invalidated(sid)
-        return result
+        return await session(sid, reader=True) if reader else await run_in_threadpool(JSONResponse, result)
 
-    @app.delete("/api/sessions/{sid}/lore-injections/{anchor_id}/{entry_id}")
-    async def remove_lore_injection(sid: str, anchor_id: str, entry_id: str, change: LoreInjectionRemoval):
-        return store.remove_lore_injection(sid, anchor_id, entry_id, change.expected_revision)
+    @app.delete("/api/sessions/{sid}/lore-injections/{anchor_id}/{entry_id:path}")
+    async def remove_lore_injection(
+        sid: str, anchor_id: str, entry_id: str, change: LoreInjectionRemoval, reader: bool = False
+    ):
+        result = await run_in_threadpool(
+            store.remove_lore_injection,
+            sid,
+            anchor_id,
+            entry_id,
+            change.expected_revision,
+            changes_only=reader,
+        )
+        return await session(sid, reader=True) if reader else await run_in_threadpool(JSONResponse, result)
 
     @app.get("/api/sessions/{sid}/story/messages/{mid}/lore-previews")
     def message_lore(sid: str, mid: str, anchor_id: str, payload: bool = False):
@@ -704,161 +707,29 @@ def create_app(data_dir=None):
 
         return turn_lore_previews(store, sid, tid, anchor_id, payload=payload)
 
-    def session_document(session):
-        return (session["snapshot"].get("content") or {}).get(
-            "document", store.session_card(session["id"])["document"]
-        )
+    from tavern.conversation.card_edits import apply_card_edit, sync_preview
 
-    def commit_session_document(
-        session, document, expected_revision, operation_id, text, reason, worldbooks=None
-    ):
-        """Commit a manual conversation-card edit as one reviewable turn.
-
-        ``worldbooks`` replaces the mounted-library record when the edit mounts,
-        unmounts or reloads library worldbooks.
-        """
-        import copy
-
-        from tavern.character.card_workflow import validate_document
-        from tavern.character.worldbooks import REGISTRY
-        from tavern.conversation.update_review import finish_turn
-        from tavern.storage.message_copy import latest_version
-        from tavern.storage.store import uid
-
-        validate_document(document)
-        req = TurnRequest(
-            text=text,
-            expected_revision=expected_revision,
-            operation_id=operation_id or uid(),
-            allow_content_edit=True,
-        )
-        tid, created = store.create_turn(session["id"], req, model_task=False)
-        if not created:
-            return store.session(session["id"])
-        try:
-            store.set_turn(tid, status="running")
-            snapshot = copy.deepcopy(session["snapshot"])
-            snapshot["content"] = {"document": document, "reason": reason, "turn": tid}
-            if worldbooks is not None:
-                snapshot[REGISTRY] = worldbooks
-            message = {**session["messages"][-1], "id": uid(), "snapshot": snapshot}
-            pending = {
-                "messages": [message],
-                "before": session["snapshot"],
-                "reason": reason,
-                **latest_version(session, message),
-            }
-            finish_turn(store, tid, session, pending, snapshot)
-        except Exception as error:
-            store.set_turn(tid, status="error", error=str(error))
-            raise
-        return store.session(session["id"])
+    async def edited_session(sid: str, change: ContentEdit | SessionWorldbooks | CardSync, reader: bool):
+        await run_in_threadpool(apply_card_edit, store, sid, change)
+        if reader:
+            return await session(sid, reader=True)
+        return await run_in_threadpool(lambda: JSONResponse(store.session(sid)))
 
     @app.put("/api/sessions/{sid}/lorebook")
-    async def edit_session_lore(sid: str, change: ContentEdit):
-        import copy
-
-        if change.expected_revision is None:
-            raise ValueError("缺少对话版本")
-        session = store.session(sid)
-        document = copy.deepcopy(session_document(session))
-        document.get("data", document)["character_book"] = normalize(change.document).get(
-            "character_book", {}
-        )
-        return commit_session_document(
-            session,
-            document,
-            change.expected_revision,
-            change.operation_id,
-            "编辑对话世界书",
-            "手工编辑对话世界书",
-        )
+    async def edit_session_lore(sid: str, change: ContentEdit, reader: bool = False):
+        return await edited_session(sid, change, reader)
 
     @app.put("/api/sessions/{sid}/worldbooks")
-    async def session_worldbooks(sid: str, change: SessionWorldbooks):
-        from tavern.character.worldbooks import REGISTRY, apply_mounts
-        from tavern.storage.worldbooks import read as read_worldbook
-
-        session = store.session(sid)
-        registry = session["snapshot"].get(REGISTRY, [])
-        names = {item["id"]: item["name"] for item in registry}
-        if set(names) == set(change.worldbook_ids) and not change.reload:
-            raise ValueError("挂载选择没有变化")
-        with store.connection() as db:
-            # Copies are taken now; later library edits never reach this story.
-            rows = {
-                wid: read_worldbook(db, wid)
-                for wid in change.worldbook_ids
-                if wid not in names or wid in change.reload
-            }
-        document, mounted = apply_mounts(
-            session_document(session), registry, change.worldbook_ids, change.reload, rows
-        )
-        groups = (
-            ("挂载", [rows[wid]["name"] for wid in change.worldbook_ids if wid not in names]),
-            ("卸载", [name for wid, name in names.items() if wid not in change.worldbook_ids]),
-            ("重新载入", [rows[wid]["name"] for wid in change.reload]),
-        )
-        reason = "；".join(f"{label}「{'」「'.join(items)}」" for label, items in groups if items)
-        return commit_session_document(
-            session,
-            document,
-            change.expected_revision,
-            change.operation_id,
-            "调整挂载世界书",
-            reason,
-            worldbooks=mounted,
-        )
-
-    def shelf_card(session):
-        # Stories keep their own card copy after the shelf card is deleted.
-        try:
-            return store.card(session["card"])
-        except KeyError:
-            raise NotFound("书架角色卡已删除，无法同步") from None
+    async def session_worldbooks(sid: str, change: SessionWorldbooks, reader: bool = False):
+        return await edited_session(sid, change, reader)
 
     @app.get("/api/sessions/{sid}/card-sync")
-    async def card_sync_items(sid: str):
-        from tavern.character.card_sync import sync_items
-        from tavern.character.worldbooks import mounted_ids
-
-        session = store.session(sid)
-        card = shelf_card(session)
-        items = sync_items(
-            store.session_card(sid)["document"],
-            session_document(session),
-            card["document"],
-            mounted_ids(session["snapshot"]),
-        )
-        return {
-            "card": {"id": card["id"], "name": card["name"], "revision": card["revision"]},
-            "items": items,
-        }
+    def card_sync_items(sid: str):
+        return JSONResponse(sync_preview(store, sid))
 
     @app.post("/api/sessions/{sid}/card-sync")
-    async def sync_session_card(sid: str, change: CardSync):
-        from tavern.character.card_sync import apply_sync
-        from tavern.character.worldbooks import mounted_ids
-
-        session = store.session(sid)
-        card = shelf_card(session)
-        if card["revision"] != change.card_revision:
-            raise Conflict("书架角色卡已更新，请重新打开同步")
-        document = apply_sync(
-            store.session_card(sid)["document"],
-            session_document(session),
-            card["document"],
-            change.keys,
-            mounted_ids(session["snapshot"]),
-        )
-        return commit_session_document(
-            session,
-            document,
-            change.expected_revision,
-            change.operation_id,
-            "同步书架角色卡",
-            f"从书架角色卡同步 {len(set(change.keys))} 项",
-        )
+    async def sync_session_card(sid: str, change: CardSync, reader: bool = False):
+        return await edited_session(sid, change, reader)
 
     @app.put("/api/sessions/{sid}/head")
     async def switch_branch(sid: str, change: RevisionRequest):
@@ -966,18 +837,16 @@ def create_app(data_dir=None):
         return result
 
     @app.get("/api/sessions/{sid}/work-records")
-    async def work_records(sid: str, before: str | None = None, limit: int = Query(20, ge=1, le=50)):
+    def work_records(sid: str, before: str | None = None, limit: int = Query(20, ge=1, le=50)):
         return store.work_turns(sid, before, limit)
 
     @app.get("/api/sessions/{sid}/work-records/{tid}/events")
-    async def work_events(
-        sid: str, tid: str, after: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)
-    ):
+    def work_events(sid: str, tid: str, after: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
         return store.work_events(sid, tid, after, limit)
 
     @app.get("/api/sessions/{sid}/work-records/{tid}/events/{seq}")
-    async def work_event_payload(sid: str, tid: str, seq: int):
-        return store.work_event_payload(sid, tid, seq)
+    def work_event_payload(sid: str, tid: str, seq: int):
+        return JSONResponse(store.work_event_payload(sid, tid, seq))
 
     @app.post("/api/turns/{tid}/cancel")
     async def cancel(tid: str, reader: bool = False):
@@ -985,8 +854,8 @@ def create_app(data_dir=None):
         return await run_in_threadpool(store.turn, tid, reader=reader)
 
     @app.post("/api/turns/{tid}/review")
-    def review(tid: str, payload: dict, reader: bool = False):
-        return store.review_turn(tid, bool(payload.get("accept")), reader=reader)
+    def review(tid: str, payload: TurnReview, reader: bool = False):
+        return store.review_turn(tid, payload.accept, reader=reader)
 
     @app.get("/api/turns/{tid}/events")
     async def event_stream(tid: str, request: Request, after: int = 0, reader: bool = False):

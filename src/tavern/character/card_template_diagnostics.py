@@ -2,7 +2,7 @@
 
 import re
 
-from tavern.character.cards import lore_entries, lore_title, normalize
+from tavern.character.cards import card_view, lore_title
 
 TAG = re.compile(r"<%|<#escape-ejs>", re.I)
 TITLE = re.compile(r"^\s*(?:\[(?:GENERATE|RENDER)[:\]]|@INJECT\b|\[InitialVariables]|\[Preprocessing])", re.I)
@@ -18,8 +18,8 @@ FIELDS = (
 )
 
 
-def template_warnings(document):
-    data = normalize(document)
+def template_warnings(document, entries):
+    data = card_view(document)
     texts = [(key, data.get(key, "")) for key in FIELDS]
     openings = [data.get("first_mes", ""), *data.get("alternate_greetings", [])]
     texts.extend(
@@ -28,7 +28,7 @@ def template_warnings(document):
     locations = [key for key, text in texts if TAG.search(text)]
     # Disabled entries are included: a plugin compatibility setting makes special
     # entries effective only while disabled. Ordinals keep entry IDs out of model text.
-    for i, entry in enumerate(lore_entries(document)):
+    for i, entry in enumerate(entries):
         content = entry.get("content", "")
         if TAG.search(content) or TITLE.match(lore_title(entry)) or DECORATOR.match(content.lstrip()):
             locations.append(f"世界书第 {i + 1} 条")

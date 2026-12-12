@@ -168,6 +168,8 @@ def runtime_code(value):
     text = unescape(value)
     if CODE.search(text):
         return True
+    if "<" not in text:
+        return False
     parser = ExecutionHTML()
     parser.feed(text)
     return parser.executable
@@ -177,10 +179,19 @@ def card_data(document):
     return document.get("data", document) if document.get("spec") else document
 
 
+def character_field(document, field):
+    value = card_data(document).get(field)
+    if runtime_code(value):
+        raise ToolError("PROTECTED_TARGET", "该设定字段含执行脚本或变量指令，不能通过设定编辑工具读取或修改")
+    return value
+
+
 def entry_rows(document):
     entries = (card_data(document).get("character_book") or {}).get("entries", [])
     slots = list(entries.items()) if isinstance(entries, dict) else list(enumerate(entries))
-    effective = lore_entries(document)
+    # Editors mutate only raw slots in the staged document. The effective
+    # fields are read-only lookup data, including their nested extensions.
+    effective = lore_entries(document, read_only=True)
     identities = [entry["id"] for entry in effective]
     if len(identities) != len(set(identities)):
         raise ToolError("INVALID_REFERENCE", "世界书条目身份重复，无法安全定位；请先由用户修正")
@@ -220,18 +231,14 @@ class ContentEditor:
         self.owner, self.reads = owner, reads
 
     def character(self, field):
-        value = card_data(self.owner.document).get(field)
-        if runtime_code(value):
-            raise ToolError(
-                "PROTECTED_TARGET", "该设定字段含执行脚本或变量指令，不能通过设定编辑工具读取或修改"
-            )
-        return value
+        return character_field(self.owner.document, field)
 
     def resolve(self, ref, *, document=None, refs=None):
         document = self.owner.document if document is None else document
-        refs = lore_references(document, self.owner.state) if refs is None else refs
+        rows = entry_rows(document)
+        refs = lore_references(document, self.owner.state, rows=rows) if refs is None else refs
         identity = refs.get(ref)
-        row = next((row for row in entry_rows(document) if row[2]["id"] == identity), None)
+        row = next((row for row in rows if row[2]["id"] == identity), None)
         if row is None:
             raise ToolError("INVALID_REFERENCE", "世界书引用无效或条目已删除；请重新定位目标条目")
         if not editable_entry(row[1], row[2]):
@@ -241,12 +248,14 @@ class ContentEditor:
         return row
 
     def rows(self):
+        rows = entry_rows(self.owner.document)
         refs = {
-            identity: ref for ref, identity in lore_references(self.owner.document, self.owner.state).items()
+            identity: ref
+            for ref, identity in lore_references(self.owner.document, self.owner.state, rows=rows).items()
         }
         return [
             {"ref": refs[entry["id"]], **entry_view(entry)}
-            for _, raw, entry in entry_rows(self.owner.document)
+            for _, raw, entry in rows
             if editable_entry(raw, entry)
         ]
 

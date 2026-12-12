@@ -2,6 +2,7 @@
 
 import json
 
+from tavern.core.channels import profile_key
 from tavern.core.errors import NotFound
 from tavern.core.message_adapter import MessageAdapterConfig, catalog
 
@@ -42,17 +43,16 @@ class MessageAdapters:
                     )
 
     def create_message_adapter(self, db, kind, owner):
-        from tavern.core.settings import SettingsDocument
-
-        document = SettingsDocument.model_validate_json(
-            db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0]
-        )
-        lane, profile = (
-            ("card_author", document.shared.card_author)
-            if kind == "editor"
-            else ("story", document.story.model)
-        )
-        config = {lane: profile.message_adapter.model_dump()}
+        document = self.settings_document(db=db)
+        if kind == "editor":
+            lane, profile = "card_author", document.shared.card_author
+        else:
+            channel = db.execute("SELECT channel_origin FROM sessions WHERE id=?", (owner,)).fetchone()[0]
+            lane, profile = "story", getattr(document.story, profile_key("story", channel))
+        # An official story can be created before its provider is configured.
+        # In that case use protocol defaults, never the other channel's overrides.
+        adapter = profile.message_adapter if profile else MessageAdapterConfig()
+        config = {lane: adapter.model_dump()}
         db.execute(
             "INSERT OR IGNORE INTO message_adapter_configs(owner_kind,owner_id,config) VALUES (?,?,?)",
             (kind, owner, json.dumps(config, ensure_ascii=False)),
@@ -62,8 +62,11 @@ class MessageAdapters:
         if kind not in ("story", "editor"):
             raise ValueError("未知消息适配设置范围")
         with self.connection() as db:
+            db.execute("BEGIN")
             table = "sessions" if kind == "story" else "card_author_conversations"
-            row = db.execute(f"SELECT * FROM {table} WHERE id=?", (owner,)).fetchone()
+            row = db.execute(
+                f"SELECT channel_origin,model_selection FROM {table} WHERE id=?", (owner,)
+            ).fetchone()
             if row is None:
                 raise NotFound("对话不存在")
             saved = db.execute(
@@ -72,11 +75,15 @@ class MessageAdapters:
             if saved is None:
                 raise ValueError("对话消息适配设置尚未初始化")
             config = json.loads(saved["config"])
-        document = self.settings_document()
-        profiles = {
-            "story": document.story.model,
-            "card_author": document.shared.card_author,
-        }
+            document = self.settings_document(db=db)
+        if row["channel_origin"] == "chatgpt":
+            api_mode = "responses"
+        else:
+            profile = document.story.model if kind == "story" else document.shared.card_author
+            selection = json.loads(row["model_selection"])
+            api_mode = (
+                profile.for_provider(selection["provider_id"]).api_mode if selection else profile.api_mode
+            )
         labels = {
             "story": "游玩",
             "card_author": "制卡 agent",
@@ -88,7 +95,7 @@ class MessageAdapters:
                 {
                     "id": lane,
                     "label": labels[lane],
-                    "api_mode": profiles[lane].api_mode,
+                    "api_mode": api_mode,
                     "types": catalog(
                         lane,
                         list(

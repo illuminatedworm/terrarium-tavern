@@ -150,7 +150,10 @@ def test_shelf_sync_keeps_story_changes_unless_selected_and_full_selection_overw
             "first_mes": "开场",
             "character_book": {"entries": {"a": {"content": "旧 A"}, "b": {"content": "旧 B"}}},
             "extensions": {
-                "regex_scripts": [{"id": "r1", "findRegex": "1"}, {"id": "r2", "findRegex": "2"}],
+                "regex_scripts": [
+                    {"id": "r1", "findRegex": "1", "disabled": 0},
+                    {"id": "r2", "findRegex": "2"},
+                ],
                 "tavern_helper": [["scripts", []], ["variables", {"好感": 0}]],
             },
         },
@@ -163,7 +166,10 @@ def test_shelf_sync_keeps_story_changes_unless_selected_and_full_selection_overw
     data.update(description="新描述", first_mes="新开场", creator_notes="不同步")
     data["character_book"]["entries"]["a"]["content"] = "新 A"
     data["character_book"]["entries"]["n"] = {"content": "书架新增"}
-    data["extensions"]["regex_scripts"] = [{"id": "r2", "findRegex": "2"}, {"id": "r1", "findRegex": "1!"}]
+    data["extensions"]["regex_scripts"] = [
+        {"id": "r2", "findRegex": "2"},
+        {"id": "r1", "findRegex": "1", "disabled": False},
+    ]
     data["extensions"]["tavern_helper"][0] = ["scripts", [{"name": "面板"}]]
     originals = copy.deepcopy((base, story, shelf))
 
@@ -188,6 +194,7 @@ def test_shelf_sync_keeps_story_changes_unless_selected_and_full_selection_overw
         "n": "书架新增",
     }
     assert merged["extensions"]["regex_scripts"] == data["extensions"]["regex_scripts"]
+    assert merged["extensions"]["regex_scripts"][1]["disabled"] is False
     assert merged["extensions"]["tavern_helper"] == [
         ["scripts", [{"name": "面板"}]],
         ["variables", {"好感": 0}],
@@ -371,7 +378,7 @@ async def test_adjusting_mounts_touches_only_that_books_copies_and_versions_rest
             "expected_revision": store.session(sid)["revision"],
             "operation_id": operation,
         }
-        return await client.put(f"/api/sessions/{sid}/worldbooks", json=payload)
+        return await client.put(f"/api/sessions/{sid}/worldbooks?reader=true", json=payload)
 
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
@@ -390,6 +397,8 @@ async def test_adjusting_mounts_touches_only_that_books_copies_and_versions_rest
             response = await mount(client, [first["id"], second["id"]], [first["id"]], "reload")
             assert response.status_code == 200, response.text
             assert contents(response.json()) == ["卡片设定", "对话新增", "甲二", "乙一"]
+            assert "story" not in response.json()["messages"][-1]["snapshot"]
+            assert response.json()["snapshot"]["story"] == session["snapshot"]["story"]
             assert [item["revision"] for item in response.json()["snapshot"]["worldbooks"]] == [1, 0]
             reloaded = response.json()["head"]
             response = await mount(client, [second["id"]], operation="unmount")

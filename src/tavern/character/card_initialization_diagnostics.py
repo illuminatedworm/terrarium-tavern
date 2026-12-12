@@ -2,7 +2,7 @@
 
 import re
 
-from tavern.character.cards import normalize
+from tavern.character.cards import card_view
 
 INIT = re.compile(r"<initvar\b", re.I)
 INIT_END = re.compile(r"</initvar\s*>", re.I)
@@ -10,7 +10,7 @@ UPDATE = re.compile(r"<(?:UpdateVariable|JSONPatch)\b|_\.(?:set|add|insert|delet
 
 
 def initialization_warnings(document):
-    data = normalize(document)
+    data = card_view(document)
     warnings = []
     for index, text in enumerate([data.get("first_mes", ""), *data.get("alternate_greetings", [])]):
         location = "first_mes" if index == 0 else f"alternate_greetings[{index - 1}]"
