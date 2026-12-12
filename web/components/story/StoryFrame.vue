@@ -357,6 +357,17 @@ onBeforeUnmount(() => {
   clearAssets();
   saved?.release();
 });
+// A single session refresh can replace both the selected snapshot and the
+// history array. Keep history shallow and dispatch one live-state update.
+let buildQueued = false;
+function scheduleBuild() {
+  if (buildQueued) return;
+  buildQueued = true;
+  queueMicrotask(() => {
+    buildQueued = false;
+    if (!disposed) void build();
+  });
+}
 watch(
   () => [
     props.session.id,
@@ -371,13 +382,13 @@ watch(
     props.expandFirstLevel,
     props.findInDialogue,
   ],
-  () => void build(),
+  scheduleBuild,
   { immediate: true, deep: true },
 );
 watch(
   () => props.session.messages,
   () => {
-    if (capabilities.value.liveState) void build();
+    if (capabilities.value.liveState) scheduleBuild();
   },
 );
 </script>

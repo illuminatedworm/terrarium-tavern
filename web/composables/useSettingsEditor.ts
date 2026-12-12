@@ -219,9 +219,15 @@ export function useSettingsEditor(updated: (settings: SettingsDocument) => void)
     return (
       !!draft.value &&
       !!baseline.value &&
-      (page.paths.some(
-        (path) => !equal(getPath(draft.value![page.scope], path), getPath(baseline.value![page.scope], path)),
-      ) ||
+      (page.paths.some((path) => {
+        const current = getPath(draft.value![page.scope], path);
+        if (path === 'official_model.message_adapter') {
+          if (!draft.value!.story.official_model) return false;
+          const story = baseline.value!.story;
+          return !equal(current, (story.official_model ?? story.model).message_adapter);
+        }
+        return !equal(current, getPath(baseline.value![page.scope], path));
+      }) ||
         textDirty.value.some((key) =>
           page.paths.some(
             (path) => key === `${page.scope}.${path}` || key.startsWith(`${page.scope}.${path}.`),

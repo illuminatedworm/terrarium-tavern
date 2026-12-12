@@ -3,6 +3,7 @@ import AppModal from '../common/AppModal.vue';
 import Icon from '../common/Icon.vue';
 import { computed, onMounted, ref } from 'vue';
 import { api } from '../../lib/api';
+import { previewCardData } from '../../lib/cardPreview';
 import type { WorldbookMount, WorldbookSummary } from '../../lib/types';
 
 /**
@@ -25,7 +26,7 @@ const available = computed(() =>
 );
 // Mounted copies always carry an explicit ID (and `extensions.id` when the source had one).
 const present = computed(() => {
-  const entries = (props.document.data || props.document).character_book?.entries || [];
+  const entries = previewCardData(props.document).character_book?.entries || [];
   return new Set(
     (Array.isArray(entries) ? entries : Object.values(entries)).map((entry: any) =>
       String(entry.extensions?.id ?? entry.id),
@@ -52,7 +53,7 @@ const changed = computed(
 
 function status(item: WorldbookMount) {
   const book = libraryById.value.get(item.id);
-  if (!book) return '书库中已删除';
+  if (!book) return '当前书库中找不到原书';
   if (book.revision !== item.revision) return '书库已更新';
   return '与挂载时一致';
 }
@@ -83,7 +84,7 @@ async function submit() {
   error.value = '';
   try {
     const updated = await api(
-      `/sessions/${props.session.id}/worldbooks`,
+      `/sessions/${props.session.id}/worldbooks?reader=true`,
       { ...payload.value, expected_revision: props.session.revision, operation_id: crypto.randomUUID() },
       'PUT',
     );

@@ -2,8 +2,9 @@
 import Icon from '../common/Icon.vue';
 import LoreBookEditor from './LoreBookEditor.vue';
 import { useTimedError } from '../../composables/useTimedError';
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, toRaw, watch } from 'vue';
 import { api } from '../../lib/api';
+import { createFormDraft } from '../../lib/formDraft';
 import { downloadLink } from '../../lib/download';
 import { emptyLoreFilter } from '../../lib/loreFilter';
 import type { Worldbook } from '../../lib/types';
@@ -15,9 +16,10 @@ const emit = defineEmits<{ saved: [book: Worldbook]; back: [] }>();
 const saved = ref<Worldbook>(clone(props.worldbook));
 const name = ref(saved.value.name),
   book = ref<any>(clone(saved.value.book));
-// The revision the edits started from; a draft restored from an older revision
-// must fail with a conflict instead of overwriting newer library content.
-let baseRevision = saved.value.revision;
+let alive = true;
+onBeforeUnmount(() => {
+  alive = false;
+});
 const loreFilter = ref(emptyLoreFilter());
 const loreEditor = ref<InstanceType<typeof LoreBookEditor>>();
 const busy = ref(false),
@@ -25,31 +27,28 @@ const busy = ref(false),
   error = ref(''),
   notice = ref('');
 const draftKey = `tavern-worldbook-draft-${props.worldbook.id}`;
+const formDraft = createFormDraft(draftKey, saved.value.revision, (draft) => {
+  if (
+    typeof draft.name !== 'string' ||
+    !draft.book ||
+    typeof draft.book !== 'object' ||
+    Array.isArray(draft.book)
+  )
+    throw new TypeError('无效世界书草稿');
+  name.value = draft.name;
+  book.value = draft.book;
+  notice.value = '已恢复这个标签页中的未保存草稿。';
+});
+const { conflict, storageError } = formDraft;
 const entryCount = computed(() => Object.keys(book.value.entries || {}).length);
+const savedJson = computed(() => JSON.stringify(toRaw(saved.value.book)));
+const bookJson = computed(() => JSON.stringify(book.value));
 const hasUnsavedChanges = computed(
-  () => name.value !== saved.value.name || JSON.stringify(book.value) !== JSON.stringify(saved.value.book),
+  () => name.value !== saved.value.name || bookJson.value !== savedJson.value,
 );
-try {
-  const draft = sessionStorage.getItem(draftKey);
-  if (draft) {
-    ({ name: name.value, book: book.value, revision: baseRevision } = JSON.parse(draft));
-    notice.value = '已恢复这个标签页中的未保存草稿。';
-  }
-} catch {
-  /* A malformed local draft does not block the saved worldbook. */
-}
-watch(
-  [name, book],
-  () => {
-    if (hasUnsavedChanges.value)
-      sessionStorage.setItem(
-        draftKey,
-        JSON.stringify({ name: name.value, book: book.value, revision: baseRevision }),
-      );
-    else sessionStorage.removeItem(draftKey);
-  },
-  { deep: true },
-);
+watch([name, bookJson], () => {
+  formDraft.write(hasUnsavedChanges.value ? { name: name.value, book: toRaw(book.value) } : null);
+});
 async function save() {
   if (busy.value) return;
   busy.value = true;
@@ -58,14 +57,14 @@ async function save() {
     // A conflict keeps the draft in this tab, so the user can reload and reapply it.
     const result: Worldbook = await api(
       `/worldbooks/${saved.value.id}`,
-      { name: name.value, book: book.value, expected_revision: baseRevision },
+      { name: name.value, book: book.value, expected_revision: formDraft.revision.value },
       'PUT',
     );
+    if (!alive) return;
     saved.value = result;
-    baseRevision = result.revision;
     name.value = result.name;
     book.value = clone(result.book);
-    sessionStorage.removeItem(draftKey);
+    formDraft.reset(result.revision);
     notice.value = '世界书已保存。已挂载它的对话不会自动更新，可在对话中重新载入。';
     emit('saved', result);
   } catch (e: any) {
@@ -81,11 +80,11 @@ async function restore() {
   try {
     // Fetch before clearing the draft so a failed reload preserves all edits.
     const latest: Worldbook = await api(`/worldbooks/${saved.value.id}`);
+    if (!alive) return;
     saved.value = latest;
-    baseRevision = latest.revision;
     name.value = latest.name;
     book.value = clone(latest.book);
-    sessionStorage.removeItem(draftKey);
+    formDraft.reset(latest.revision);
     loreEditor.value?.close();
     confirmingRestore.value = false;
     notice.value = '已放弃未保存修改，恢复已保存的世界书。';
@@ -126,18 +125,26 @@ useTimedError(error);
           <button class="danger" :disabled="busy" @click="restore">确认放弃修改</button>
           <button :disabled="busy" @click="confirmingRestore = false">继续编辑</button>
         </template>
-        <button v-else :disabled="busy || !hasUnsavedChanges" @click="confirmingRestore = true">
+        <button
+          v-else
+          :disabled="busy || (!conflict && !hasUnsavedChanges)"
+          @click="confirmingRestore = true"
+        >
           <Icon name="refresh" :size="15" />恢复原稿状态
         </button>
-        <button class="primary" :disabled="busy || !name.trim()" @click="save">
+        <button class="primary" :disabled="busy || conflict || !name.trim()" @click="save">
           {{ busy ? '正在保存…' : '保存世界书' }}
         </button>
       </div>
     </div>
     <AppNotification :message="error" />
     <AppNotification :message="notice" />
+    <p v-if="conflict" class="error" role="alert">
+      草稿版本与当前内容不符或缺少版本记录。请先复制需要保留的修改，再点“恢复原稿状态”并重新应用。
+    </p>
+    <p v-if="storageError" class="error" role="alert">{{ storageError }}</p>
     <div class="editor-layout character-editor-layout">
-      <div class="editor-fields">
+      <div class="editor-fields" :inert="busy">
         <label>世界书名称<input v-model="name" maxlength="200" /></label>
         <LoreBookEditor
           ref="loreEditor"

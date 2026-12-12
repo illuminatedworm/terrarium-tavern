@@ -11,6 +11,8 @@ import {
   onBeforeUnmount,
   provide,
   ref,
+  type AsyncComponentLoader,
+  type Component,
   watch,
 } from 'vue';
 import { useContextOperations } from './composables/useContextOperations';
@@ -42,7 +44,6 @@ import { cacheRetention } from './lib/cachePolicy';
 import { historyMessageIntervals } from './lib/storyHistory';
 import LoreInjectionRecords from './components/records/LoreInjectionRecords.vue';
 import { dialogueLoreRecords, type LoreRecord } from './lib/loreRecords';
-import ContextPreview from './components/story/ContextPreview.vue';
 import StoryDialogue from './components/story/StoryDialogue.vue';
 import DialogueMessage from './components/story/DialogueMessage.vue';
 import { useStoryMedia } from './composables/useStoryMedia';
@@ -62,11 +63,9 @@ import { clampRightWidth, defaultReadingLayout, type ReadingLayout } from './lib
 import ReadingLayoutPanel from './components/settings/ReadingLayoutPanel.vue';
 import ConversationModelControls from './components/settings/ConversationModelControls.vue';
 import TurnReview from './components/story/TurnReview.vue';
-import ConversationMessageAdapter from './components/settings/ConversationMessageAdapter.vue';
 import CharacterPortrait from './components/character/CharacterPortrait.vue';
 import Icon from './components/common/Icon.vue';
 import { sessionPortraitUrl } from './lib/portraits';
-import StoryWizard from './components/story/StoryWizard.vue';
 import MvuInspector from './components/story/MvuInspector.vue';
 import SceneInspector from './components/story/SceneInspector.vue';
 import SessionOptions, { type SessionOptionsDraft } from './components/story/SessionOptions.vue';
@@ -82,18 +81,17 @@ import CardList from './components/character/CardList.vue';
 import CardConversationList from './components/character/CardConversationList.vue';
 import WorldbookList from './components/character/WorldbookList.vue';
 import StoryLoading from './components/story/StoryLoading.vue';
-import PersonaEditor from './components/settings/PersonaEditor.vue';
-import WorkRecords from './components/records/WorkRecords.vue';
 import AppModal from './components/common/AppModal.vue';
 import StartupWarmup from './components/story/StartupWarmup.vue';
 import {
   observeTurn,
+  requestScope,
   turnContextInput,
   turnDraft,
   type TraceEvent,
   type TurnContextInput,
 } from './lib/turnStream';
-import { createSessionController, StaleView } from './lib/sessionController';
+import { createSessionController, createStoryComposer, StaleView } from './lib/sessionController';
 import { contextKind, groupContext, summarizeBudgetSources } from './lib/contextPreview';
 import { localEstimateSources } from './lib/localEstimate';
 import type {
@@ -115,46 +113,38 @@ import type {
   WorldbookSummary,
 } from './lib/types';
 
-const SettingsPanel = defineAsyncComponent({
-  loader: () => import('./components/settings/SettingsPanel.vue'),
-  delay: 0,
-  loadingComponent: { render: () => h('p', { role: 'status' }, '正在加载设置…') },
-  errorComponent: { render: () => h('p', { role: 'alert' }, '设置页面加载失败，请刷新页面后重试。') },
-});
-const AdvisorPanel = defineAsyncComponent(() => import('./components/story/AdvisorPanel.vue'));
-const NovelPanel = defineAsyncComponent(() => import('./components/story/NovelPanel.vue'));
-const StoryTools = defineAsyncComponent(() => import('./components/story/StoryTools.vue'));
-const MediaSettings = defineAsyncComponent(() => import('./components/story/MediaSettings.vue'));
-const CacheBreakpointPanel = defineAsyncComponent(
+// A saved story can open without loading the creation wizard and the independent
+// editing, inspection and record views. Keep component props and emits inferred.
+function onDemand<T extends Component>(label: string, loader: AsyncComponentLoader<T>) {
+  return defineAsyncComponent<T>({
+    loader,
+    delay: 0,
+    loadingComponent: { render: () => h('p', { role: 'status' }, `正在加载${label}…`) },
+    errorComponent: { render: () => h('p', { role: 'alert' }, `${label}加载失败，请刷新页面后重试。`) },
+  });
+}
+const SettingsPanel = onDemand('设置', () => import('./components/settings/SettingsPanel.vue'));
+const StoryWizard = onDemand('新故事向导', () => import('./components/story/StoryWizard.vue'));
+const PersonaEditor = onDemand('用户角色', () => import('./components/settings/PersonaEditor.vue'));
+const WorkRecords = onDemand('工作记录', () => import('./components/records/WorkRecords.vue'));
+const ContextPreview = onDemand('上下文预览', () => import('./components/story/ContextPreview.vue'));
+const ConversationMessageAdapter = onDemand(
+  '消息适配',
+  () => import('./components/settings/ConversationMessageAdapter.vue'),
+);
+const AdvisorPanel = onDemand('参谋 agent', () => import('./components/story/AdvisorPanel.vue'));
+const NovelPanel = onDemand('资料调查', () => import('./components/story/NovelPanel.vue'));
+const StoryTools = onDemand('剧情工具', () => import('./components/story/StoryTools.vue'));
+const MediaSettings = onDemand('配音与生图', () => import('./components/story/MediaSettings.vue'));
+const CacheBreakpointPanel = onDemand(
+  '缓存断点',
   () => import('./components/story/CacheBreakpointPanel.vue'),
 );
+const ShareDialog = onDemand('分享对话', () => import('./components/story/ShareDialog.vue'));
+const CharacterEditor = onDemand('角色卡编辑器', () => import('./components/character/CharacterEditor.vue'));
+const WorldbookEditor = onDemand('世界书编辑器', () => import('./components/character/WorldbookEditor.vue'));
+const CardWorkspace = onDemand('制卡 agent', () => import('./components/character/CardWorkspace.vue'));
 let stopNovelObservation: (() => void) | undefined;
-const ShareDialog = defineAsyncComponent({
-  loader: () => import('./components/story/ShareDialog.vue'),
-  delay: 0,
-  loadingComponent: { render: () => h('p', { role: 'status' }, '正在加载分享对话…') },
-  errorComponent: { render: () => h('p', { role: 'alert' }, '分享对话加载失败，请刷新页面后重试。') },
-});
-// Editing surfaces are independent of the story reader; load their code only
-// when opened, just as we do for settings.
-const CharacterEditor = defineAsyncComponent({
-  loader: () => import('./components/character/CharacterEditor.vue'),
-  delay: 0,
-  loadingComponent: { render: () => h('p', { role: 'status' }, '正在加载角色卡编辑器…') },
-  errorComponent: { render: () => h('p', { role: 'alert' }, '角色卡编辑器加载失败，请刷新页面后重试。') },
-});
-const WorldbookEditor = defineAsyncComponent({
-  loader: () => import('./components/character/WorldbookEditor.vue'),
-  delay: 0,
-  loadingComponent: { render: () => h('p', { role: 'status' }, '正在加载世界书编辑器…') },
-  errorComponent: { render: () => h('p', { role: 'alert' }, '世界书编辑器加载失败，请刷新页面后重试。') },
-});
-const CardWorkspace = defineAsyncComponent({
-  loader: () => import('./components/character/CardWorkspace.vue'),
-  delay: 0,
-  loadingComponent: { render: () => h('p', { role: 'status' }, '正在加载制卡界面…') },
-  errorComponent: { render: () => h('p', { role: 'alert' }, '制卡界面加载失败，请刷新页面后重试。') },
-});
 
 const orphanDrafts = ref<OrphanDraft[]>([]);
 const worldbooks = ref<WorldbookSummary[]>([]),
@@ -165,7 +155,8 @@ const deletingCardConversationId = ref('');
 const cards = ref<CardSummary[]>([]),
   sessions = ref<SessionSummary[]>([]),
   session = ref<Session | null>(null);
-let cardLibraryRead = 0;
+let cardLibraryRead = 0,
+  sessionListRead = 0;
 const sessionCard = computed(() => session.value?.card_data ?? null);
 const sessionPortraits = computed(() =>
   Object.fromEntries(sessions.value.map((s) => [s.id, sessionPortraitUrl(s)])),
@@ -230,7 +221,7 @@ async function classifyChannel(channel: Channel) {
       'PUT',
     );
     applyFullSession(updated);
-    sessions.value = await api('/sessions?summary=true');
+    await refreshSessions();
   } catch (e: any) {
     notify(e.message);
   }
@@ -253,11 +244,9 @@ const eligibleCacheReplies = computed(() => {
       .map((message) => message.id),
   );
 });
-const input = ref(''),
-  // Out-of-character text sent with the input; collapsing the field keeps it.
-  ooc = ref(''),
-  oocOpen = ref(false),
-  error = ref(''),
+const storyComposer = createStoryComposer();
+const { input, ooc, oocOpen, regenerateNote } = storyComposer;
+const error = ref(''),
   busy = ref(false),
   activeTurn = ref<TurnRecord | null>(null),
   draft = ref('');
@@ -393,8 +382,10 @@ watch(contextBusy, (working) => {
 const contextEstimateError = ref('');
 let contextStatsRequest = 0;
 let contextRefreshTimer: ReturnType<typeof setTimeout> | undefined;
-watch([input, ooc], () => {
+watch([input, ooc, () => session.value?.id], ([, , id], [, , previous]) => {
   clearTimeout(contextRefreshTimer);
+  // Opening a story already requests statistics with its restored draft.
+  if (!id || id !== previous || busy.value) return;
   contextRefreshTimer = setTimeout(() => {
     if (!busy.value) void refreshContextStats();
   }, 350);
@@ -407,7 +398,10 @@ const turnContinuation = createTurnContinuation();
 const pendingContinuation = turnContinuation.pending;
 watch(
   () => session.value?.id,
-  () => turnContinuation.cancel(),
+  (id) => {
+    turnContinuation.cancel();
+    storyComposer.select(id);
+  },
   { flush: 'sync' },
 );
 const storyLoad = ref<{ id: string; creating: boolean; name: string; error: string } | null>(null);
@@ -422,13 +416,30 @@ watch(
 );
 const viewScope = createSessionController();
 const viewApi = viewScope.request;
-function abandonStoryLoad() {
-  if (!storyLoad.value) return;
-  viewScope.enter();
+const librarySelection = requestScope();
+/** Detach only the UI. The server owns the turn and may still be generating. */
+function leaveStory() {
+  const token = viewScope.enter();
+  librarySelection.enter();
+  events?.close();
+  events = undefined;
+  clearTimeout(contextRefreshTimer);
   storyLoad.value = null;
   session.value = null;
   activeTurn.value = null;
   busy.value = false;
+  trace.value = [];
+  draft.value = '';
+  draftBreaks.value = [];
+  contextStats.value = null;
+  storyRequestInput.value = null;
+  setCacheUsage(null);
+  contextEstimateError.value = '';
+  cancelMessageEdit();
+  return token;
+}
+function abandonStoryLoad() {
+  if (storyLoad.value) leaveStory();
 }
 function retryStoryLoad() {
   const pending = storyLoad.value;
@@ -544,7 +555,6 @@ watch(
 // (story.css). The jump-to-latest arrow stays, so reaching the input is one tap.
 const composerTucked = computed(() => androidHost && !followLatest.value && !rewriteExpanded.value);
 const pageMode = ref(''),
-  regenerateNote = ref(''),
   regenerateIncludeReply = ref(false),
   quickEffort = ref('inherit');
 const editingMessageId = ref(''),
@@ -602,17 +612,17 @@ const storyCacheRetention = computed(() => {
       }
     : { ...retention, ...page };
 });
-const cacheRequestState = computed(
-  () =>
-    [...trace.value]
-      .reverse()
-      .find(
-        (event) =>
-          event.kind === 'provider_request' &&
-          event.payload?.cache &&
-          ['story', 'narrative'].includes(event.payload.purpose),
-      )?.payload.cache,
-);
+const cacheRequestState = computed(() => {
+  for (let i = trace.value.length - 1; i >= 0; i--) {
+    const event = trace.value[i];
+    if (
+      event.kind === 'provider_request' &&
+      event.payload?.cache &&
+      ['story', 'narrative'].includes(event.payload.purpose)
+    )
+      return event.payload.cache;
+  }
+});
 const cacheBreakpointId = computed(() => {
   const planned = contextStats.value?.cache;
   return planned && planned.scope === session.value?.id && planned.revision === session.value?.revision
@@ -709,6 +719,10 @@ const regeneratingId = computed(() =>
 );
 let deleteTrigger: HTMLElement | null = null;
 watch(sidebarSection, (value) => localStorage.setItem('tavern-sidebar-section', value));
+// A delayed library read may not reopen an editor over a newer navigation or modal.
+watch([sidebarSection, pageMode, panel, editorConversationId], () => librarySelection.enter(), {
+  flush: 'sync',
+});
 const layout = ref<ReadingLayout>({
   ...defaultReadingLayout(window.innerWidth),
   ...JSON.parse(localStorage.getItem('tavern-layout') || '{}'),
@@ -902,7 +916,9 @@ const editableMessageIds = computed(() => {
   return new Set(user?.role === 'user' && user.id === latestReply.value?.parent ? [user.id] : []);
 });
 const mvuPanel = computed(() => {
-  for (const message of [...(session.value?.messages || [])].reverse()) {
+  const messages = session.value?.messages || [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
     if (message.presentation?.panel.length)
       return {
         ...message,
@@ -958,6 +974,7 @@ const currentCard = computed(
 );
 const name = computed(() => currentCard.value?.name || '新的故事，正等着你');
 const contextLabels: Record<string, string> = {
+  system: '系统提示',
   rules: '规则',
   lore: '世界书（按设定位置）',
   lore_constant: '顶部常驻世界书',
@@ -975,6 +992,15 @@ const contextLabels: Record<string, string> = {
   examples: '示例',
   memory: '记忆',
   handoff: '交接笔记',
+  handoff_chapters: '交接章节',
+  roleplay_draft: '本轮正文草稿',
+  kemini_filler: 'Kemini 填充文本',
+  kemini_clear: 'Kemini 清理提示',
+  kemini_identity: 'Kemini 身份提示',
+  kemini_info: 'Kemini 背景说明',
+  kemini_roleplay: 'Kemini 角色扮演要求',
+  kemini_acknowledgement: 'Kemini 确认回复',
+  kemini_control: 'Kemini 输出要求',
   note_list: '长期笔记目录',
   agent_tools: '当前窗口工具记录',
   turn_commit: '回合完成标记',
@@ -1019,10 +1045,14 @@ const loreRecords = computed(() => {
       : undefined,
   );
 });
+const pendingInputInHistory = computed(() => {
+  const id = visiblePendingInput.value?.id;
+  return !!id && session.value?.messages.some((message) => message.id === id);
+});
 const pendingInputLore = computed(() => {
   const inputId = pendingInput.value?.id;
   // Regeneration reuses an input whose lore is already shown at its history anchor.
-  if (session.value?.messages.some((message) => message.id === inputId)) return [];
+  if (pendingInputInHistory.value) return [];
   return (inputId && loreRecords.value.get(inputId)) || [];
 });
 const removingLore = ref(false);
@@ -1032,7 +1062,7 @@ async function removeLore(record: LoreRecord) {
   try {
     await guarded(async () => {
       session.value = await viewApi(
-        `/sessions/${openStory().id}/lore-injections/${encodeURIComponent(record.anchor_id)}/${encodeURIComponent(record.id)}`,
+        `/sessions/${openStory().id}/lore-injections/${encodeURIComponent(record.anchor_id)}/${encodeURIComponent(record.id)}?reader=true`,
         { expected_revision: openStory().revision },
         'DELETE',
       );
@@ -1069,16 +1099,20 @@ const messageRounds = computed(() => {
 const storyRounds = computed(() =>
   (session.value?.messages || []).map((message) => messageRounds.value.get(message.id)!),
 );
+const previewToolNames = computed(() => {
+  const names = new Map<string, string>();
+  for (const item of preview.value?.trace || [])
+    for (const call of item.tool_calls || [])
+      if (!names.has(call.id)) names.set(call.id, call.function?.name || call.name);
+  return names;
+});
 function contextItemTitle(item: JsonObject) {
   if (item.title) return item.title;
   const source = String(item.source || '');
   if (source === 'persona') return `用户 · ${session.value?.persona || ''}`;
   if (source === 'agent_tools') {
     if (item.role === 'tool') {
-      const call = (preview.value?.trace || [])
-        .flatMap((message) => message.tool_calls || [])
-        .find((call: JsonObject) => call.id === item.tool_call_id);
-      return `工具返回 · ${call?.function?.name || item.tool_call_id || '工具'}`;
+      return `工具返回 · ${previewToolNames.value.get(item.tool_call_id) || item.tool_call_id || '工具'}`;
     }
     const names = (item.tool_calls || []).map((call: JsonObject) => call.function?.name || '工具').join('、');
     return names ? `工具调用 · ${names}` : `${name.value} · 中间消息`;
@@ -1139,7 +1173,13 @@ function applyCardLibrary(library: Awaited<ReturnType<typeof readCardLibrary>>) 
     orphanDrafts.value = library.drafts;
   }
 }
+async function refreshSessions() {
+  const ticket = ++sessionListRead;
+  const stories = await api('/sessions?summary=true');
+  if (ticket === sessionListRead) sessions.value = stories;
+}
 async function load() {
+  const ticket = ++sessionListRead;
   const [library, stories, received, conversations, books] = await Promise.all([
     readCardLibrary(),
     api('/sessions?summary=true'),
@@ -1148,7 +1188,7 @@ async function load() {
     api('/worldbooks'),
   ]);
   applyCardLibrary(library);
-  sessions.value = stories;
+  if (ticket === sessionListRead) sessions.value = stories;
   settings.value = latestSettings(settings.value, received);
   cardConversations.value = conversations;
   worldbooks.value = books;
@@ -1189,10 +1229,13 @@ async function refreshContextStats() {
     }
   }
 }
+function lastAssistant(messages: StoryMessageRecord[]) {
+  for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === 'assistant') return messages[i];
+}
 async function openSession(id: string, creating = false, createdSession?: Session) {
   regenerateIncludeReply.value = false;
   rewriteExpanded.value = false;
-  const token = viewScope.enter();
+  const token = leaveStory();
   storyLoad.value = {
     id,
     creating,
@@ -1201,22 +1244,10 @@ async function openSession(id: string, creating = false, createdSession?: Sessio
   };
   busy.value = true;
   error.value = '';
-  session.value = null;
-  activeTurn.value = null;
-  contextStats.value = null;
-  storyRequestInput.value = null;
-  setCacheUsage(null);
-  contextEstimateError.value = '';
-  clearTimeout(contextRefreshTimer);
-  events?.close();
-  events = undefined;
   sidebarSection.value = 'sessions';
   pageMode.value = '';
   inspectorTab.value = 'mvu';
   clearOptionsNotice();
-  trace.value = [];
-  draft.value = '';
-  cancelMessageEdit();
   quickEffort.value = localStorage.getItem(`tavern-effort-${id}`) || 'inherit';
   if (window.innerWidth < 760) layout.value.leftCollapsed = true;
   try {
@@ -1246,16 +1277,14 @@ async function openSession(id: string, creating = false, createdSession?: Sessio
     pendingLore.value = restored?.input_ready?.lore_admissions ?? [];
     draft.value = restoredDraft;
     draftBreaks.value = restored?.draft_breaks || [];
-    busy.value = !!active && active.status !== 'awaiting_review';
+    // A review may have completed in another view between the session and turn reads.
+    busy.value = !!active && restored?.status !== 'awaiting_review';
     if (window.innerWidth < 760) layout.value.leftCollapsed = true;
     localStorage.setItem('tavern-session', id);
     // Publish the complete reading state before dismissing the loading screen.
     storyLoad.value = null;
     if (busy.value && restored) observe(restored.id);
-    const latest = opened.messages
-      .slice()
-      .reverse()
-      .find((message) => message.role === 'assistant');
+    const latest = lastAssistant(opened.messages);
     if (!restored && latest) await navigateMessage(latest.id);
     else await scroll(restored ? 'reply' : 'latest');
     if (viewScope.owns(token)) void refreshContextStats();
@@ -1324,25 +1353,14 @@ async function deleteCard() {
 }
 async function deleteSession(item: SessionSummary) {
   closeDeleteBubble(false);
-  const isCurrent = session.value?.id === item.id || storyLoad.value?.id === item.id;
-  if (isCurrent) {
-    abandonStoryLoad();
-    viewScope.enter();
-    events?.close();
-  }
   await guarded(async () => {
     await api(`/sessions/${item.id}`, {}, 'DELETE');
     localStorage.removeItem(`tavern-effort-${item.id}`);
     if (localStorage.getItem('tavern-session') === item.id) localStorage.removeItem('tavern-session');
-    if (isCurrent) {
-      session.value = null;
-      activeTurn.value = null;
-      draft.value = '';
-      trace.value = [];
-      contextStats.value = null;
-      storyRequestInput.value = null;
-      setCacheUsage(null);
-    }
+    // A failed deletion must keep the running observer. A successful one can
+    // finish after either switching away from or opening the deleted story.
+    if (session.value?.id === item.id || storyLoad.value?.id === item.id) leaveStory();
+    storyComposer.remove(item.id);
     await load();
   });
 }
@@ -1541,8 +1559,7 @@ async function retryTurn(resume: boolean) {
   );
 }
 async function selectShelfCard(request: () => Promise<CardRecord>, readId?: string) {
-  abandonStoryLoad();
-  const token = viewScope.enter();
+  const token = leaveStory();
   const ownsSelection = () => viewScope.owns(token) && pageMode.value === 'card';
   selected.value = null;
   shelfCardLoad.value = { id: readId };
@@ -1580,7 +1597,7 @@ async function refreshCardConversations() {
   cardConversations.value = await api('/card-author/conversations');
 }
 async function refreshAuthorLibrary(kind: 'card' | 'worldbook') {
-  if (kind === 'worldbook') worldbooks.value = await api('/worldbooks');
+  if (kind === 'worldbook') await refreshWorldbooks();
   else applyCardLibrary(await readCardLibrary());
 }
 function openCardAgent(id: string, listLoaded = false) {
@@ -1594,14 +1611,18 @@ function openCardAgent(id: string, listLoaded = false) {
   if (!listLoaded) void refreshCardConversations();
 }
 async function newCardConversation() {
+  const ticket = librarySelection.enter();
   await guarded(async () => {
     const value = await api('/card-author/conversations', {});
-    openCardAgent(value.id);
+    if (librarySelection.owns(ticket)) openCardAgent(value.id);
+    else await refreshCardConversations();
   });
 }
 async function manageCardAgent() {
+  const ticket = librarySelection.enter();
   await guarded(async () => {
     await refreshCardConversations();
+    if (!librarySelection.owns(ticket)) return;
     const remembered = localStorage.getItem('tavern-active-card-conversation');
     const chosen = cardConversations.value.find((c) => c.id === remembered) || cardConversations.value[0];
     if (chosen) openCardAgent(chosen.id, true);
@@ -1617,6 +1638,7 @@ async function manageCardAgent() {
 }
 async function cardConversationDeleted(id: string) {
   sessionStorage.removeItem(`tavern-editor-input-${id}`);
+  sessionStorage.removeItem(`tavern-editor-scope-${id}`);
   localStorage.removeItem(`tavern-editor-model-${id}`);
   localStorage.removeItem(`tavern-editor-effort-${id}`);
   if (localStorage.getItem('tavern-active-card-conversation') === id)
@@ -1648,20 +1670,10 @@ async function deleteCardConversation(item: CardConversationSummary) {
 function copyLibraryCard(card: CardSummary) {
   return selectShelfCard(() => api(`/cards/${card.id}/copy`, {}));
 }
-// Switching the Agent workspace keeps the editor's mount key so its composer survives.
-function selectWorkspace(id: string) {
-  const card = selected.value;
-  if (!card) return;
-  selected.value = { ...card, _editorKey: card._editorKey || card._workspaceId || card.id, _workspaceId: id };
-}
 async function cardSaved(card: CardRecord) {
-  // The editor already holds the saved state. Keeping its mount key preserves the open
-  // tab, notice and, for an Agent workspace including Save As, the composer.
+  // Keep the open tab, greeting selection and notice on a shelf save.
   const current = selected.value;
-  selected.value =
-    current && (card._workspaceId || card.id === current.id)
-      ? { ...card, _editorKey: current._editorKey || current._workspaceId || current.id }
-      : card;
+  if (current?.id === card.id) selected.value = { ...card, _editorKey: current._editorKey };
   await load();
 }
 function editSessionLore() {
@@ -1670,16 +1682,20 @@ function editSessionLore() {
   selected.value = { ...card, document: openStory().snapshot.content?.document || card.document };
   pageMode.value = 'session-lore';
 }
-function sessionLoreSaved(value: any) {
-  session.value = value;
-  activeTurn.value = value.turns.find((turn: any) => turn.status === 'awaiting_review') || null;
-  pageMode.value = '';
-  if (activeTurn.value) {
-    const id = currentTurn().id;
-    void guarded(async () => {
-      activeTurn.value = await viewApi(`/turns/${id}?reader=true`);
-    });
+function sessionLoreSaved(value: Session) {
+  if (session.value?.id !== value.id || session.value.revision > value.revision) return;
+  if (value.turns.some((turn) => ['queued', 'running', 'awaiting_review'].includes(turn.status))) {
+    // A summary cannot drive review. Use the same full turn and stale-view checks as a reopen.
+    void openSession(value.id, false, value);
+    return;
   }
+  activeTurn.value = null;
+  pendingInput.value = null;
+  pendingLore.value = [];
+  draft.value = '';
+  draftBreaks.value = [];
+  pageMode.value = '';
+  applyFullSession(value);
 }
 watch(pageMode, (value) => {
   if (value) abandonStoryLoad();
@@ -1694,6 +1710,7 @@ function startNewStory() {
 }
 // Repeated selection toggles the list without reopening the current workspace.
 function openSidebarSection(section: 'sessions' | 'cards' | 'worldbooks' | 'editor', toggle = false) {
+  librarySelection.enter();
   if (toggle && sidebarSection.value === section) {
     void toggleLeftSidebar();
     return;
@@ -1704,23 +1721,27 @@ function openSidebarSection(section: 'sessions' | 'cards' | 'worldbooks' | 'edit
   else if (section === 'worldbooks') sidebarSection.value = 'worldbooks';
   else void manageCardAgent();
 }
-async function showWorldbook(item: WorldbookSummary) {
-  await guarded(async () => {
-    selectedWorldbook.value = await api(`/worldbooks/${item.id}`);
-    sidebarSection.value = 'worldbooks';
-    pageMode.value = 'worldbook';
-    panel.value = '';
-    if (window.innerWidth < 760) layout.value.leftCollapsed = true;
-  });
+function openWorldbook(book: Worldbook, ticket: number) {
+  if (!librarySelection.owns(ticket)) return;
+  selectedWorldbook.value = book;
+  sidebarSection.value = 'worldbooks';
+  pageMode.value = 'worldbook';
+  panel.value = '';
+  if (window.innerWidth < 760) layout.value.leftCollapsed = true;
+}
+function showWorldbook(item: WorldbookSummary) {
+  const ticket = librarySelection.enter();
+  return guarded(async () => openWorldbook(await api(`/worldbooks/${item.id}`), ticket));
 }
 async function refreshWorldbooks() {
   worldbooks.value = await api('/worldbooks');
 }
-async function createWorldbook(name: string, book: JsonObject) {
+async function createWorldbook(name: string, book: JsonObject, ticket = librarySelection.enter()) {
   await guarded(async () => {
+    // Creation already returns the complete, normalized worldbook.
     const created: Worldbook = await api('/worldbooks', { name, book });
+    openWorldbook(created, ticket);
     await refreshWorldbooks();
-    await showWorldbook({ ...created, entries: 0 });
   });
 }
 function newWorldbook() {
@@ -1731,6 +1752,7 @@ function newWorldbook() {
   void createWorldbook(name, { entries: [] });
 }
 async function importWorldbook(file: File) {
+  const ticket = librarySelection.enter();
   await guarded(async () => {
     let book: JsonObject;
     try {
@@ -1740,7 +1762,7 @@ async function importWorldbook(file: File) {
     }
     // ST World Info files carry no name; V2 books may name themselves.
     const named = typeof book?.name === 'string' && book.name.trim() ? book.name.trim() : '';
-    await createWorldbook(named || file.name.replace(/\.json$/i, '') || '导入的世界书', book);
+    await createWorldbook(named || file.name.replace(/\.json$/i, '') || '导入的世界书', book, ticket);
   });
 }
 async function worldbookSaved(book: Worldbook) {
@@ -1759,11 +1781,8 @@ async function deleteWorldbook(item: WorldbookSummary) {
   });
 }
 function manageCards() {
-  abandonStoryLoad();
-  viewScope.enter();
-  events?.close();
+  leaveStory();
   sidebarSection.value = 'cards';
-  session.value = null;
   pageMode.value = '';
 }
 async function cardStarted(s: any) {
@@ -1772,8 +1791,7 @@ async function cardStarted(s: any) {
   const token = viewScope.current();
   if (storyLoad.value) storyLoad.value.name = s.title || s.name || '';
   try {
-    const list = await api('/sessions?summary=true');
-    if (viewScope.owns(token)) sessions.value = list;
+    await refreshSessions();
   } catch (e: any) {
     if (viewScope.owns(token)) error.value = e.message;
   }
@@ -1810,6 +1828,7 @@ async function send(
   note = '',
 ) {
   if (!session.value || busy.value || activeTurn.value?.status === 'awaiting_review') return;
+  const sid = session.value.id;
   const value = text ?? input.value;
   // Only the composer carries ooc text; plain regeneration reuses the stored message's.
   const oocValue = mode === 'send' && text === undefined ? ooc.value.trim() : '';
@@ -1828,13 +1847,7 @@ async function send(
     regenerate_note: note,
     regenerate_include_reply: mode === 'regenerate' && regenerateIncludeReply.value,
   });
-  if (submitted && mode === 'send') {
-    if (input.value === value) input.value = '';
-    if (oocValue && ooc.value.trim() === oocValue) {
-      ooc.value = '';
-      oocOpen.value = false;
-    }
-  }
+  if (submitted && mode === 'send') storyComposer.sent(sid, value, oocValue);
 }
 async function submitStoryTurn(request: TurnRequest, continueWithInput = false): Promise<TurnRecord | false> {
   if (!session.value || busy.value || variablePreferenceSaving.value) return false;
@@ -1859,7 +1872,7 @@ async function submitStoryTurn(request: TurnRequest, continueWithInput = false):
   pendingLore.value = [];
   try {
     const turn: TurnRecord = await api(`/sessions/${sid}/turns`, request);
-    if (!viewScope.owns(token)) return false;
+    if (!viewScope.owns(token)) return turn;
     const story = openStory();
     story.opening_editable = false;
     activeTurn.value = turn;
@@ -1933,13 +1946,7 @@ function observe(id: string) {
         const following = followLatest.value,
           top = chat.value?.scrollTop || 0,
           reading = draftReadingOffset();
-        const completedReply =
-          turn.status === 'committed'
-            ? updated.messages
-                .slice()
-                .reverse()
-                .find((message) => message.role === 'assistant')
-            : null;
+        const completedReply = turn.status === 'committed' ? lastAssistant(updated.messages) : null;
         // Completion never moves the reader: following stays at the end, and a reply
         // short enough to never reach the reveal stop simply ends there.
         revealReply = false;
@@ -1987,13 +1994,13 @@ function observe(id: string) {
 
 async function stop() {
   turnContinuation.cancel();
-  if (activeTurn.value) await guarded(() => api(`/turns/${currentTurn().id}/cancel?reader=true`, {}));
+  if (activeTurn.value) await guarded(() => viewApi(`/turns/${currentTurn().id}/cancel?reader=true`, {}));
 }
 async function review(accept: boolean) {
   const sid = openStory().id,
     token = viewScope.current();
   await guarded(async () => {
-    const turn: TurnRecord = await api(`/turns/${currentTurn().id}/review?reader=true`, { accept });
+    const turn: TurnRecord = await viewApi(`/turns/${currentTurn().id}/review?reader=true`, { accept });
     if (!viewScope.owns(token)) return;
     const sendNext = turnContinuation.finish(turn, token);
     const opening = openSession(sid),
@@ -2082,7 +2089,7 @@ async function switchReplyVersion(message: StoryMessageRecord, offset: number) {
   try {
     await guarded(async () => {
       session.value = await viewApi(
-        `/sessions/${openStory().id}/messages/${message.id}/version`,
+        `/sessions/${openStory().id}/messages/${message.id}/version?reader=true`,
         { head: target, expected_revision: openStory().revision },
         'PUT',
       );
@@ -2145,7 +2152,7 @@ async function submitInputEdit(request: TurnRequest) {
       regenerate_note: '',
       regenerate_include_reply: false,
     });
-    if (submitted) cancelMessageEdit();
+    if (submitted && viewScope.owns(token)) cancelMessageEdit();
   } finally {
     if (viewScope.owns(token)) savingMessageEdit.value = false;
   }
@@ -2208,22 +2215,21 @@ async function createFork() {
   creatingFork.value = true;
   try {
     await guarded(async () => {
-      const originalId = openStory().id,
+      const token = viewScope.current(),
+        originalId = openStory().id,
         effort = quickEffort.value;
-      const created = await api(`/sessions/${originalId}/fork`, {
+      const created = await api(`/sessions/${originalId}/fork?changes_only=true`, {
         message_id: fork.id,
         expected_revision: openStory().revision,
         confirm_novel: activeNovelCount.value > 0,
       });
       localStorage.setItem(`tavern-effort-${created.id}`, effort);
-      panel.value = '';
-      forkMessage.value = null;
-      input.value = '';
-      ooc.value = '';
-      oocOpen.value = false;
-      regenerateNote.value = '';
-      await load();
-      await openSession(created.id);
+      // The new branch still belongs in the list if the dialog was closed while saving.
+      if (viewScope.owns(token) && panel.value === 'fork' && forkMessage.value === fork) {
+        panel.value = '';
+        forkMessage.value = null;
+        await Promise.all([openSession(created.id), refreshSessions()]);
+      } else await refreshSessions();
     });
   } finally {
     creatingFork.value = false;
@@ -2249,7 +2255,7 @@ async function saveCacheBreakpoint(
     await guarded(async () => {
       const sid = openStory().id;
       const updated = await viewApi(
-        `/sessions/${sid}/cache-breakpoint`,
+        `/sessions/${sid}/cache-breakpoint?changes_only=true`,
         {
           automatic,
           message_id: automatic ? null : messageId,
@@ -2598,11 +2604,10 @@ useTimedError(error);
       </section>
       <CharacterEditor
         v-else-if="pageMode === 'card' && selected"
-        :key="selected._editorKey || selected._workspaceId || selected.id"
+        :key="selected._editorKey || selected.id"
         :card="selected"
         @saved="cardSaved"
         @open-agent="openCardAgent"
-        @workspace-selected="selectWorkspace"
         @back="pageMode = ''"
       />
       <div v-else-if="pageMode === 'card' && shelfCardLoad" class="editor-page">
@@ -2893,9 +2898,7 @@ useTimedError(error);
                     :show-title="activeSettings.lore_injection_title !== false"
                   />
                   <article
-                    v-if="
-                      visiblePendingInput && !session.messages.some((m) => m.id === visiblePendingInput?.id)
-                    "
+                    v-if="visiblePendingInput && !pendingInputInHistory"
                     class="message user"
                     data-message-id="__pending__"
                   >
@@ -3462,7 +3465,7 @@ useTimedError(error);
               ? '聊天、草稿和撤销记录将删除。已保存的角色卡、用户角色和故事保留。'
               : deleteBubble.kind === 'worldbook'
                 ? '书库中的这本世界书将删除，角色卡的默认项随之解除；已挂载它的对话保留各自的副本。'
-                : '剧情分支、会话记忆、检索线索和运行记录都会彻底清除，且无法恢复。'
+                : '本对话的剧情、记忆、记录和独占的参考文件副本将永久删除。其他分支和原文件保留。'
           }}
         </p>
         <div>

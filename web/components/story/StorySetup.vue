@@ -3,6 +3,7 @@ import Icon from '../common/Icon.vue';
 import { useTimedError } from '../../composables/useTimedError';
 import { computed, onMounted, ref, watch } from 'vue';
 import { api, rawApi } from '../../lib/api';
+import { previewCardData } from '../../lib/cardPreview';
 import { settingsQuery } from '../../lib/settingsApi';
 import { applySettingsUpdate, latestSettings, type SettingsDocument } from '../../lib/settingsDocument';
 import StoryProse from './StoryProse.vue';
@@ -39,14 +40,14 @@ const worldbooks = ref<WorldbookSummary[]>([]),
 // Kemini conversations are fixed at creation and exist only on the standard channel.
 const kemini = ref(false);
 const keminiAvailable = computed(() => !!settings.value?.shared?.kemini?.enabled);
-watch(channel, (value) => {
-  if (value !== 'standard') kemini.value = false;
+watch([channel, keminiAvailable], ([value, available]) => {
+  if (value !== 'standard' || !available) kemini.value = false;
 });
 const modelLabel = computed(() => {
   const scope = settings.value?.story;
   return scope?.[channel.value === 'chatgpt' ? 'official_model' : 'model']?.model || '待配置';
 });
-const data = computed<any>(() => props.card.document.data || props.card.document);
+const data = computed(() => previewCardData(props.card.document));
 // Session creation runs the card scripts and refuses without the shelf card's permission,
 // so ask here instead of failing at the last step.
 const scriptsBlocked = computed(
@@ -56,7 +57,17 @@ const permissionBusy = ref(false);
 async function enableScripts() {
   permissionBusy.value = true;
   try {
-    emit('cardChanged', await api(`/cards/${props.card.id}/permission`, { enabled: true }, 'PUT'));
+    emit(
+      'cardChanged',
+      await api(
+        `/cards/${props.card.id}/permission`,
+        {
+          enabled: true,
+          expected_revision: props.card.revision,
+        },
+        'PUT',
+      ),
+    );
   } catch (e: any) {
     error.value = e.message;
   } finally {
@@ -106,7 +117,10 @@ async function start() {
     busy.value = false;
   }
 }
-onMounted(async () => {
+const loading = ref(true);
+async function loadDefaults() {
+  loading.value = true;
+  error.value = '';
   try {
     const base = props.settings;
     const query = base ? '&' + settingsQuery(base) : '';
@@ -127,8 +141,11 @@ onMounted(async () => {
     chosen.value = new Set(defaults.value?.worldbook_ids);
   } catch (e: any) {
     error.value = e.message;
+  } finally {
+    loading.value = false;
   }
-});
+}
+onMounted(loadDefaults);
 useTimedError(error);
 </script>
 
@@ -160,7 +177,9 @@ useTimedError(error);
       <button :disabled="permissionBusy" @click="enableScripts">启用脚本权限</button>
     </div>
     <AppNotification :message="error" />
-    <div class="story-setup-grid">
+    <p v-if="loading" role="status">正在读取开局设置…</p>
+    <button v-else-if="!defaults" @click="loadDefaults">重新读取开局设置</button>
+    <div v-else class="story-setup-grid">
       <!-- Options scroll inside the pane; the footer keeps the step action in one place. -->
       <div class="story-setup-options">
         <div v-if="step === 3" class="story-setup-body">

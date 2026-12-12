@@ -90,7 +90,13 @@ function substitudeMacros(text: string) {
     .replace(/\{\{(user|char)}}/gi, (macro, name) => name.toLowerCase() === 'user' ? mirror.persona ?? macro : mirror.character ?? macro)
     .replace(/\$\{([^}]+)}/g, (macro, path) => String(_.get(mirror.state.stat_data, path, macro)));
 }
+// Display frames receive read-only snapshots. Reject before mutating the
+// local view, including the legacy alias for editing worldbook entries.
+function requireTurnMirror() {
+  if (mirror.ui) throw Error('HTML 展示面板不能直接修改剧情变量、消息或世界书');
+}
 function replaceVariables(variables: any, option?: any) {
+  requireTurnMirror();
   const key = scope(option);
   if (key === 'chat') mirror.state = _.cloneDeep(variables);
   else if (key.startsWith('message:')) {
@@ -98,7 +104,11 @@ function replaceVariables(variables: any, option?: any) {
     if (history) history.dirty = true;
   }
   else mirror.scopes[key] = _.cloneDeep(variables);
-  if (mirror.ui) pending.push(bridge('variables', {variables, option}));
+}
+async function replaceWorldbook(_name: string, entries: any[]) {
+  requireTurnMirror();
+  mirror.lore = _.cloneDeep(entries);
+  mirror.loreModified = true;
 }
 export async function flush() { await Promise.all(pending.splice(0)); }
 export function snapshot() { return _.cloneDeep(mirror); }
@@ -171,13 +181,17 @@ export function install(data: any, host: Host, options?: {history?: HistorySourc
       const end = found[2] ? messageIndex(found[2].startsWith('{') ? 'latest' : Number(found[2])) : start;
       return chatMessages(mirror.messages.slice(start,end+1));
     },
-    setChatMessages: async (messages: any[]) => {for (const m of messages) Object.assign(mirror.messages[messageIndex(m.message_id)], m); if (history) history.dirty = true; if (mirror.ui) await bridge('messages', {messages});},
+    setChatMessages: async (messages: any[]) => {
+      requireTurnMirror();
+      for (const m of messages) Object.assign(mirror.messages[messageIndex(m.message_id)], m);
+      if (history) history.dirty = true;
+    },
     getWorldbookNames: () => [mirror.bookName || 'character'],
     getCharWorldbookNames: () => ({primary: mirror.bookName || 'character', additional: []}),
     getWorldbook: async (_name: string) => _.cloneDeep(mirror.lore || []),
-    replaceWorldbook: async (_name: string, entries: any[]) => {mirror.lore = _.cloneDeep(entries); mirror.loreModified = true; if (mirror.ui) await bridge('lore', {entries});},
+    replaceWorldbook,
     getLorebookEntries: async (_name: string) => _.cloneDeep(mirror.lore || []),
-    setLorebookEntries: async (_name: string, entries: any[]) => {mirror.lore = _.cloneDeep(entries); mirror.loreModified = true;},
+    setLorebookEntries: replaceWorldbook,
     generate: unsupportedGeneration,
     generateRaw: unsupportedGeneration,
     stopGenerationById: () => false,

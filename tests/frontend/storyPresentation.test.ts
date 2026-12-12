@@ -105,23 +105,26 @@ describe('normalized story presentation data', () => {
   });
 
   it('normalizes API and event message data without changing stored fields or variable values', () => {
+    const marker = { id: 'removed', anchor_id: 'g', manually_removed: true };
+    const state = { stat_data: { hp: 45, lore_injections: [marker] } };
     const message = {
       id: 'reply',
       role: 'assistant',
       raw: '原文',
       model: '模型文本',
       display: `\`\`\`html\n${document}\n\`\`\``,
-      snapshot: { state: { stat_data: { hp: 45 } } },
+      snapshot: { state, lore_injections: [marker] },
     };
-    const source = { messages: [message], pending: { messages: [message] } };
+    const source = { messages: [message], pending: { messages: [message] }, book: { entries: [message] } };
     const result = responseData(source);
     expect((result.messages[0] as any).presentation.panel).toEqual([{ format: 'html', text: document }]);
     expect((result.pending.messages[0] as any).presentation).toEqual(
       (result.messages[0] as any).presentation,
     );
-    expect(result.messages[0]).toMatchObject(message);
+    expect(result.messages[0]).toMatchObject({ ...message, snapshot: { state, lore_injections: [] } });
     expect((message as any).presentation).toBeUndefined();
-    expect(result.messages[0].snapshot.state.stat_data).toEqual({ hp: 45 });
+    expect(result.messages[0].snapshot.state).toBe(state);
+    expect(result.book).toBe(source.book);
   });
 
   it('respects a deliberately empty display produced by hiding rules', () => {

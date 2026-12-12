@@ -7,10 +7,12 @@ import CardGreetingsEditor from './CardGreetingsEditor.vue';
 import CardTextField from './CardTextField.vue';
 import WorldbookMountDialog from './WorldbookMountDialog.vue';
 import { cardPortraitUrl, sessionPortraitUrl } from '../../lib/portraits';
+import { previewCardData } from '../../lib/cardPreview';
+import { createFormDraft } from '../../lib/formDraft';
 import LoreBookEditor from './LoreBookEditor.vue';
 import { emptyLoreFilter } from '../../lib/loreFilter';
 import { useTimedError } from '../../composables/useTimedError';
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, toRaw, useId, watch } from 'vue';
 import { api } from '../../lib/api';
 import { downloadLink } from '../../lib/download';
 import { appendRegexScripts } from '../../lib/regexScripts';
@@ -22,9 +24,8 @@ const sendEvent = defineEmits<{
   saved: [card: any];
   sessionSaved: [session: any];
   back: [];
-  workspaceSelected: [id: string];
   openAgent: [id: string];
-  draftSaved: [document: any];
+  draftSaved: [document: any, revision: number];
 }>();
 let alive = true;
 const emit: typeof sendEvent = (...args: any[]) => {
@@ -38,7 +39,7 @@ onBeforeUnmount(() => {
 });
 const card = ref(clone(props.card)),
   document = ref(clone(props.card.document));
-const data = computed(() => document.value.data || document.value);
+const data = computed(() => previewCardData(document.value));
 const greetingsVersion = ref(0);
 const selectedGreetingIndex = ref(0);
 watch(document, () => greetingsVersion.value++);
@@ -59,14 +60,12 @@ const greetings = computed<string[]>({
     if (alternatives.length || data.value.alternate_greetings) data.value.alternate_greetings = alternatives;
   },
 });
-const workspace = ref<any>(null),
-  agentRunning = ref(false);
 const loreFilter = ref(emptyLoreFilter());
 const tab = ref(props.session ? 'lore' : 'profile'),
   error = ref(''),
   notice = ref(''),
   busy = ref(false),
-  raw = ref(JSON.stringify(document.value, null, 2));
+  raw = ref('');
 const saveLabel = computed(() =>
   props.draftMode ? '保存草稿' : props.session ? '保存对话世界书' : '保存角色卡',
 );
@@ -141,45 +140,46 @@ function replaceScript(target: any, text: string) {
   Object.assign(target, updated);
   error.value = '';
 }
-const draftKey = () => `tavern-card-draft-${props.session?.id || workspace.value?.id || card.value.id}`;
-const hasUnsavedChanges = computed(
-  () =>
-    JSON.stringify(document.value) !== JSON.stringify(card.value.document) ||
-    (tab.value === 'raw' && raw.value !== JSON.stringify(card.value.document, null, 2)),
-);
-try {
-  const saved = sessionStorage.getItem(draftKey());
-  if (saved) {
-    const restored = JSON.parse(saved);
-    document.value = restored.document;
-    raw.value = restored.raw;
-    tab.value = restored.tab === 'agent' ? 'profile' : restored.tab;
-    notice.value = '已恢复这个标签页中的未保存草稿。';
-  }
-} catch {
-  /* A malformed local draft does not block the saved card. */
+const draftKey = `tavern-card-draft-${props.session?.id || card.value.id}`;
+const openingRevision = props.session?.revision ?? card.value.revision;
+function validCard(value: any) {
+  return (
+    value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    (!value.spec ||
+      !('data' in value) ||
+      (value.data && typeof value.data === 'object' && !Array.isArray(value.data)))
+  );
 }
-watch(
-  [document, raw, tab],
-  () => {
-    if (
-      JSON.stringify(document.value) !== JSON.stringify(workspace.value?.document || card.value.document) ||
-      (tab.value === 'raw' &&
-        raw.value !== JSON.stringify(workspace.value?.document || card.value.document, null, 2))
-    )
-      sessionStorage.setItem(
-        draftKey(),
-        JSON.stringify({
-          document: document.value,
-          raw: raw.value,
-          tab: tab.value,
-          workspace_revision: workspace.value?.revision,
-        }),
-      );
-    else sessionStorage.removeItem(draftKey());
-  },
-  { deep: true },
+const formDraft = createFormDraft(draftKey, openingRevision, (restored) => {
+  if (!validCard(restored.document)) throw new TypeError('无效角色卡草稿');
+  document.value = restored.document;
+  raw.value = restored.raw ?? '';
+  tab.value = restored.tab === 'agent' ? 'profile' : restored.tab;
+  notice.value = '已恢复这个标签页中的未保存草稿。';
+});
+const { conflict, storageError, revision: baseRevision } = formDraft;
+const sessionEditBlocked = computed(() => {
+  if (props.session?.revision !== openingRevision) return '对话已改变，请重新打开对话世界书。';
+  if (conflict.value || hasUnsavedChanges.value) return '请先保存或恢复原稿状态，再调整对话设定。';
+  return '';
+});
+// Reuse the comparison for the dirty indicator and storage. The pretty JSON
+// belongs only to the raw tab, where it may contain a partial edit.
+const savedJson = computed(() => JSON.stringify(toRaw(card.value.document)));
+const savedRaw = computed(() => JSON.stringify(toRaw(card.value.document), null, 2));
+const documentJson = computed(() => JSON.stringify(document.value));
+const hasUnsavedChanges = computed(
+  () => documentJson.value !== savedJson.value || (tab.value === 'raw' && raw.value !== savedRaw.value),
 );
+watch([documentJson, raw, tab, baseRevision], () => {
+  formDraft.write(
+    hasUnsavedChanges.value
+      ? { document: toRaw(document.value), raw: tab.value === 'raw' ? raw.value : undefined, tab: tab.value }
+      : null,
+  );
+});
 async function act(fn: () => Promise<any>) {
   error.value = '';
   busy.value = true;
@@ -192,7 +192,7 @@ async function act(fn: () => Promise<any>) {
   }
 }
 async function requestRestore() {
-  if (busy.value || agentRunning.value || !hasUnsavedChanges.value || !restorePopover.value) return;
+  if (busy.value || (!conflict.value && !hasUnsavedChanges.value) || !restorePopover.value) return;
   if (confirmingRestore.value) {
     cancelRestore();
     return;
@@ -225,15 +225,11 @@ async function restoreSaved() {
     // Fetch before clearing the draft so a failed reload preserves all edits.
     const saved = props.session || props.draftMode ? card.value : await api(`/cards/${card.value.id}`);
     if (!alive) return;
-    const previousKey = draftKey();
     card.value = clone(saved);
     document.value = clone(saved.document);
     selectedGreetingIndex.value = 0;
-    raw.value = JSON.stringify(document.value, null, 2);
-    // An Agent conversation keeps its own draft; this action only resets this form.
-    workspace.value = null;
-    sessionStorage.removeItem(previousKey);
-    sessionStorage.removeItem(draftKey());
+    raw.value = tab.value === 'raw' ? savedRaw.value : '';
+    formDraft.reset(props.session ? openingRevision : card.value.revision);
     loreEditor.value?.close();
     closeRestore();
     notice.value = props.draftMode
@@ -244,88 +240,61 @@ async function restoreSaved() {
   });
 }
 function applyRawDocument() {
-  document.value = JSON.parse(raw.value);
+  const next = JSON.parse(raw.value);
+  if (!validCard(next)) throw Error('角色卡及其 data 字段必须是 JSON 对象。');
+  document.value = next;
   selectedGreetingIndex.value = 0;
 }
 async function save() {
   await act(async () => {
     if (tab.value === 'raw') applyRawDocument();
-    const previousKey = draftKey();
     if (props.draftMode) {
       // The parent clears the local draft only after its save request succeeds.
-      emit('draftSaved', clone(document.value));
+      emit('draftSaved', clone(document.value), baseRevision.value!);
       return;
     }
     if (props.session) {
       const updated = await api(
-        `/sessions/${props.session.id}/lorebook`,
+        `/sessions/${props.session.id}/lorebook?reader=true`,
         {
           document: document.value,
-          expected_revision: props.session.revision,
+          expected_revision: baseRevision.value,
           operation_id: crypto.randomUUID(),
         },
         'PUT',
       );
+      if (!alive) return;
       card.value.document = clone(document.value);
-      raw.value = JSON.stringify(document.value, null, 2);
-      sessionStorage.removeItem(previousKey);
+      formDraft.reset(updated.revision);
       emit('sessionSaved', updated);
       return;
     }
-    if (workspace.value) {
-      await syncWorkspace();
-      card.value = await api(`/card-edits/${workspace.value.id}/save`, {
-        expected_revision: workspace.value.revision,
-        mode: 'overwrite',
-        operation_id: crypto.randomUUID(),
-      });
-      workspace.value = await api(`/card-edits/${workspace.value.id}`);
-    } else
-      card.value = await api(
-        `/cards/${card.value.id}`,
-        {
-          document: document.value,
-          expected_revision: card.value.revision,
-        },
-        'PUT',
-      );
-    sessionStorage.removeItem(previousKey);
+    card.value = await api(
+      `/cards/${card.value.id}`,
+      { document: document.value, expected_revision: baseRevision.value },
+      'PUT',
+    );
+    if (!alive) return;
+    formDraft.reset(card.value.revision);
     document.value = clone(card.value.document);
-    raw.value = JSON.stringify(document.value, null, 2);
+    raw.value = tab.value === 'raw' ? savedRaw.value : '';
     notice.value = '角色卡已保存。';
     emit('saved', card.value);
   });
-}
-async function syncWorkspace() {
-  const previousKey = draftKey();
-  if (!workspace.value)
-    workspace.value = await api(`/cards/${card.value.id}/edits`, {
-      document: document.value,
-      expected_revision: card.value.revision,
-    });
-  else
-    workspace.value = await api(
-      `/card-edits/${workspace.value.id}`,
-      {
-        document: document.value,
-        expected_revision: workspace.value.revision,
-      },
-      'PUT',
-    );
-  if (previousKey !== draftKey()) sessionStorage.removeItem(previousKey);
-  rememberWorkspace();
-}
-function rememberWorkspace() {
-  if (!workspace.value) return;
-  localStorage.setItem(`tavern-card-edit-active-${workspace.value.card}`, workspace.value.id);
-  emit('workspaceSelected', workspace.value.id);
 }
 async function openAgent() {
   if (busy.value) return;
   await act(async () => {
     if (tab.value === 'raw') applyRawDocument();
-    if (!agentRunning.value) await syncWorkspace();
-    emit('openAgent', workspace.value.id);
+    // Opening Card Author replaces this editor. Subsequent draft changes belong
+    // to CardWorkspace and use the conversation revision, not the shelf revision.
+    const workspace = await api(`/cards/${card.value.id}/edits`, {
+      document: document.value,
+      expected_revision: baseRevision.value,
+    });
+    if (!alive) return;
+    formDraft.write(null);
+    emit('openAgent', workspace.id);
   });
 }
 async function changeTab(next: string) {
@@ -333,7 +302,6 @@ async function changeTab(next: string) {
     await openAgent();
     return;
   }
-  if (agentRunning.value) return;
   if (tab.value === 'raw') {
     try {
       applyRawDocument();
@@ -343,11 +311,19 @@ async function changeTab(next: string) {
     }
   }
   if (next === 'raw') raw.value = JSON.stringify(document.value, null, 2);
+  else raw.value = '';
   tab.value = next;
 }
-async function permission(enabled: boolean) {
+async function permission(input: HTMLInputElement) {
+  const enabled = input.checked;
+  input.checked = !!card.value.permission;
   await act(async () => {
-    card.value = await api(`/cards/${card.value.id}/permission`, { enabled }, 'PUT');
+    card.value = await api(
+      `/cards/${card.value.id}/permission`,
+      { enabled, expected_revision: baseRevision.value },
+      'PUT',
+    );
+    baseRevision.value = card.value.revision;
     emit('saved', card.value);
   });
 }
@@ -429,7 +405,7 @@ useTimedError(error);
         </button>
         <button
           ref="restoreButton"
-          :disabled="busy || agentRunning || !hasUnsavedChanges"
+          :disabled="busy || (!conflict && !hasUnsavedChanges)"
           aria-haspopup="dialog"
           :aria-expanded="confirmingRestore"
           :aria-controls="restorePopoverId"
@@ -437,7 +413,7 @@ useTimedError(error);
         >
           <Icon name="refresh" :size="15" />恢复原稿状态
         </button>
-        <button class="primary" :disabled="busy || agentRunning || card._draftOnly" @click="save">
+        <button class="primary" :disabled="busy || card._draftOnly || conflict" @click="save">
           {{ saveLabel }}
         </button>
       </div>
@@ -445,7 +421,7 @@ useTimedError(error);
     <CardSyncDialog
       v-if="syncing && props.session"
       :session="props.session"
-      :blocked="hasUnsavedChanges ? '编辑页有未保存修改，请先保存或恢复原稿状态后再同步。' : ''"
+      :blocked="sessionEditBlocked"
       @close="syncing = false"
       @synced="cardSynced"
     />
@@ -453,12 +429,16 @@ useTimedError(error);
       v-if="mounting && props.session"
       :session="props.session"
       :document="card.document"
-      :blocked="hasUnsavedChanges ? '编辑页有未保存修改，请先保存或恢复原稿状态后再调整挂载。' : ''"
+      :blocked="sessionEditBlocked"
       @close="mounting = false"
       @mounted="cardSynced"
     />
     <AppNotification :message="error" />
     <AppNotification :message="notice" />
+    <p v-if="conflict" class="error" role="alert">
+      草稿版本与当前内容不符或缺少版本记录。请先复制需要保留的修改，再点“恢复原稿状态”并重新应用。
+    </p>
+    <p v-if="storageError" class="error" role="alert">{{ storageError }}</p>
     <div
       ref="restorePopover"
       :id="restorePopoverId"
@@ -492,9 +472,9 @@ useTimedError(error);
           { id: 'lore', label: '世界书 ' + entries.length },
           { id: 'scripts', label: '脚本与兼容' },
           { id: 'raw', label: '原始 JSON' },
-          { id: 'agent', label: 'Agent 编辑' },
+          { id: 'agent', label: '制卡 agent 编辑' },
         ].filter((t) => (!props.session || t.id === 'lore') && (!props.draftMode || t.id !== 'agent'))"
-        :disabled="busy || (agentRunning && t.id !== 'agent')"
+        :disabled="busy || (conflict && t.id === 'agent')"
         :class="{ active: tab === t.id }"
         @click="changeTab(t.id)"
       >
@@ -502,7 +482,7 @@ useTimedError(error);
       </button>
     </div>
     <div class="editor-layout character-editor-layout">
-      <div class="editor-fields">
+      <div class="editor-fields" :inert="busy">
         <KeepAlive :max="1">
           <CardGreetingsEditor
             v-if="tab === 'prompts' && !greetingsError"
@@ -565,8 +545,8 @@ useTimedError(error);
             <input
               type="checkbox"
               :checked="card.permission"
-              :disabled="card._draftOnly || props.draftMode"
-              @change="permission(($event.target as HTMLInputElement).checked)"
+              :disabled="busy || conflict || card._draftOnly || props.draftMode"
+              @change="permission($event.target as HTMLInputElement)"
             />允许此卡在隔离环境中执行脚本
           </label>
           <button

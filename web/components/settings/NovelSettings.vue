@@ -57,18 +57,20 @@ function follow(value: boolean) {
         @checked="$emit('checked')"
       />
       <GlobalMessageAdapter
-        :model-value="main.message_adapter"
+        v-if="base"
+        :model-value="base.message_adapter"
         :api-mode="deliveryApi"
         lane="story"
         :type-ids="['novel_research', 'novel_status']"
-        @update:model-value="main.message_adapter = $event"
+        @update:model-value="base.message_adapter = $event"
       />
     </div>
-    <p class="muted">
+    <p v-if="base" class="muted">
       汇报消息适配决定剧情模型如何接收报告、提问、失败通知和运行状态。当前接口：{{
         deliveryApiLabel
-      }}。设置与「游玩 → 模型与生成 → 普通 API → 消息适配」共用新建对话默认值，撤回本页也会撤回这份设置。
+      }}。这里与「游玩 → 模型与生成」同一渠道的消息适配共用设置。撤回本页会一并撤回两个渠道的消息适配。
     </p>
+    <p v-else class="muted">请先在「游玩 → 模型与生成」配置官方渠道的剧情模型，再设置汇报消息适配。</p>
     <p class="muted">
       调查者不能选择或更换模型。配置在创建时固定，修改只影响新建调查者；旧调查的实际模型在「调查」页显示。
     </p>

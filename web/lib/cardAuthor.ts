@@ -1,4 +1,5 @@
 import { compare } from 'fast-json-patch';
+import { previewCardData } from './cardPreview';
 import type { EditorSkillId } from './cardAuthorSkills';
 
 export interface EditorCard {
@@ -122,10 +123,7 @@ export function isWorldbook(card: EditorCard) {
   return 'worldbook' in card;
 }
 export function cardName(card: EditorCard) {
-  return (
-    (card.document.spec ? card.document.data : card.document)?.name ||
-    (isWorldbook(card) ? '未命名世界书' : '未命名角色')
-  );
+  return previewCardData(card.document).name || (isWorldbook(card) ? '未命名世界书' : '未命名角色');
 }
 
 export function draftReview(card: EditorCard | undefined, pending = false) {

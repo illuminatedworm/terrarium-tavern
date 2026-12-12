@@ -23,7 +23,7 @@ from tavern.scripting.network_guard import NETWORK_GUARD
 from tavern.storage.store import dump
 
 
-async def main(images_only=False):
+async def main(images_only=False, *, desktop_only=False):
     image = (
         "data:image/svg+xml;base64,"
         + base64.b64encode(
@@ -40,8 +40,12 @@ async def main(images_only=False):
 <script>
 window.instance=crypto.randomUUID();
 const render=()=>document.querySelector('#hp').textContent=getVariables().stat_data.hp;
-render();eventOn('tavern_state_updated',render);
-document.querySelector('#update').onclick=()=>replaceVariables({stat_data:{hp:6}});
+window.refreshes=0;render();eventOn('tavern_state_updated',()=>{window.refreshes++;render()});
+document.querySelector('#update').onclick=()=>{
+  try{replaceVariables({stat_data:{hp:9}})}
+  catch{document.querySelector('#update').textContent='只读'}
+  render();
+};
 document.querySelector('#parse').onclick=async()=>{const result=await Mvu.parseMessage("_.add('hp', 1);",{stat_data:{hp:6}});document.querySelector('#parsed').textContent=result.stat_data.hp;};
 </script>""".replace("IMAGE", image)
     remote = "https://images.example/gallery"
@@ -92,7 +96,7 @@ window.TavernPanel={save:()=>({draft:document.querySelector('#local-draft').valu
                     else httpx.Response(200, headers={"content-type": "image/png"}, content=pixels.getvalue())
                 )
 
-            app.state.service.dependencies.client = lambda: httpx.AsyncClient(
+            app.state.service.dependencies.client = lambda proxy=None: httpx.AsyncClient(
                 transport=httpx.MockTransport(route)
             )
             validation = patch("tavern.scripting.dependencies.validate_remote", validate)
@@ -115,6 +119,13 @@ window.TavernPanel={save:()=>({draft:document.querySelector('#local-draft').valu
                 )
                 parent = mid
             db.execute("UPDATE sessions SET head=? WHERE id=?", (parent, session["id"]))
+            if not images_only:
+                alternate = {**snapshot, "state": {"stat_data": {"hp": 6, "art": "macro"}}}
+                db.execute(
+                    "INSERT INTO messages(id,session,parent,role,raw,model,display,snapshot,created) "
+                    "SELECT 'alternate',session,parent,role,raw,model,display,?,130 FROM messages WHERE id=?",
+                    (dump(alternate), parent),
+                )
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         ready = Event()
@@ -137,7 +148,7 @@ window.TavernPanel={save:()=>({draft:document.querySelector('#local-draft').valu
                         if images_only
                         else [(2560, 1440, 1), (1920, 1080, 1), (360, 792, 3), (960, 540, 2)]
                     )
-                    for width, height, scale in viewports:
+                    for width, height, scale in viewports[:1] if desktop_only else viewports:
                         context = await browser.new_context(
                             viewport={"width": width, "height": height}, device_scale_factor=scale
                         )
@@ -220,17 +231,16 @@ window.TavernPanel={save:()=>({draft:document.querySelector('#local-draft').valu
                         assert await frame.evaluate("TavernRuntime.checkpoint().loaded.length") == 0
                         assert len(await locator.get_attribute("srcdoc")) < 5000
                         await frame.locator("#draft").evaluate("el=>el.value='保留的输入'")
-                        # One real interaction commits a new head; live state refresh preserves the frame.
+                        # Only a host action can change the authoritative state.
+                        # Switching versions refreshes the live frame once and retains its draft.
                         if width == 2560:
                             await frame.locator("#update").evaluate("el=>el.click()")
-                            try:
-                                await expect(frame.locator("#hp")).to_have_text("6")
-                            except AssertionError:
-                                print(
-                                    "Interaction diagnostics:", errors, store.session(session["id"])["turns"]
-                                )
-                                raise
+                            await expect(frame.locator("#update")).to_have_text("只读")
+                            await expect(frame.locator("#hp")).to_have_text("5")
+                            await page.get_by_role("button", name="下一个版本", exact=True).click()
+                            await expect(frame.locator("#hp")).to_have_text("6")
                             assert await frame.evaluate("window.instance") == identity
+                            assert await frame.evaluate("window.refreshes") == 1
                             await expect(frame.locator("#draft")).to_have_value("保留的输入")
                         await frame.locator("#parse").evaluate("el=>el.click()")
                         await expect(frame.locator("#parsed")).to_have_text("7")
@@ -314,7 +324,7 @@ window.TavernPanel={save:()=>({draft:document.querySelector('#local-draft').valu
             print(
                 "Dynamic image templates, snapshot macros, src/srcset/CSS, failure/retry and sandbox image bridge passed."
                 if images_only
-                else "Live state without reload, lazy core, isolated shared assets, suspended form recovery and retained legacy state: 4 viewports passed."
+                else "Live state, lazy core, isolated shared assets, suspension and legacy state passed."
             )
         finally:
             server.should_exit = True
@@ -324,4 +334,4 @@ window.TavernPanel={save:()=>({draft:document.querySelector('#local-draft').valu
 
 
 if __name__ == "__main__":
-    asyncio.run(main(images_only="--images-only" in sys.argv))
+    asyncio.run(main(images_only="--images-only" in sys.argv, desktop_only="--desktop-only" in sys.argv))

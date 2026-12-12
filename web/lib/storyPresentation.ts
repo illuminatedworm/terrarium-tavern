@@ -1,4 +1,5 @@
 import { visibleLoreData } from './loreRecords';
+import { previewCardData } from './cardPreview';
 import { parseStoryDisplay } from '../../compat/presentation';
 import { snapshotMacros } from '../../compat/variable-macros';
 import { STORY_SEGMENT_SEPARATOR, splitStorySegments } from './storySegments';
@@ -9,7 +10,7 @@ export type { StoryContent, StoryPresentation } from '../../compat/presentation'
 export function messageCharacter(message: any, session: any): string {
   const card = typeof session.card_data === 'string' ? JSON.parse(session.card_data) : session.card_data;
   const document = message.snapshot?.content?.document || card?.document || {};
-  const data = document.data || document;
+  const data = previewCardData(document);
   return data.nickname || data.name || '';
 }
 
@@ -84,31 +85,13 @@ export function createPresentationCache(limit = 16 * 1024 * 1024, entries = 128)
 export const storyPresentation = createPresentationCache();
 
 export function responseData<T>(value: T): T {
-  const result = visibleLoreData(value);
-  function visit(item: any): any {
-    if (!item || typeof item !== 'object') return item;
-    if (Array.isArray(item)) {
-      const next = item.map(visit);
-      return next.some((child, index) => child !== item[index]) ? next : item;
-    }
-    let result = item;
+  return visibleLoreData(value, (item) => {
     if (typeof item.raw === 'string' && typeof item.display === 'string' && item.snapshot && item.role) {
-      result = {
+      return {
         ...item,
         presentation: storyPresentation(item.display, item.role, item.story_segments?.display),
       };
     }
-    for (const [key, child] of Object.entries(item)) {
-      // Card content and state are user data, not message envelopes.
-      if (!['snapshot', 'document', 'card_data', 'state', 'scopes', 'presentation'].includes(key)) {
-        const next = visit(child);
-        if (next !== child) {
-          if (result === item) result = { ...item };
-          result[key] = next;
-        }
-      }
-    }
-    return result;
-  }
-  return visit(result);
+    return item;
+  });
 }

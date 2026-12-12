@@ -168,7 +168,7 @@ export function contextUsageDetails(stats?: ContextStats | null, { rows = true }
   if (usage.source === 'unavailable' && !usage.pending)
     details.push(
       usage.overflow
-        ? `${attemptFailure(usage) ? '此前请求曾被' : '上次请求被'}服务端明确拒绝超出上下文窗口；未取得计数，下一次自动整理或窗口退出依此触发`
+        ? `${attemptFailure(usage) ? '此前有请求' : '上次请求'}因超出上下文窗口被服务端拒绝，未取得计数。能否自动整理取决于当前上下文模式`
         : usage.unavailable_reason === 'source_changed'
           ? '当前来源或窗口尚无有效实测'
           : '未取得有效输入计数，不以本地估值或较早请求补齐',

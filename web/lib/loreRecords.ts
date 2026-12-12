@@ -12,25 +12,48 @@ export type LoreInjectionPayload = {
   title?: string;
 } & ({ preview: string } | { text: string });
 
-// Also hide internal markers in review/diagnostic trees, not just the transcript.
-export function visibleLoreData<T>(value: T): T {
+// These fields hold authored JSON. Its keys can look like message envelopes
+// or removal markers, and large snapshots need no per-variable scan.
+const authoredFields = new Set([
+  'state',
+  'scopes',
+  'document',
+  'book',
+  'card_data',
+  'persona_data',
+  'presentation',
+]);
+
+/** Hide internal markers in review and event payloads while projecting messages in the same walk. */
+export function visibleLoreData<T>(
+  value: T,
+  project?: (item: Record<string, any>) => Record<string, any>,
+): T {
   if (!value || typeof value !== 'object') return value;
   let result: any = value;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      const next = visibleLoreData(value[index], project);
+      if (next !== value[index]) {
+        if (result === value) result = value.slice();
+        result[index] = next;
+      }
+    }
+    return result;
+  }
   for (const [key, item] of Object.entries(value)) {
-    let selected = item;
-    if (
-      (key === 'lore_injections' || key === 'next_lore_injections') &&
-      Array.isArray(item) &&
-      item.some((record) => record?.manually_removed)
-    )
-      selected = item.filter((record) => !record?.manually_removed);
-    const next = visibleLoreData(selected);
+    if (!item || typeof item !== 'object' || authoredFields.has(key)) continue;
+    let next = item;
+    if ((key === 'lore_injections' || key === 'next_lore_injections') && Array.isArray(item)) {
+      if (item.some((record) => record?.manually_removed))
+        next = item.filter((record) => !record?.manually_removed);
+    } else next = visibleLoreData(item, key === 'snapshot' ? undefined : project);
     if (next !== item) {
-      if (result === value) result = Array.isArray(value) ? [...value] : { ...value };
+      if (result === value) result = { ...value };
       result[key] = next;
     }
   }
-  return result;
+  return project ? (project(result) as T) : result;
 }
 
 export function dialogueLoreRecords(

@@ -117,7 +117,7 @@ async function submit() {
   busy.value = true;
   error.value = '';
   try {
-    const updated = await api(`/sessions/${props.session.id}/card-sync`, {
+    const updated = await api(`/sessions/${props.session.id}/card-sync?reader=true`, {
       keys: [...selected.value],
       card_revision: card.value.revision,
       expected_revision: props.session.revision,

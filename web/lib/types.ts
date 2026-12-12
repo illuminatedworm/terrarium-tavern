@@ -35,7 +35,6 @@ export interface CardRecord {
   session_id?: string;
   _draftOnly?: boolean;
   _editorKey?: string;
-  _workspaceId?: string;
 }
 
 export interface CardSummary {
@@ -182,7 +181,7 @@ export interface Session {
   card_data: CardRecord | null;
   messages: StoryMessageRecord[];
   snapshot: JsonObject;
-  /** Episodes retention moved out of the active projection; recalled by relevance. */
+  /** The ten latest turn summaries. Review and retry require a full TurnRecord. */
   turns: Pick<TurnRecord, 'id' | 'status' | 'draft' | 'error'>[];
 }
 

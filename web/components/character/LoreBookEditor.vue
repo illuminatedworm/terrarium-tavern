@@ -13,11 +13,15 @@ import {
 import {
   appendLoreBook,
   isInitVar,
+  loreEnabled,
+  loreEnabledHelp,
+  loreEntryId,
   loreFlagHelp,
   loreField,
   loreFieldHelp,
   loreFlagValue,
   loreTitle,
+  setLoreEnabled,
   setLoreField,
   setLoreFlag,
 } from '../../lib/loreBook';
@@ -57,12 +61,13 @@ const importOpen = ref(false);
 const importingFile = ref(false);
 const importRequests = new AbortController();
 const picking = ref(false);
-const loreDialog = ref<{ mode: 'add' | 'edit'; index: number; entry: any } | null>(null);
+const loreDialog = ref<{ mode: 'add' | 'edit'; index: number; slot?: string; entry: any } | null>(null);
 const confirmingLoreDelete = ref(false);
-const entries = computed<any[]>(() => {
-  const e = props.book?.entries || [];
-  return Array.isArray(e) ? e : Object.values(e);
-});
+const entryJsonError = ref('');
+const entries = computed(() => props.book?.entries || []);
+const entryCount = computed(() =>
+  Array.isArray(entries.value) ? entries.value.length : Object.keys(entries.value).length,
+);
 const filteredLore = computed(() => filterLore(entries.value, props.filter));
 const loreGroups = computed(() => {
   const narrative = filteredLore.value.filter(({ entry }) => entryPurpose(entry) === 'narrative');
@@ -90,9 +95,6 @@ const loreGroups = computed(() => {
     });
   return groups;
 });
-function loreId(item: { index: number; entry: any }) {
-  return String(item.entry.id ?? item.entry.uid ?? item.index);
-}
 function positionImport() {
   if (importMenu.value?.matches(':popover-open') && importButton.value)
     positionPopover(importMenu.value, importButton.value);
@@ -153,7 +155,7 @@ function importLibrary(picked: Worldbook) {
 function addLore() {
   loreDialog.value = {
     mode: 'add',
-    index: entries.value.length,
+    index: entryCount.value,
     entry: {
       id: crypto.randomUUID(),
       keys: [],
@@ -165,13 +167,14 @@ function addLore() {
   };
   confirmingLoreDelete.value = false;
 }
-function openLore(item: { index: number; entry: any }) {
-  loreDialog.value = { mode: 'edit', index: item.index, entry: clone(item.entry) };
+function openLore(item: { index: number; slot?: string; entry: any }) {
+  loreDialog.value = { mode: 'edit', index: item.index, slot: item.slot, entry: clone(item.entry) };
   confirmingLoreDelete.value = false;
 }
 function closeLore() {
   loreDialog.value = null;
   confirmingLoreDelete.value = false;
+  entryJsonError.value = '';
 }
 function loreBook() {
   if (props.book) return props.book;
@@ -180,20 +183,20 @@ function loreBook() {
   return book;
 }
 function confirmLore() {
-  if (!loreDialog.value) return;
+  if (!loreDialog.value || entryJsonError.value) return;
   const book = loreBook();
-  let source = book.entries;
+  const source = (book.entries ??= []);
+  const { index, slot } = loreDialog.value;
+  const entry = clone(loreDialog.value.entry);
   if (loreDialog.value.mode === 'add') {
-    if (!Array.isArray(source)) {
-      source = Object.values(source || {});
-      book.entries = source;
+    if (Array.isArray(source)) source.push(entry);
+    else {
+      // Existing ST keys may be the only ID the runtime has for those records.
+      let key = loreEntryId(entry, index);
+      while (Object.hasOwn(source, key)) key = crypto.randomUUID();
+      book.entries = { ...source, [key]: entry };
     }
-    source.push(clone(loreDialog.value.entry));
-  } else if (Array.isArray(source)) source[loreDialog.value.index] = clone(loreDialog.value.entry);
-  else {
-    const key = Object.keys(source)[loreDialog.value.index];
-    if (key !== undefined) source[key] = clone(loreDialog.value.entry);
-  }
+  } else source[slot ?? index] = entry;
   emit(
     'notice',
     loreDialog.value.mode === 'add'
@@ -206,36 +209,29 @@ function deleteLore() {
   if (!loreDialog.value || loreDialog.value.mode === 'add') return;
   const source = loreBook().entries;
   if (Array.isArray(source)) source.splice(loreDialog.value.index, 1);
-  else {
-    const key = Object.keys(source)[loreDialog.value.index];
-    if (key !== undefined) delete source[key];
-  }
+  else delete source[loreDialog.value.slot!];
   emit('notice', `已删除世界书条目，${props.saveHint}。`);
   closeLore();
 }
 function replaceLoreDialogEntry(text: string) {
   if (!loreDialog.value) return;
-  try {
-    loreDialog.value.entry = JSON.parse(text);
-    emit('error', '');
-  } catch {
-    emit('error', '条目完整参数 JSON 格式无效。');
-  }
+  entryJsonError.value = validateJson(text);
+  if (!entryJsonError.value) loreDialog.value.entry = JSON.parse(text);
 }
 function listValue(value: any) {
   return Array.isArray(value) ? value.join(', ') : String(value || '');
 }
-function setList(entry: any, field: string, alias: string, event: Event) {
+function setList(entry: any, field: string, event: Event) {
   const value = (event.target as HTMLInputElement).value
     .split(/[,，]/)
     .map((x) => x.trim())
     .filter(Boolean);
-  entry[field] = value;
-  entry[alias] = value;
+  setLoreField(entry, field, value);
 }
 // Description and runtime default of fields that may live at the top level, in
 // extensions or under a legacy alias; the tip names the effective location.
 const fieldNotes: Record<string, [string, string]> = {
+  position: ['保留世界书的插入位置。0 对应 before_char，1 对应 after_char。', '为 0'],
   insertion_order: ['数值越小通常越早参与排序；相同位置的条目按此值决定先后。', '为 100'],
   depth: ['相对最近历史消息向前插入的层数；0 表示放在当前上下文末端附近。', '为 0'],
   scan_depth: ['从最近多少条历史消息中搜索触发词；0 通常只检查本轮输入。', '为 4'],
@@ -258,17 +254,23 @@ function numberValue(event: Event) {
   return value === '' ? '' : Number(value);
 }
 function positionValue(entry: any) {
-  return entry.extensions?.position ?? entry.position ?? 0;
-}
-function setPosition(entry: any, event: Event) {
-  (entry.extensions ||= {}).position = Number((event.target as HTMLInputElement).value);
+  const value = loreField(entry, 'position');
+  return value === 'before_char' ? 0 : value === 'after_char' ? 1 : (value ?? 0);
 }
 function setPurpose(entry: any, value: string) {
   ((entry.extensions ||= {}).terrarium ||= {}).purpose = value;
 }
 function validateJson(text: string) {
   try {
-    JSON.parse(text);
+    const entry = JSON.parse(text);
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      Array.isArray(entry) ||
+      (entry.extensions !== undefined &&
+        (!entry.extensions || typeof entry.extensions !== 'object' || Array.isArray(entry.extensions)))
+    )
+      return '条目及其 extensions 字段必须是 JSON 对象。';
     return '';
   } catch {
     return 'JSON 格式无效，请先修正。';
@@ -317,7 +319,7 @@ defineExpose({ close: closeLore });
     </button>
   </div>
   <WorldbookPicker v-if="picking" @close="picking = false" @picked="importLibrary" />
-  <LoreFilter :filter="filter" :count="filteredLore.length" :total="entries.length" />
+  <LoreFilter :filter="filter" :count="filteredLore.length" :total="entryCount" />
   <section v-for="group in loreGroups" :key="group.id" class="lore-group">
     <div class="lore-group-heading">
       <div>
@@ -331,19 +333,17 @@ defineExpose({ close: closeLore });
     <div class="lore-entry-grid">
       <details
         v-for="item in group.items"
-        :key="loreId(item)"
+        :key="item.slot ?? item.index"
         class="lore-editor"
         :class="{ 'mvu-lore-entry': isInitVar(item.entry) }"
-        :data-lore-id="loreId(item)"
+        :data-lore-id="item.id"
         @click.prevent="openLore(item)"
       >
         <summary>
           {{ loreTitle(item.entry) || '条目 ' + (item.index + 1) }}
           <small>{{ purposeLabels[entryPurpose(item.entry)] }}</small>
-          <small v-if="sources?.[loreId(item)]" class="lore-source-label"
-            >来自「{{ sources[loreId(item)] }}」</small
-          >
-          <small>{{ item.entry.enabled === false || item.entry.disable ? '未启用' : '' }}</small>
+          <small v-if="sources?.[item.id]" class="lore-source-label">来自「{{ sources[item.id] }}」</small>
+          <small>{{ loreEnabled(item.entry) ? '' : '未启用' }}</small>
           <span
             v-if="isInitVar(item.entry)"
             class="mvu-entry-label"
@@ -376,12 +376,22 @@ defineExpose({ close: closeLore });
         <div class="modal-scroll lore-modal-form">
           <div class="lore-form-grid lore-cols-3">
             <label
-              >条目 ID <FieldHelp tooltip="世界书条目的稳定标识；脚本或外部工具可能依赖它。" /><input
-                v-model="loreDialog.entry.id" /></label
+              >条目 ID
+              <FieldHelp
+                :tooltip="loreFieldHelp(loreDialog.entry, 'id', '采用 uid、对象键或条目序号')" /><input
+                :value="loreEntryId(loreDialog.entry, loreDialog.index, loreDialog.slot)"
+                @input="
+                  setLoreField(loreDialog.entry, 'id', ($event.target as HTMLInputElement).value)
+                " /></label
             ><label
-              >条目名称<input
-                v-model="loreDialog.entry.comment"
-                :placeholder="loreDialog.entry.name ? `留空时使用 name：${loreDialog.entry.name}` : ''"
+              >条目名称<FieldHelp :tooltip="loreFieldHelp(loreDialog.entry, 'comment', '采用 name')" /><input
+                :value="loreField(loreDialog.entry, 'comment')"
+                @input="setLoreField(loreDialog.entry, 'comment', ($event.target as HTMLInputElement).value)"
+                :placeholder="
+                  loreField(loreDialog.entry, 'name')
+                    ? `留空时使用 name：${loreField(loreDialog.entry, 'name')}`
+                    : ''
+                "
                 autofocus
             /></label>
             <label
@@ -397,13 +407,18 @@ defineExpose({ close: closeLore });
             <label class="check"
               ><input
                 type="checkbox"
-                :checked="loreDialog.entry.enabled !== false && !loreDialog.entry.disable"
+                :checked="loreEnabled(loreDialog.entry)"
                 @change="
-                  loreDialog.entry.enabled = ($event.target as HTMLInputElement).checked;
-                  loreDialog.entry.disable = !loreDialog.entry.enabled;
-                "
-              />启用</label
-            ><label class="check"><input type="checkbox" v-model="loreDialog.entry.constant" />常驻条目</label
+                  setLoreEnabled(loreDialog.entry, ($event.target as HTMLInputElement).checked)
+                " />启用<FieldHelp :tooltip="loreEnabledHelp(loreDialog.entry)" /></label
+            ><label class="check"
+              ><input
+                type="checkbox"
+                :checked="!!loreField(loreDialog.entry, 'constant')"
+                @change="
+                  setLoreField(loreDialog.entry, 'constant', ($event.target as HTMLInputElement).checked)
+                " />常驻条目<FieldHelp
+                :tooltip="loreFieldHelp(loreDialog.entry, 'constant', '关闭')" /></label
             ><label class="check"
               ><input
                 type="checkbox"
@@ -423,24 +438,36 @@ defineExpose({ close: closeLore });
                   )
                 " />全词匹配<FieldHelp :tooltip="loreFlagHelp(loreDialog.entry, 'matchWholeWords')" /></label
             ><label class="check"
-              ><input type="checkbox" v-model="loreDialog.entry.use_regex" />正则触发</label
-            >
+              ><input
+                type="checkbox"
+                :checked="!!loreField(loreDialog.entry, 'use_regex')"
+                @change="
+                  setLoreField(loreDialog.entry, 'use_regex', ($event.target as HTMLInputElement).checked)
+                " />正则触发<FieldHelp :tooltip="loreFieldHelp(loreDialog.entry, 'use_regex', '关闭')"
+            /></label>
           </div>
           <div class="lore-form-grid">
             <label
-              >主触发词（逗号分隔）<input
-                :value="listValue(loreDialog.entry.keys ?? loreDialog.entry.key)"
-                @change="setList(loreDialog.entry, 'keys', 'key', $event)" /></label
+              >主触发词（逗号分隔）<FieldHelp
+                :tooltip="loreFieldHelp(loreDialog.entry, 'keys', '为空')" /><input
+                :value="listValue(loreField(loreDialog.entry, 'keys'))"
+                @change="setList(loreDialog.entry, 'keys', $event)" /></label
             ><label
               >辅助触发词（逗号分隔）
               <FieldHelp
-                tooltip="与主触发词一起参与选择逻辑；是否需要任一、全部或排除，由“辅助词逻辑”决定。" /><input
-                :value="listValue(loreDialog.entry.secondary_keys ?? loreDialog.entry.keysecondary)"
-                @change="setList(loreDialog.entry, 'secondary_keys', 'keysecondary', $event)"
+                :tooltip="
+                  '匹配条件由“辅助词逻辑”决定。' + loreFieldHelp(loreDialog.entry, 'secondary_keys', '为空')
+                " /><input
+                :value="listValue(loreField(loreDialog.entry, 'secondary_keys'))"
+                @change="setList(loreDialog.entry, 'secondary_keys', $event)"
             /></label>
           </div>
           <label class="lore-content-field"
-            >内容<ExpandableTextarea v-model="loreDialog.entry.content" label="世界书内容"
+            >内容<FieldHelp
+              :tooltip="loreFieldHelp(loreDialog.entry, 'content', '为空')" /><ExpandableTextarea
+              :model-value="loreField(loreDialog.entry, 'content')"
+              @update:model-value="setLoreField(loreDialog.entry, 'content', $event)"
+              label="世界书内容"
           /></label>
           <div class="lore-form-grid lore-cols-4">
             <label
@@ -449,10 +476,10 @@ defineExpose({ close: closeLore });
                 :value="loreField(loreDialog.entry, 'insertion_order')"
                 @input="setLoreField(loreDialog.entry, 'insertion_order', numberValue($event))" /></label
             ><label
-              >插入位置 <FieldHelp tooltip="滚动方案下仅常驻使用；ST 方案按此位置注入。" /><input
+              >插入位置 <FieldHelp :tooltip="fieldTip(loreDialog.entry, 'position')" /><input
                 type="number"
                 :value="positionValue(loreDialog.entry)"
-                @input="setPosition(loreDialog.entry, $event)" /></label
+                @input="setLoreField(loreDialog.entry, 'position', numberValue($event))" /></label
             ><label
               >插入深度 <FieldHelp :tooltip="fieldTip(loreDialog.entry, 'depth')" /><input
                 type="number"
@@ -555,8 +582,18 @@ defineExpose({ close: closeLore });
                 " />不参与递归扫描<FieldHelp
                 :tooltip="loreFlagHelp(loreDialog.entry, 'excludeRecursion')" /></label
             ><label class="check"
-              ><input type="checkbox" v-model="loreDialog.entry.group_override" />覆盖同组条目</label
-            >
+              ><input
+                type="checkbox"
+                :checked="!!loreField(loreDialog.entry, 'group_override')"
+                @change="
+                  setLoreField(
+                    loreDialog.entry,
+                    'group_override',
+                    ($event.target as HTMLInputElement).checked,
+                  )
+                " />覆盖同组条目<FieldHelp
+                :tooltip="loreFieldHelp(loreDialog.entry, 'group_override', '关闭')"
+            /></label>
           </div>
           <details class="lore-all-params">
             <summary>
@@ -573,6 +610,7 @@ defineExpose({ close: closeLore });
               @change="replaceLoreDialogEntry($event)"
             />
           </details>
+          <p v-if="entryJsonError" role="alert" class="error">{{ entryJsonError }}</p>
         </div>
         <footer class="modal-footer lore-modal-footer">
           <div class="lore-delete-zone" v-if="loreDialog.mode === 'edit'">
@@ -585,7 +623,7 @@ defineExpose({ close: closeLore });
           </div>
           <div class="lore-modal-actions">
             <button @click="closeLore">取消</button>
-            <button class="primary" @click="confirmLore">确认</button>
+            <button class="primary" :disabled="!!entryJsonError" @click="confirmLore">确认</button>
           </div>
         </footer>
       </section>

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   cardName,
   draftReview,
@@ -8,6 +8,7 @@ import {
   type EditorRun,
 } from '../../web/lib/cardAuthor';
 import { previewCardData, previewLore } from '../../web/lib/cardPreview';
+import { createFormDraft } from '../../web/lib/formDraft';
 
 const run = (id: string, status = 'completed'): EditorRun => ({
   id,
@@ -78,6 +79,35 @@ describe('editor conversation chronology', () => {
 });
 
 describe('current draft reading preview', () => {
+  it('keeps the original revision of a restored form through further edits until explicitly discarded', () => {
+    let saved: string | null = null;
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => saved,
+      setItem: (_key: string, value: string) => {
+        saved = value;
+      },
+      removeItem: () => {
+        saved = null;
+      },
+    });
+    try {
+      const restore = vi.fn();
+      const first = createFormDraft('card', 0, restore);
+      first.write({ document: { name: '本地修改' } });
+      const reopened = createFormDraft('card', 1, restore);
+      expect(restore).toHaveBeenCalledWith({ document: { name: '本地修改' }, revision: 0 });
+      expect(reopened.conflict.value).toBe(true);
+      reopened.write({ document: { name: '继续编辑' } });
+      const restored = createFormDraft('card', 1, restore);
+      expect(restored.revision.value).toBe(0);
+      restored.reset(1);
+      expect(saved).toBeNull();
+      expect(restored.conflict.value).toBe(false);
+      expect(restored.revision.value).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it('keeps portrait-only changes visible through save, removal and undo', () => {
     const card: EditorCard = {
       ref: 'C1',
@@ -146,17 +176,24 @@ describe('current draft reading preview', () => {
   });
   it('handles absent books, legacy switches, names and normalized extension overrides', () => {
     expect(previewLore({ character_book: null })).toEqual([]);
+    expect(previewCardData({ name: '原卡', data: { name: '额外信息' } }).name).toBe('原卡');
     expect(
       previewLore({
         character_book: {
           entries: [
-            { name: '停用项', disable: true, key: ['雾港'] },
+            {
+              name: '停用项',
+              disable: true,
+              key: ['雾港'],
+              content: '保留正文',
+              extensions: { content: null },
+            },
             { content: '默认标题', constant: false, extensions: { constant: true, enabled: false } },
           ],
         },
       }),
     ).toMatchObject([
-      { title: '停用项', enabled: false, keywords: ['雾港'] },
+      { title: '停用项', enabled: false, keywords: ['雾港'], content: '保留正文' },
       { title: '条目 2', enabled: false, trigger: '常驻' },
     ]);
   });

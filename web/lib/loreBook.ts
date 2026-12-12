@@ -9,7 +9,7 @@ const isObject = (value: unknown): value is Record<string, any> =>
 
 /** Match cards.lore_title: ST's comment first, the optional V2/V3 name as fallback. */
 export function loreTitle(entry: LoreEntry | null | undefined): string {
-  return String(entry?.comment || entry?.name || '');
+  return entry ? String(loreField(entry, 'comment') || loreField(entry, 'name') || '') : '';
 }
 
 export function isInitVar(entry: LoreEntry | null | undefined): boolean {
@@ -17,11 +17,27 @@ export function isInitVar(entry: LoreEntry | null | undefined): boolean {
 }
 
 // Legacy spellings the runtime reads after the main field (context.activate_lore).
-const loreFieldAliases: Record<string, string> = { scan_depth: 'scanDepth', insertion_order: 'order' };
+const loreFieldAliases: Record<string, string> = {
+  scan_depth: 'scanDepth',
+  insertion_order: 'order',
+  keys: 'key',
+  secondary_keys: 'keysecondary',
+};
+// Unlike the numeric scan fields and switches, these preserve an explicit
+// extension null in cards.lore_entry_view, even if the root has a value.
+const keepNull = new Set([
+  'comment',
+  'name',
+  'use_regex',
+  'group',
+  'group_weight',
+  'group_override',
+  'delay',
+]);
 
 function loreFieldSources(entry: LoreEntry, field: string) {
   // Match cards.lore_entries: the main spelling before its alias, extensions first
-  // within each spelling. Null copies are listed but mean unset.
+  // within each spelling. List even the copies that are unset.
   return [field, loreFieldAliases[field]]
     .filter(Boolean)
     .flatMap((key) => [
@@ -32,10 +48,35 @@ function loreFieldSources(entry: LoreEntry, field: string) {
     ]);
 }
 
-/** The value the runtime uses, or undefined when every copy is missing or null. */
+/** The list and sort only need values. Build the source descriptions just for the open form. */
 export function loreField(entry: LoreEntry, field: string): any {
-  const source = loreFieldSources(entry, field).find((item) => item.owner[item.key] != null);
-  return source?.owner[source.key];
+  const extension = entry.extensions?.[field];
+  if (extension != null || (extension === null && keepNull.has(field))) return extension;
+  const alias = loreFieldAliases[field];
+  return entry[field] ?? (alias ? (entry.extensions?.[alias] ?? entry[alias] ?? undefined) : undefined);
+}
+
+/** A keyed ST book uses the object key instead of its top-level uid. */
+export function loreEntryId(entry: LoreEntry, index: number | string, slot?: string): string {
+  return String(loreField(entry, 'id') ?? entry.extensions?.uid ?? slot ?? entry.uid ?? index);
+}
+
+export function loreEnabled(entry: LoreEntry): boolean {
+  return Boolean(loreField(entry, 'enabled') ?? !loreField(entry, 'disable'));
+}
+
+export function setLoreEnabled(entry: LoreEntry, enabled: boolean): void {
+  const disabled = loreFieldSources(entry, 'disable');
+  if (!disabled.length || loreFieldSources(entry, 'enabled').length) setLoreField(entry, 'enabled', enabled);
+  for (const source of disabled) source.owner[source.key] = !enabled;
+}
+
+export function loreEnabledHelp(entry: LoreEntry): string {
+  const sources = [...loreFieldSources(entry, 'enabled'), ...loreFieldSources(entry, 'disable')];
+  const source = sources.find((item) => item.owner[item.key] != null);
+  if (!source) return '默认启用。';
+  const paths = sources.map((item) => `${item.path} = ${item.owner[item.key]}`);
+  return `当前生效字段为 ${source.path}。修改时同步已有开关（${paths.join('、')}），disable 与 enabled 取值相反。`;
 }
 
 /** Sync every existing copy so no hidden location keeps an old value; create the main field if none. */
@@ -47,11 +88,17 @@ export function setLoreField(entry: LoreEntry, field: string, value: unknown): v
 
 export function loreFieldHelp(entry: LoreEntry, field: string, fallback: string): string {
   const sources = loreFieldSources(entry, field);
-  const [source, ...others] = sources.filter((item) => item.owner[item.key] != null);
-  const unset = sources.filter((item) => item.owner[item.key] == null).map((item) => item.path);
+  const [source, ...others] = sources.filter((item) => keepNull.has(field) || item.owner[item.key] != null);
+  const unset = sources
+    .filter((item) => !keepNull.has(field) && item.owner[item.key] == null)
+    .map((item) => item.path);
   const nulls = unset.length ? `${unset.join('、')} 为 null，视为未设置。` : '';
   if (!source)
     return `未设置${fallback ? `，默认${fallback}` : ''}。${nulls}修改后写入 ${unset.join('、') || field}。`;
+  if (['content', 'keys', 'secondary_keys', 'comment', 'name'].includes(field)) {
+    const shadowed = others.length ? `优先于 ${others.map((item) => item.path).join('、')}。` : '';
+    return `当前生效字段为 ${source.path}。${shadowed}${nulls}修改会同步已有位置，可在“全部参数”中核对原文。`;
+  }
   const current = `当前生效：${source.path} = ${JSON.stringify(source.owner[source.key])}。`;
   if (!others.length && !unset.length) return `${current}修改会写回此字段。`;
   const values = others.map((item) => `${item.path} = ${JSON.stringify(item.owner[item.key])}`);
@@ -109,8 +156,7 @@ function entryId(entry: LoreEntry, key: string, keyed: boolean) {
     for (const field of ['id', 'uid'])
       if (Object.hasOwn(fields, field) && !['string', 'number'].includes(typeof fields[field]))
         throw Error(`世界书条目 ${field} 必须为字符串或数字`);
-  const view = { ...entry, ...(keyed ? { uid: key } : {}), ...entry.extensions };
-  return String(Object.hasOwn(view, 'id') ? view.id : Object.hasOwn(view, 'uid') ? view.uid : key);
+  return loreEntryId(entry, key, keyed ? key : undefined);
 }
 
 export function appendLoreBook(current: LoreBook | null | undefined, imported: unknown): LoreBook {

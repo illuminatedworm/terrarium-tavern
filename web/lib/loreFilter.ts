@@ -1,4 +1,4 @@
-import { loreField } from './loreBook';
+import { loreEnabled, loreEntryId, loreField, type LoreBook } from './loreBook';
 
 export const purposeLabels: Record<string, string> = {
   narrative: '叙事设定',
@@ -9,61 +9,53 @@ export type LoreFilter = ReturnType<typeof emptyLoreFilter>;
 export function entryPurpose(entry: any): string {
   return entry.extensions?.terrarium?.purpose ?? 'narrative';
 }
-function loreOrder({ entry, index }: { entry: any; index: number }) {
+function loreOrder(entry: Record<string, any>, id: string) {
   const field = (name: string) => loreField(entry, name);
   const constant = field('constant');
-  const position = constant
-    ? field('position') === 'before_char'
-      ? 0
-      : field('position') === 'after_char'
-        ? 1
-        : Number(field('position') ?? 0)
-    : 0;
-  const id = String(field('id') ?? field('uid') ?? index);
+  const raw = constant ? field('position') : 0;
+  const position = raw === 'before_char' ? 0 : raw === 'after_char' ? 1 : Number(raw ?? 0);
+  const numeric = /^\d+$/.test(id);
   return [
     constant ? 0 : 1,
     position,
     position === 4 ? -Number(field('depth') || 0) : 0,
     Number(field('insertion_order') ?? 100),
-    /^\d+$/.test(id) ? 0 : 1,
-    /^\d+$/.test(id) ? BigInt(id) : id,
+    numeric ? 0 : 1,
+    numeric ? BigInt(id) : id,
   ] as const;
 }
-export function filterLore(entries: any[], filter: LoreFilter) {
+export function filterLore(entries: NonNullable<LoreBook['entries']>, filter: LoreFilter) {
   const terms = filter.query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
-  // Sort only the display projection, preserving source indexes for edits/deletes.
-  return entries
-    .map((entry, index) => ({ entry, index }))
-    .filter(({ entry, index }) => {
+  const slots = Array.isArray(entries) ? undefined : Object.keys(entries);
+  const source = Array.isArray(entries) ? entries : Object.values(entries);
+  const rows = [];
+  for (let index = 0; index < source.length; index++) {
+    const entry = source[index];
+    if (filter.enabled !== 'all' && loreEnabled(entry) !== (filter.enabled === 'enabled')) continue;
+    if (filter.trigger !== 'all' && !!loreField(entry, 'constant') !== (filter.trigger === 'constant'))
+      continue;
+    if (filter.purpose !== 'all' && entryPurpose(entry) !== filter.purpose) continue;
+    const slot = slots?.[index];
+    const id = loreEntryId(entry, index, slot);
+    if (terms.length) {
       const text = [
-        entry.name,
-        entry.comment,
-        entry.id ?? entry.uid ?? index,
-        entry.keys,
-        entry.key,
-        entry.secondary_keys,
-        entry.keysecondary,
-        entry.content,
+        id,
+        ...['name', 'comment', 'keys', 'secondary_keys', 'content'].map((key) => loreField(entry, key)),
       ]
         .flat()
         .join(' ')
         .toLocaleLowerCase();
-      const enabled = entry.enabled ?? !entry.disable;
-      const purpose = entryPurpose(entry);
-      return (
-        terms.every((term) => text.includes(term)) &&
-        (filter.enabled === 'all' || enabled === (filter.enabled === 'enabled')) &&
-        (filter.trigger === 'all' || !!loreField(entry, 'constant') === (filter.trigger === 'constant')) &&
-        (filter.purpose === 'all' || purpose === filter.purpose)
-      );
-    })
-    .sort((a, b) => {
-      const left = loreOrder(a),
-        right = loreOrder(b);
-      for (let index = 0; index < left.length; index++) {
-        if (left[index] < right[index]) return -1;
-        if (left[index] > right[index]) return 1;
-      }
-      return 0;
-    });
+      if (!terms.every((term) => text.includes(term))) continue;
+    }
+    // Sort the display projection. Compute each key once, keeping source locations for edits.
+    rows.push({ item: { entry, index, slot, id }, order: loreOrder(entry, id) });
+  }
+  rows.sort(({ order: left }, { order: right }) => {
+    for (let index = 0; index < left.length; index++) {
+      if (left[index] < right[index]) return -1;
+      if (left[index] > right[index]) return 1;
+    }
+    return 0;
+  });
+  return rows.map((row) => row.item);
 }

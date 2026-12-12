@@ -20,7 +20,10 @@ defineExpose({ resetRoles });
 <template>
   <details class="settings-advanced global-message-adapter">
     <summary>消息适配：发送角色与标签包裹</summary>
-    <p class="muted">这里只影响新建的游玩或制卡对话。已有对话在自己的消息适配设置中修改。</p>
+    <p v-if="lane === 'advisor'" class="muted">
+      此处设置用于使用该独立模型的参谋 agent 咨询。带入的剧情沿用故事自己的消息适配。
+    </p>
+    <p v-else class="muted">这里设置新建对话的默认值。已有对话在自己的消息适配设置中修改。</p>
     <MessageAdapterEditor
       ref="editor"
       :model-value="modelValue"

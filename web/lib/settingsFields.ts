@@ -172,13 +172,12 @@ export const retrievalAdvanced: SettingField[] = [
     ...number('retrieval.query_lookback', '线索回看数量', 0, 20),
     help: '自动检索最多参考最近几条线索。接续时沿用，换题时只查当前输入，明确兼顾两件事时可分别检索。设为 0 不带入已存线索。',
   },
-  number('retrieval.query_chars', '线索超长提示阈值（字符）', 32, 4096),
   number('retrieval.chunk_tokens', '切片长度（分词单位）', 64, 4096),
   number('retrieval.chunk_overlap', '切片重叠（分词单位）', 0, 1024),
   number('retrieval.embedding_timeout', '向量查询超时（秒）', 0.1, 120, 0.1),
   {
     ...number('retrieval.index_timeout', '单条索引超时（秒）', 1, 3600),
-    help: '按单条世界书或归档经历计时，默认 60 秒。长条目可增大；失败时不保存该条的部分向量。',
+    help: '每条世界书条目单独计时，默认 60 秒。长条目可适当调高，超时不保存该条的部分向量。',
   },
   number('retrieval.rerank_timeout', '重排超时（秒）', 0.1, 120, 0.1),
 ];

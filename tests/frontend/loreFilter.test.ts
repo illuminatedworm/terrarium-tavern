@@ -25,6 +25,17 @@ describe('worldbook filtering', () => {
     expect(entries[1].content).toBe('修改目标');
     expect(entries[2].content).toBe('战斗');
     expect(filterLore(entries, emptyLoreFilter())).toHaveLength(3);
+    const keyed = {
+      archived: {
+        uid: 'other',
+        content: '原文',
+        disable: true,
+        extensions: { enabled: true, content: '实际正文' },
+      },
+    };
+    const matches = filterLore(keyed, { ...emptyLoreFilter(), enabled: 'enabled', query: '实际正文' });
+    expect(matches).toMatchObject([{ id: 'archived', slot: 'archived', entry: keyed.archived }]);
+    expect(filterLore(keyed, { ...emptyLoreFilter(), query: '原文' })).toEqual([]);
   });
 
   it('reflects batch injection order without reordering source entries or losing edit targets', () => {

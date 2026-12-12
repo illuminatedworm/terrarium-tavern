@@ -96,6 +96,10 @@ function add(officialApi = false) {
           ><span>使用接口代理</span><input v-model="provider.use_proxy" type="checkbox"
         /></label>
       </div>
+      <p v-if="provider.uses_env_api_key && !provider.api_key" class="muted">
+        当前文本生成和连接检查使用后端环境变量 TAVERN_API_KEY。可在上方保存此连接的专用密钥。
+        获取模型列表、配音和生图不读取该环境变量。
+      </p>
       <p v-if="provider.auth_mode === 'openai_api_key'" class="muted">
         固定使用 Responses，程序追加 /v1/responses；只填写主机地址，不含 /v1。自定义主机须支持 OpenAI
         官方协议。
@@ -119,7 +123,7 @@ function add(officialApi = false) {
   <p class="channel-provider-note muted">
     {{
       channel === 'chatgpt'
-        ? '官方渠道的两种 Agent 模式均支持本地上下文与云端 compact，新对话默认使用本地方式。'
+        ? '官方渠道的剧情对话默认使用本地换窗，可在会话中改用云端 compact。参谋 agent 的整理方式单独设置。'
         : '普通渠道的剧情对话使用本地换窗。此处创建的连接保持普通渠道归属。'
     }}
   </p>

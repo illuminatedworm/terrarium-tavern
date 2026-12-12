@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { appendLoreBook, loreField, loreFieldHelp, setLoreField } from '../../web/lib/loreBook';
+import {
+  appendLoreBook,
+  loreEnabled,
+  loreField,
+  loreFieldHelp,
+  setLoreEnabled,
+  setLoreField,
+} from '../../web/lib/loreBook';
 import { appendRegexScripts } from '../../web/lib/regexScripts';
 
 describe('additive worldbook imports', () => {
@@ -136,6 +143,24 @@ describe('worldbook entry fields', () => {
       role: 'system',
       probability: 50,
       extensions: { depth: 3, role: 'system' },
+    });
+    const imported = {
+      disable: true,
+      key: ['原别名'],
+      content: '旧正文',
+      extensions: { enabled: true, keys: ['生效关键词'], content: '生效正文' },
+    };
+    expect(loreEnabled(imported)).toBe(true);
+    expect(loreField(imported, 'keys')).toEqual(['生效关键词']);
+    expect(loreField(imported, 'content')).toBe('生效正文');
+    setLoreEnabled(imported, false);
+    setLoreField(imported, 'keys', ['新关键词']);
+    setLoreField(imported, 'content', '新正文');
+    expect(imported).toEqual({
+      disable: true,
+      key: ['新关键词'],
+      content: '新正文',
+      extensions: { enabled: false, keys: ['新关键词'], content: '新正文' },
     });
   });
 });

@@ -204,6 +204,7 @@ const formCard = computed(
       id: `${props.conversationId}-${current.value.ref}`,
       name: cardName(current.value),
       document: current.value.document,
+      revision: workspace.value!.revision,
       _draftOnly: false,
     },
 );
@@ -418,6 +419,7 @@ async function send(resume = false) {
       if (run.request._file_refs?.includes(file.ref)) file.message_ref = run.request._input_ref;
     }
     await refresh();
+    if (!alive) return;
     observe(run.id);
     scroll(true);
   });
@@ -663,17 +665,13 @@ async function setPortrait(select: HTMLSelectElement | null) {
     );
   });
 }
-async function saveForm(document: any) {
+async function saveForm(document: any, revision: number) {
   const ref = current.value!.ref;
   // Shared with the form components, which keep unsaved form edits under this key.
   const draftKey = `tavern-card-draft-${formCard.value!.id}`;
   await guard(async () => {
     await refresh(
-      workspaceRequest(
-        base + `/drafts/${ref}`,
-        { document, expected_revision: workspace.value!.revision },
-        'PUT',
-      ),
+      workspaceRequest(base + `/drafts/${ref}`, { document, expected_revision: revision }, 'PUT'),
     );
     if (!alive) return;
     sessionStorage.removeItem(draftKey);
@@ -1190,7 +1188,13 @@ onBeforeUnmount(() => {
     </div>
   </section>
   <Teleport to="body"
-    ><div v-if="modal" ref="modalOverlay" class="modal-backdrop cw-overlay" @keydown.esc="closeModal">
+    ><div
+      v-if="modal"
+      ref="modalOverlay"
+      class="modal-backdrop cw-overlay"
+      :inert="modal === 'form' && busy"
+      @keydown.esc="closeModal"
+    >
       <AppModal
         :class="{ 'cw-skills-modal': modal === 'skills' }"
         :label="
@@ -1219,6 +1223,7 @@ onBeforeUnmount(() => {
           :key="formCard.id"
           :draft-key="`tavern-card-draft-${formCard.id}`"
           :document="current!.document"
+          :revision="formCard.revision"
           @draft-saved="saveForm"
           @back="closeModal"
         />
