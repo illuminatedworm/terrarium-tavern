@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 # Persistent database format; bump together with docs/guides/maintenance.md.
-SCHEMA_VERSION = 43
+SCHEMA_VERSION = 44
 SETTINGS_VERSIONS = range(2, 30)
 # Columns added to sessions after schema 1, in introduction order. Missing ones are
 # appended on open; fresh databases get the original CREATE TABLE plus these.
@@ -120,6 +120,26 @@ def initialize_database(store: "Store") -> None:
             )
             if not result.rowcount and previous_schema != SCHEMA_VERSION:
                 raise ValueError("升级期间设置已变更，请重新启动以备份并升级最新数据")
+            if result.rowcount:
+                # migrate_settings upgrades slot 1 even if another slot is active.
+                # A stopped consultation may need that original text after switching back.
+                from tavern.advisor.config import SYSTEM
+                from tavern.core.cache_policy import fingerprint
+                from tavern.core.settings import LEGACY_ADVISOR_PROMPT_HASHES
+
+                old = json.loads(saved).get("shared", {}).get("advisor", {}).get("system_prompt")
+                if isinstance(old, dict):
+                    old = old["options"][0]["text"]
+                if (
+                    old
+                    and fingerprint(old) in LEGACY_ADVISOR_PROMPT_HASHES
+                    and settings.shared.advisor.system_prompt.options[0].text == SYSTEM
+                ):
+                    # Keep the earliest verification input across successive upgrades.
+                    db.execute(
+                        "UPDATE advisor_runs SET progress=json_insert(progress,'$.previous_default_prompt',?) WHERE progress IS NOT NULL",
+                        (old,),
+                    )
         if previous_schema != SCHEMA_VERSION:
             if previous_schema is not None and previous_schema < 27:
                 rename_story_tables(db)
@@ -140,25 +160,6 @@ def initialize_database(store: "Store") -> None:
                             WHERE json_type(options,'$.recent_exchanges') IS NOT NULL""")
                     else:
                         upgrade_advisor_reads(db)
-                if previous_schema < 41 and migrated:
-                    # Only the bundled default changed. A stopped run still verifies
-                    # its old full identity (account, model and settings) on resume.
-                    from tavern.advisor.config import SYSTEM
-                    from tavern.core.cache_policy import fingerprint
-                    from tavern.core.settings import LEGACY_ADVISOR_PROMPT_HASHES, PromptChoices
-
-                    old = json.loads(migrated[0]).get("shared", {}).get("advisor", {}).get("system_prompt")
-                    if isinstance(old, dict):
-                        old = PromptChoices.model_validate(old).current
-                    if (
-                        old
-                        and fingerprint(old) in LEGACY_ADVISOR_PROMPT_HASHES
-                        and settings.shared.advisor.system_prompt.current == SYSTEM
-                    ):
-                        db.execute(
-                            "UPDATE advisor_runs SET progress=json_set(progress,'$.previous_default_prompt',?) WHERE progress IS NOT NULL",
-                            (old,),
-                        )
             db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version',?)", (str(SCHEMA_VERSION),))
     store.initialize_message_adapters()
 

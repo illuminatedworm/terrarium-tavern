@@ -5,7 +5,7 @@ from heapq import nlargest
 from typing import Annotated, Literal
 
 import jsonpointer
-from pydantic import Field, StringConstraints
+from pydantic import ConfigDict, Field, StringConstraints, model_validator
 
 from tavern.advisor.context import expanded
 from tavern.character.lore_purpose import NARRATIVE, lore_purpose
@@ -38,13 +38,36 @@ class PreferenceUpdate(Arguments):
     )
 
 
-class InputOffer(Arguments):
-    options: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]] = (
-        Field(
-            min_length=1,
-            max_length=6,
-            description="Complete texts the user could send in the main roleplay conversation, written as the user's own input.",
-        )
+class StoryInputOption(Arguments):
+    """One proposed message with in-story text, OOC directions, or both."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    text: str = Field(default="", description="What the user's character does or says in the story.")
+    ooc: str = Field(
+        default="",
+        description="Plain text for the story model. Omit <ooc> tags. The app adds them when sending.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_text(cls, value):
+        # A resumed consultation may still have a pending call with plain-text options.
+        return {"text": value} if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def check_content(self):
+        if not 1 <= len(self.text) + len(self.ooc) <= 2000:
+            raise ValueError("每个游玩输入选项的 text 和 ooc 去除首尾空白后合计须为 1–2,000 个字符")
+        return self
+
+
+class StoryInputOptions(Arguments):
+    options: list[StoryInputOption] = Field(
+        min_length=1,
+        max_length=6,
+        description="Write 1–6 ready-to-send options in the user's voice. Each option must include text, "
+        "ooc, or both, totaling 1–2,000 characters after trimming each part.",
     )
 
 
@@ -88,8 +111,13 @@ SPECS.update(
         **NOVEL_SPECS,
         **WEB_SPECS,
         "offer_inputs": (
-            InputOffer,
-            "Show clickable options under your reply; a click only fills the main conversation input box, and the user edits and sends it. Use for concrete actions or lines the user may want to send next.",
+            StoryInputOptions,
+            "Show clickable story input options (游玩输入选项) below your reply. Use text for in-story "
+            "actions or dialogue. In ooc (out of character), the user speaks as co-author to give the "
+            "story model instructions or reminders. They can change the story, including plot anchors. "
+            "The instructions themselves are outside the story and unknown to the characters. "
+            "Make one-turn limits explicit, e.g. 'Switch to first person for this turn only.' "
+            "A click only appends to the corresponding drafts for the user to edit and send.",
         ),
         "offer_titles": (
             TitleOffer,
@@ -379,12 +407,15 @@ class AdvisorTools:
         if name == "read_webpage":
             return await o.web.read(args.url, args.offset, args.limit, service=args.service)
         if name in {"offer_inputs", "offer_titles"}:
-            # The persisted call arguments are the visible offer; nothing is
-            # written until the user clicks one in the interface.
+            # Render the saved arguments. Only a user click changes the draft or title.
+            notice = (
+                "游玩输入选项已显示在回复下方。用户点击后只会填入对应输入框。"
+                if name == "offer_inputs"
+                else "候选标题已显示在回复下方。用户点击后才会修改标题。"
+            )
             return {
                 "shown": True,
-                "notice": "选项已显示在回复下方；用户点击后才会填入输入框或修改标题。"
-                "本次咨询已写出的文字都已显示，不要重述；没有补充时直接结束回复。",
+                "notice": notice + "本次咨询已写出的文字都已显示，请勿重述。没有补充时直接结束回复。",
             }
         if name == "update_turn_preference":
             o.check_preference_write()

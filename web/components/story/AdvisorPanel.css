@@ -297,6 +297,19 @@
   color: var(--text-muted);
   font-size: var(--fs-xs);
 }
+.advisor-offers .advisor-input-option {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+.advisor-option-ooc {
+  border-left: 2px solid var(--border-control);
+  padding-left: 8px;
+  font-size: var(--fs-sm);
+}
+.advisor-option-ooc small {
+  margin-right: 6px;
+}
 .advisor-tool-record {
   margin-top: 10px;
   border: 1px solid var(--border-subtle);

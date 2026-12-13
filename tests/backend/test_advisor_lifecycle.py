@@ -4,12 +4,14 @@ import asyncio
 import copy
 import json
 import time
+from pathlib import Path
 
 import pytest
 from kohakuterrarium.testing.llm import ScriptedLLM
 
+from tavern.advisor.config import SYSTEM
 from tavern.advisor.context import runtime_config
-from tavern.advisor.runtime import ConsultationRequest, OptionsRequest
+from tavern.advisor.runtime import AdvisorService, ConsultationRequest, OptionsRequest
 from tavern.core.model_selection import ModelSelection
 from tavern.search.retrieval_config import ModelConnection, ModelProfile, Provider
 from tavern.storage.backup import backup, restore
@@ -97,6 +99,11 @@ async def test_concurrent_manual_edit_cannot_be_overwritten_at_commit(tmp_path):
 async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path):
     _, store, session, advisor = setup(tmp_path)
     sid = session["id"]
+    # A bundled prompt upgrade on reopen must not strand a stopped consultation.
+    settings = store.settings_document()
+    old = (Path(__file__).parents[1] / "fixtures" / "advisor_prompt_before_gui.txt").read_text("utf-8")
+    settings.shared.advisor.system_prompt.options[0].text = old
+    store.save_settings(settings)
     with store.connection() as db:
         db.execute(
             "UPDATE sessions SET model_selection=? WHERE id=?",
@@ -112,10 +119,18 @@ async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path):
     await asyncio.gather(task, return_exceptions=True)
     assert [event["kind"] for event in advisor.data.events(run["id"])] == ["cancelled"]
     assert advisor.data.run(run["id"])["resumable"]
+    # The bundled slot still upgrades while the user has another prompt selected.
+    settings.shared.advisor.system_prompt.options[1].text = "自定义咨询规则"
+    settings.shared.advisor.system_prompt.active = 2
+    store.save_settings(settings)
+    with store.connection() as db:
+        db.execute("UPDATE meta SET value='43' WHERE key='schema_version'")
     reopened = Store(tmp_path)
     reopened.recover()
+    advisor = AdvisorService(reopened, None)
     with reopened.connection() as db:
-        assert db.execute("SELECT progress FROM advisor_runs WHERE id=?", (run["id"],)).fetchone()[0]
+        # Readers through schema 43 assume every saved offer is a string.
+        assert int(db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]) > 43
         db.execute(
             "UPDATE sessions SET model_selection=? WHERE id=?",
             (dump({"provider_id": "default", "model": "next"}), sid),
@@ -124,12 +139,19 @@ async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path):
     assert state["effective"]["model_selection"]["model"] == "next"
     recipient = state["run"]["request"]["recipient"]
     assert recipient["model"] == "original" and recipient["provider_id"] == "default"
-    resumed = await ask(advisor, sid, ToolLLM([]), "", run["id"])
+    settings = reopened.settings_document()
+    assert settings.shared.advisor.system_prompt.current == "自定义咨询规则"
+    with pytest.raises(Conflict, match="参谋 agent 配置已改变"):
+        await ask(advisor, sid, ToolLLM([]), "", run["id"])
+    settings.shared.advisor.system_prompt.active = 1
+    reopened.save_settings(settings)
+    provider = ToolLLM([])
+    resumed = await ask(advisor, sid, provider, "", run["id"])
     assert resumed["status"] == "completed" and resumed["request"]["recipient"] == recipient
+    assert any(SYSTEM in message["content"] for message in provider.call_log[0])
 
 
 async def test_upgrade_preserves_pending_preference_identity_and_literal_handles(tmp_path):
-    from tavern.advisor.runtime import AdvisorService
     from tavern.character.cards import card_view
     from tavern.core.cache_policy import fingerprint
     from tavern.scripting.request_context import response_origin

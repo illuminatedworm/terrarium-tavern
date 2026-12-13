@@ -21,7 +21,7 @@ import { japaneseDictionaryKey, useJapaneseDictionary } from './composables/useJ
 import JapaneseDictionaryNotice from './components/common/JapaneseDictionaryNotice.vue';
 import { channelLabels, channelProviders, storyProfileKey, type Channel } from './lib/channels';
 import { api } from './lib/api';
-import type { AdvisorPreference } from './lib/advisor';
+import type { AdvisorPreference, StoryInputOption } from './lib/advisor';
 import { appendVisualInput, hasVisuals } from './lib/visuals';
 import { saveDownload } from './lib/download';
 import { androidHost } from './lib/hostCapabilities';
@@ -396,6 +396,7 @@ const retryNote = ref(''),
   retryIncludeReply = ref(false);
 const turnContinuation = createTurnContinuation();
 const pendingContinuation = turnContinuation.pending;
+const sendAfterReview = ref(false);
 watch(
   () => session.value?.id,
   (id) => {
@@ -420,6 +421,7 @@ const librarySelection = requestScope();
 /** Detach only the UI. The server owns the turn and may still be generating. */
 function leaveStory() {
   const token = viewScope.enter();
+  sendAfterReview.value = false;
   librarySelection.enter();
   events?.close();
   events = undefined;
@@ -867,6 +869,13 @@ const suggestRestart = computed(() => (retryableTurn.value?.resume_failures ?? 0
 // Sending a new message while a story turn is unfinished waits for the
 // user's choice; the chosen retry then sends it once the turn is saved.
 const sendAfterRetry = ref(false);
+// The automatic send reads the live draft. Keep advisor options out of it
+// from the initial retry choice through commit, including the review step.
+const inputOptionBlocker = computed(() => {
+  if (sendAfterRetry.value || pendingContinuation.value || sendAfterReview.value)
+    return '已安排自动接发，暂不可填入';
+  return busy.value ? '正文生成中，暂不可填入' : '';
+});
 watch(
   () => retryableTurn.value?.id,
   () => (sendAfterRetry.value = false),
@@ -1409,15 +1418,13 @@ function toggleOoc() {
   oocOpen.value = !oocOpen.value;
   if (oocOpen.value) void nextTick(() => oocField.value?.querySelector('textarea')?.focus());
 }
-/** An advisor option only fills the main input; the user still edits and sends it. */
-function useAdvisorInput(text: string) {
-  input.value = input.value.trim()
-    ? `${input.value.trimEnd()}
-${text}`
-    : text;
+function useStoryInputOption(option: StoryInputOption) {
+  if (inputOptionBlocker.value) return;
+  storyComposer.appendInputOption(option);
   storyView.value = 'dialogue';
   if (rightOverlay.value) layout.value.rightCollapsed = true;
-  nextTick(() => composer.value?.querySelector('textarea')?.focus());
+  const field = option.text ? composer : oocField;
+  nextTick(() => field.value?.querySelector('textarea')?.focus());
 }
 function atLatest() {
   const el = chat.value;
@@ -2005,8 +2012,13 @@ async function review(accept: boolean) {
     const sendNext = turnContinuation.finish(turn, token);
     const opening = openSession(sid),
       openingToken = viewScope.current();
+    // openSession resets the old view's continuation. Its draft will be sent
+    // only after both the reviewed story and its settings have been restored.
+    sendAfterReview.value = sendNext;
     await Promise.all([opening, syncTurnSettings()]);
-    if (sendNext && viewScope.owns(openingToken) && session.value?.id === sid) await send();
+    if (!viewScope.owns(openingToken)) return;
+    sendAfterReview.value = false;
+    if (sendNext && session.value?.id === sid) await send();
   });
 }
 function beginPendingEdit() {
@@ -3316,6 +3328,7 @@ useTimedError(error);
           :story-model="activeModel"
           :settings="loadedSettings()"
           :story-rounds="storyRounds"
+          :input-option-blocker="inputOptionBlocker"
           @settings="
             settingsInitialPage = 'shared.advisor';
             settingsChannel = session.channel_origin ?? undefined;
@@ -3324,7 +3337,7 @@ useTimedError(error);
           :story-title="session.title"
           @preference-saved="advisorPreferenceSaved"
           @started="session.opening_editable = false"
-          @use-input="useAdvisorInput"
+          @use-input-option="useStoryInputOption"
           @title="applyAdvisorTitle"
         />
         <div v-if="mediaSeen === session.id" v-show="inspectorTab === 'media'" class="inspector-content">

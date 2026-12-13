@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue';
 import { useAdvisor } from '../../composables/useAdvisor';
-import { advisorOffers, advisorRunning, toolLabels, type AdvisorPreference } from '../../lib/advisor';
+import {
+  advisorOffers,
+  advisorRunning,
+  toolLabels,
+  type AdvisorPreference,
+  type StoryInputOption,
+} from '../../lib/advisor';
 import { channelProviders } from '../../lib/channels';
 import type { ModelProfile, SettingsDocument } from '../../lib/settingsDocument';
 import { useModelCatalog } from '../../lib/modelCatalog';
@@ -29,6 +35,7 @@ import {
 const props = defineProps<{
   sessionId: string;
   storyRevision: number;
+  inputOptionBlocker: string;
   storyModel: Pick<ModelProfile, 'provider_id' | 'model'>;
   settings: SettingsDocument;
   /** Round of each story message, for the context preview. */
@@ -39,7 +46,7 @@ const emit = defineEmits<{
   settings: [];
   preferenceSaved: [sid: string, before?: number | null, update?: AdvisorPreference];
   started: [];
-  useInput: [text: string];
+  useInputOption: [option: StoryInputOption];
   title: [text: string];
 }>();
 const {
@@ -292,7 +299,7 @@ const offers = computed(
 // Starter questions double as a list of what the advisor can do.
 const starters = computed(() => [
   '帮我梳理一下现在的局面。',
-  '下一步可以怎么走？给几个我能直接点选的行动。',
+  `下一步可以怎么走？请给我几个${toolLabels.offer_inputs}。`,
   '查一下人物设定和世界书里关于……的内容。',
   '现在的变量、记忆和剧情规划里记着哪些要点？',
   '我们之前讨论过……，帮我找回当时的结论。',
@@ -463,15 +470,18 @@ const starters = computed(() => [
               v-if="offers.get(exchange.seq)?.inputs.length"
               class="advisor-offers"
               role="group"
-              aria-label="可选行动"
+              :aria-label="toolLabels.offer_inputs"
             >
-              <span>点击填入主对话输入框</span>
+              <span>{{ toolLabels.offer_inputs }} · {{ inputOptionBlocker || '点击填入' }}</span>
               <button
-                v-for="(text, i) in offers.get(exchange.seq)!.inputs"
+                v-for="(option, i) in offers.get(exchange.seq)!.inputs"
                 :key="i"
-                @click="emit('useInput', text)"
+                class="advisor-input-option"
+                :disabled="!!inputOptionBlocker"
+                @click="emit('useInputOption', option)"
               >
-                {{ text }}
+                <span v-if="option.text">{{ option.text }}</span>
+                <span v-if="option.ooc" class="advisor-option-ooc"><small>场外</small>{{ option.ooc }}</span>
               </button>
             </div>
             <div

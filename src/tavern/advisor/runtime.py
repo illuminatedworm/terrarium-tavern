@@ -21,7 +21,7 @@ from tavern.advisor.context import (
     remap_message,
     runtime_config,
 )
-from tavern.advisor.legacy import legacy_identity, legacy_window, verified_recipient
+from tavern.advisor.legacy import legacy_window, resume_identity, verified_recipient
 from tavern.advisor.lore import bind_read_anchors
 from tavern.advisor.presentation import exchange_activity, public_trace
 from tavern.advisor.storage import AdvisorStore
@@ -299,14 +299,13 @@ class AdvisorService:
             payload["recipient"] = recipient(cfg)
             identity = context_identity(cfg, config)
             if progress:
-                previous = identity
-                if "advisor_window" not in progress["story"]:
-                    previous = legacy_identity(
-                        cfg,
-                        config,
-                        progress.pop("previous_default_prompt", None),
-                        progress.pop("previous_adapter_mappings", None),
-                    )
+                previous = resume_identity(
+                    cfg,
+                    config,
+                    inherited="advisor_window" in progress["story"],
+                    prompt=progress.pop("previous_default_prompt", None),
+                    mappings=progress.pop("previous_adapter_mappings", None),
+                )
                 if progress["identity"] != previous:
                     raise Conflict("参谋 agent 配置已改变，请丢弃旧进度后重新提问")
                 progress["identity"] = identity

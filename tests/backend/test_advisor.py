@@ -256,7 +256,7 @@ async def test_offers_are_visible_calls_without_story_writes(tmp_path):
         [
             ("read_story_context", {"field": "title"}),
             ("offer_titles", {"titles": [" 雨夜来客 "], "request_ref": "Q1"}),
-            ("offer_inputs", {"options": []}),
+            ("offer_inputs", {"options": [{"text": " ", "ooc": "\n"}]}),
         ]
     )
     result = await ask(advisor, session["id"], provider, "给对话起几个标题")
@@ -274,7 +274,12 @@ async def test_offers_are_visible_calls_without_story_writes(tmp_path):
             async for _ in super().chat(messages, **kwargs):
                 yield "可以先推门。" if self.native else ""
 
-    provider = ProseBesideTools([("offer_inputs", {"options": ["推门进去"]})])
+    options = [
+        {"text": "推门进去", "ooc": "这轮切到船长视角。"},
+        {"text": "留在门外"},
+        {"ooc": "跳到第二天。"},
+    ]
+    provider = ProseBesideTools([("offer_inputs", {"options": options})])
     result = await ask(advisor, session["id"], provider, "下一步？")
     assert (result["status"], provider.call_count) == ("completed", 2), result
     assert advisor.public(session["id"])["exchanges"][1]["response"] == "可以先推门。"
@@ -282,6 +287,9 @@ async def test_offers_are_visible_calls_without_story_writes(tmp_path):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
         reader = (await client.get(base, params={"reader": True})).json()
         first, second = reader["exchanges"]
+        call, output = second["offer_trace"]
+        assert json.loads(call["tool_calls"][0]["function"]["arguments"])["options"] == options
+        assert json.loads(output["content"])["shown"] is True
         assert first["tool_count"] == 3 and not first["stale"]
         assert first["offer_trace"] == [
             {

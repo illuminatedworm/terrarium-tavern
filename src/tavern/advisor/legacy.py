@@ -11,14 +11,14 @@ from tavern.core.history_refs import message_ref
 from tavern.story.handoff import render_text
 
 
-def legacy_identity(cfg, config, prompt, mappings) -> str:
-    return context_identity(
-        cfg,
-        config,
-        version=1,
-        prompt=prompt if config.system_prompt == SYSTEM else None,
-        retired_mappings=mappings,
-    )
+def resume_identity(cfg, config, *, inherited: bool, prompt, mappings) -> str:
+    # The previous default only verifies the saved run. The active prompt always
+    # drives new requests, and a custom prompt must still match in full.
+    if config.system_prompt != SYSTEM:
+        prompt = None
+    if inherited:
+        return context_identity(cfg, config, prompt=prompt)
+    return context_identity(cfg, config, version=1, prompt=prompt, retired_mappings=mappings)
 
 
 def verified_recipient(store, db, rid, session, options, document) -> dict | None:
@@ -40,15 +40,12 @@ def verified_recipient(store, db, rid, session, options, document) -> dict | Non
     ):
         return None
     cfg, config = runtime_config(store, frozen, options, document=document)
-    identity = (
-        context_identity(cfg, config)
-        if row["inherited"]
-        else legacy_identity(
-            cfg,
-            config,
-            row["prompt"],
-            json.loads(row["mappings"]) if row["mappings"] else None,
-        )
+    identity = resume_identity(
+        cfg,
+        config,
+        inherited=bool(row["inherited"]),
+        prompt=row["prompt"],
+        mappings=json.loads(row["mappings"]) if row["mappings"] else None,
     )
     return recipient(cfg) if identity == row["identity"] else None
 

@@ -1,8 +1,14 @@
 import { reactive, toRefs } from 'vue';
+import type { StoryInputOption } from './advisor';
 import { api } from './api';
 import { requestScope } from './turnStream';
 
 export class StaleView extends Error {}
+
+function appendLine(draft: string, text: string) {
+  const existing = draft.trimEnd();
+  return existing ? `${existing}\n${text}` : text;
+}
 
 /** Keep unsent text in its own story until this page closes, including hidden OOC instructions. */
 export function createStoryComposer() {
@@ -19,6 +25,13 @@ export function createStoryComposer() {
       active = id;
       Object.assign(current, (id && drafts.get(id)) || empty());
       if (id) drafts.delete(id);
+    },
+    appendInputOption({ text, ooc }: StoryInputOption) {
+      if (text) current.input = appendLine(current.input, text);
+      if (ooc) {
+        current.ooc = appendLine(current.ooc, ooc);
+        current.oocOpen = true;
+      }
     },
     // A POST can finish after navigation. Only clear what the server actually accepted.
     sent(id: string, input: string, ooc: string) {

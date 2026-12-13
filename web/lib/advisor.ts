@@ -86,21 +86,33 @@ export const toolLabels: Record<string, string> = {
   read_novel: '读取参考文件',
   web_search: '搜索网页',
   read_webpage: '读取网页',
-  offer_inputs: '提供可选行动',
+  offer_inputs: '游玩输入选项',
   offer_titles: '提供候选标题',
   update_turn_preference: '准备修改本轮偏好',
 };
 
-/** Clickable offers are the persisted arguments of calls whose result was not an error. */
+/** 游玩输入选项。主内容和场外发言分别追加到对应草稿。 */
+export interface StoryInputOption {
+  text: string;
+  ooc: string;
+}
+
+function storyInputOption(option: string | Partial<StoryInputOption>): StoryInputOption {
+  // 旧咨询的游玩输入选项是纯字符串，只包含主内容。
+  if (typeof option === 'string') return { text: option.trim(), ooc: '' };
+  return { text: option.text?.trim() ?? '', ooc: option.ooc?.trim() ?? '' };
+}
+
+/** 游玩输入选项和候选标题取自执行成功的工具调用参数。 */
 export function advisorOffers(trace: AdvisorTrace) {
   const failed = new Set(
     trace.filter((m) => m.role === 'tool' && JSON.parse(m.content).error).map((m) => m.tool_call_id),
   );
-  const offers = { inputs: [] as string[], titles: [] as string[] };
+  const offers = { inputs: [] as StoryInputOption[], titles: [] as string[] };
   for (const call of trace.flatMap((m) => m.tool_calls || [])) {
     if (failed.has(call.id)) continue;
     if (call.function.name === 'offer_inputs')
-      offers.inputs.push(...JSON.parse(call.function.arguments).options.map((t: string) => t.trim()));
+      offers.inputs.push(...JSON.parse(call.function.arguments).options.map(storyInputOption));
     if (call.function.name === 'offer_titles')
       offers.titles.push(...JSON.parse(call.function.arguments).titles.map((t: string) => t.trim()));
   }
