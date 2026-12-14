@@ -31,9 +31,10 @@ async def test_card_api_revision_save_keeps_existing_story_settings(tmp_path):
         assert disposition.isascii()
         preview = await client.post(f"/api/sessions/{session['id']}/preview", json={"text": "继续"})
         assert preview.status_code == 200
-        assert "覆盖后的当前设定" not in next(
-            m["content"] for m in preview.json()["trace"] if m["source"] == "character"
-        )
+        trace = preview.json()["trace"]
+        description = next(m["content"] for m in trace if m["source"] == "description")
+        assert card["document"]["data"]["description"] in description
+        assert all(doc["data"]["description"] not in m["content"] for m in trace)
         spec = (await client.get("/openapi.json")).json()
         for route in ("/api/cards/{cid}", "/api/cards/{cid}/export"):
             assert not any(p["name"] == "version" for p in spec["paths"][route]["get"]["parameters"])

@@ -3,7 +3,6 @@
 import asyncio
 import io
 import json
-import sys
 import zipfile
 from types import SimpleNamespace
 
@@ -266,12 +265,23 @@ async def test_worker_errors_are_readable(tmp_path):
 async def test_worker_is_reaped_on_timeout_cancel_and_crash(monkeypatch, scenario):
     real_spawn = asyncio.create_subprocess_exec
     launched, release = asyncio.Event(), asyncio.Event()
-    processes = []
+    running = asyncio.Event()
+    workers = []
 
-    async def spawn(*args, **kwargs):
-        program = "import sys; sys.exit(4)" if scenario == "crash" else "import time; time.sleep(60)"
-        process = await real_spawn(sys.executable, "-c", program, **kwargs)
-        processes.append(process)
+    async def spawn(executable, *args, **kwargs):
+        # Wait for the interpreter to start, so a fast timeout cannot hide an
+        # intermediate launcher that would survive or orphan the real worker.
+        program = "import os, sys, time; print(os.getpid(), flush=True); "
+        program += "sys.exit(4)" if scenario == "crash" else "time.sleep(0.5)"
+        process = await real_spawn(executable, "-c", program, **kwargs)
+        workers.append((process, int(await process.stdout.readline())))
+        communicate = process.communicate
+
+        async def exchange(request=None):
+            running.set()
+            return await communicate(request)
+
+        monkeypatch.setattr(process, "communicate", exchange)
         launched.set()
         if scenario == "cancel_launch":
             await release.wait()
@@ -281,8 +291,9 @@ async def test_worker_is_reaped_on_timeout_cancel_and_crash(monkeypatch, scenari
     if scenario == "timeout":
         monkeypatch.setattr(editor_files, "CONVERSION_TIMEOUT", 0.05)
     task = asyncio.create_task(read_document("unused"))
-    await asyncio.wait_for(launched.wait(), 10)
     if scenario.startswith("cancel"):
+        ready = launched if scenario == "cancel_launch" else running
+        await asyncio.wait_for(ready.wait(), 10)
         task.cancel()
         release.set()
         with pytest.raises(asyncio.CancelledError):
@@ -290,7 +301,8 @@ async def test_worker_is_reaped_on_timeout_cancel_and_crash(monkeypatch, scenari
     else:
         with pytest.raises(ValueError, match="30 秒" if scenario == "timeout" else "异常退出"):
             await asyncio.wait_for(task, 10)
-    assert processes[0].returncode is not None
+    ((process, worker_pid),) = workers
+    assert process.pid == worker_pid and process.returncode is not None
 
 
 async def test_short_path_handles_restore_without_granting_draft_reads(tmp_path):

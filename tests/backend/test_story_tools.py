@@ -2040,6 +2040,9 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
                 if tool["name"] == "write_plot":
                     description = tool["description"].replace(" (锚点)", "").replace(" (冷酷度)", "")
                     tool = {**tool, "description": description}
+                elif tool["name"] == "new_context":
+                    # Match the exact range label shown to the model in the status line.
+                    tool = {**tool, "description": tool["description"].replace(" (原始历史)", "")}
                 assert not re.search(r"[\u4e00-\u9fff]", json.dumps(tool, ensure_ascii=False))
                 assert all(p.get("description") for p in tool["parameters"]["properties"].values())
             lore = next(t for t in catalog if t["name"] == "recall_lore")

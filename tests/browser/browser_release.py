@@ -18,6 +18,8 @@ from playwright.async_api import async_playwright
 
 from tavern.desktop_browser import system_browser
 from tavern.scripting.network_guard import NETWORK_GUARD
+from tests.backend.test_story import story_reply
+from tests.backend.test_story_streaming import story_events
 
 BASE = "http://127.0.0.1:8015"
 OUTPUT = Path(".cache/release-validation")
@@ -30,36 +32,15 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        content = (
-            "旅人停在灯塔前，海风吹过长廊。\n\n" * 24
-            + "<tavern_retrieval>旅人在灯塔前等待守卫。</tavern_retrieval>"
-        )
+        content = "旅人停在灯塔前，海风吹过长廊。\n\n" * 24
         if payload.get("stream"):
-            chunk = {
-                "id": "fixture",
-                "object": "chat.completion.chunk",
-                "created": 0,
-                "model": "fixture",
-                "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": "stop"}],
-            }
-            body = (f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n").encode()
+            events = "".join(f"data: {json.dumps(event)}\n\n" for event in story_events(content))
+            body = (events + "data: [DONE]\n\n").encode()
             mime = "text/event-stream"
         else:
-            body = json.dumps(
-                {
-                    "id": "fixture",
-                    "choices": [
-                        {
-                            "message": {
-                                "role": "assistant",
-                                "content": json.dumps({"text": "旅人到达灯塔。", "memories": []}),
-                            },
-                            "finish_reason": "stop",
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 111, "completion_tokens": 20, "total_tokens": 131},
-                }
-            ).encode()
+            reply = story_reply("chat_completions", content)
+            reply["usage"] = {"prompt_tokens": 111, "completion_tokens": 20, "total_tokens": 131}
+            body = json.dumps(reply).encode()
             mime = "application/json"
         self.send_response(200)
         self.send_header("Content-Type", mime)

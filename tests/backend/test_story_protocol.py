@@ -280,9 +280,9 @@ async def test_rejected_batch_cannot_become_an_executable_call_on_resume(story, 
     service = runtime(store)
     original, interrupted = StoryAgent.save_progress, False
 
-    async def interrupt_after_error(self):
+    async def interrupt_after_error(self, *, script_mirror=None):
         nonlocal interrupted
-        await original(self)
+        await original(self, script_mirror=script_mirror)
         if not interrupted and any(item["message"]["role"] == "tool" for item in self.new_trace):
             interrupted = True
             raise RuntimeError("Interrupted after saving a rejected batch")
@@ -303,7 +303,7 @@ async def test_rejected_batch_cannot_become_an_executable_call_on_resume(story, 
             session,
             Batch(("write_note", {"key": "discarded", "content": "MUST_NOT_REAPPEAR", "kind": "plan"})),
         )
-        assert failed["status"] == "error"
+        assert interrupted and failed["status"] == "error", failed["error"]
         progress = store.story_progress(failed["id"])
         returns = [
             json.loads(item["message"]["content"])

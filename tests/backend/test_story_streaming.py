@@ -395,7 +395,9 @@ async def test_unicode_story_publishes_accepted_segments_and_replays_plaintext(t
             await service.close()
 
 
-async def test_prefix_debug_observes_tool_continuation_and_survives_provider_recreation(tmp_path):
+async def test_prefix_debug_observes_tool_continuation_and_survives_provider_recreation(
+    tmp_path, monkeypatch
+):
     store, service, session = game(tmp_path, "chat_completions")
     settings = store.settings()
     settings.debug_story_prefix = True
@@ -425,11 +427,13 @@ async def test_prefix_debug_observes_tool_continuation_and_survives_provider_rec
         settings.debug_story_prefix = False
         store.save_settings(settings)
         session = store.session(session["id"])
-        provider, _ = connect(store, service, WireStream(*story_events("关闭后正文")))
+        # Report delivery may still observe dispatches with prefix debugging off.
+        monkeypatch.setattr(service.story.prefix_debug, "record", lambda _: pytest.fail("debug disabled"))
+        connect(store, service, WireStream(*story_events("关闭后正文")))
         disabled = submit(service, session, operation_id="disabled-prefix-request")
         await service.story.tasks[disabled]
         assert store.turn(disabled)["status"] == "committed", store.turn(disabled)["error"]
-        assert provider.request_observer is None and not service.story.prefix_debug.requests
+        assert not service.story.prefix_debug.requests
         assert not any(e["kind"] == "story_prefix_debug" for e in store.events(disabled))
     finally:
         await service.close()

@@ -514,7 +514,7 @@ async def test_context_mode_conversion_preserves_plot_without_writing_or_replann
     from tests.backend.test_chatgpt_integration import story as official_story
 
     store, _, _ = connected_store(tmp_path)
-    _, session = official_story(store, "story")
+    _, session = official_story(store)
     session = enable(store, session, "当前阶段大纲；尚未发生的伏笔。")
     original = copy.deepcopy(session["snapshot"]["story"]["plot"])
     service = runtime(store)

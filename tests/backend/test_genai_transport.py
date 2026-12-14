@@ -73,7 +73,7 @@ async def test_capabilities_remove_only_inapplicable_fields_from_final_sdk_wire(
 async def test_gemini4_long_context_keeps_full_stable_prefix_without_cache_objects():
     cfg = config("gemini")
     cfg.model = "gemini-4-argon"
-    context, *_ = compiled("story", cfg)
+    context, *_ = compiled(cfg)
     assert context["cache"]["planned_index"] is None
     assert context["cache"]["status"] == "cloud"
     messages = model_messages(context)
@@ -352,7 +352,7 @@ async def test_sdk_model_alias_cannot_change_displayed_endpoint_or_query():
 
 async def test_expired_cache_retries_complete_context_even_if_relay_delete_returns_no_content():
     cfg = config("gemini")
-    context, *_ = compiled("story", cfg)
+    context, *_ = compiled(cfg)
     requests = []
 
     def route(request):

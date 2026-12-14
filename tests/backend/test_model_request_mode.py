@@ -16,11 +16,13 @@ from tavern.chatgpt.oauth import metadata
 from tavern.core.kemini import TOOL_NAME, KeminiConfig
 from tavern.core.provider import make_provider
 from tavern.core.settings import SettingsDocument
+from tavern.scripting.kemini import split_auxiliary
 from tavern.scripting.model_stream import StreamState
 from tavern.storage.legacy_story import OLD_STORY_KEY
 from tavern.storage.request_debug import RequestDebugLog
 from tavern.storage.store import Store
 from tavern.story.prefix_debug import PrefixDebug, compare_parameters, wire_parameters
+from tavern.story.tools import tool_definitions
 from tests.backend.chatgpt_fixtures import IdentityFixture, seed_account, sse
 from tests.backend.test_chatgpt_provider import configuration
 from tests.backend.test_unified_cache import config, provider, reply
@@ -266,7 +268,12 @@ def events(api):
     return [payload]
 
 
-def carried_reply(api):
+def story_tools(cfg):
+    delivery = next(t for t in tool_definitions({}, settings=cfg) if t["function"]["name"] == "submit_story")
+    return [*TOOLS, delivery]
+
+
+def submission_reply(api):
     payload = reply(api)
     content = "<thinking>创作安排</thinking>OK<disclaimer>声明</disclaimer>"
     arguments = json.dumps({"content": content}, ensure_ascii=False)
@@ -275,7 +282,7 @@ def carried_reply(api):
             "index": 0,
             "id": "call1",
             "type": "function",
-            "function": {"name": TOOL_NAME, "arguments": arguments},
+            "function": {"name": "submit_story", "arguments": arguments},
         }
         payload["choices"] = [
             {"message": {"content": "", "tool_calls": [call]}, "finish_reason": "tool_calls"}
@@ -289,7 +296,7 @@ def carried_reply(api):
             "type": "function_call",
             "id": "fc1",
             "call_id": "call1",
-            "name": TOOL_NAME,
+            "name": "submit_story",
             "arguments": arguments,
         }
         payload["output"] = [item]
@@ -299,7 +306,7 @@ def carried_reply(api):
             {"type": "response.completed", "response": payload},
         ]
     elif api == "anthropic":
-        item = {"type": "tool_use", "id": "call1", "name": TOOL_NAME, "input": {"content": content}}
+        item = {"type": "tool_use", "id": "call1", "name": "submit_story", "input": {"content": content}}
         payload.update(content=[item], stop_reason="tool_use")
         stream = [
             {"type": "message_start", "message": {**payload, "content": []}},
@@ -310,7 +317,7 @@ def carried_reply(api):
         ]
     else:
         payload["candidates"][0]["content"]["parts"] = [
-            {"functionCall": {"name": TOOL_NAME, "args": {"content": content}}}
+            {"functionCall": {"name": "submit_story", "args": {"content": content}}}
         ]
         stream = [payload]
     return payload, stream
@@ -329,15 +336,15 @@ def carried_reply(api):
 async def test_mode_controls_wire_and_preserves_content_tools_and_usage(api, mode, entry, streamed):
     cfg = config(api, model_request_mode=mode)
     cfg.kemini = KeminiConfig(enabled=True, normal_disclaimer_enabled=True)
-    payload, stream = carried_reply(api)
+    payload, stream = submission_reply(api)
     sent = []
 
     def route(request):
         body = json.loads(request.content)
         sent.append(body)
         assert "完整原文，包含末尾" in str(body)
-        assert body["tools"]
-        assert TOOL_NAME in str(body["tools"])
+        declared = str(body["tools"])
+        assert "lookup" in declared and "submit_story" in declared and TOOL_NAME not in declared
         if api == "gemini":
             assert (":streamGenerateContent" in request.url.path) is streamed
             assert (request.url.params.get("alt") == "sse") is streamed
@@ -347,14 +354,25 @@ async def test_mode_controls_wire_and_preserves_content_tools_and_usage(api, mod
 
     async with provider(cfg, route) as p:
         p.operation_purpose = "narrative"
+        tools = story_tools(cfg)
+        chunks = []
         if entry == "complete":
-            response = await p.chat_complete(MESSAGES, tools=TOOLS)
-            assert response.content == "OK" and response.finish_reason == "stop"
+            response = await p.chat_complete_with_preview(
+                MESSAGES, chunks.append, tools=tools, _submit_story=True
+            )
+            assert not response.content
         else:
-            assert "".join([chunk async for chunk in p.chat(MESSAGES, tools=TOOLS)]) == "OK"
-        assert not p.last_tool_calls and p.last_native_response is None
-        assert [part["kind"] for part in p.last_auxiliary] == ["thinking", "disclaimer"]
-        assert p.last_response_record["kemini"]["transported"]
+            chunks = [chunk async for chunk in p.chat(MESSAGES, tools=tools, _submit_story=True)]
+        # Streaming previews show prose only. The agent still needs the complete
+        # submission, including the auxiliary sections, for final validation.
+        assert "".join(chunks) == ("OK" if streamed else "")
+        assert p.last_completion.action == "tools"
+        (call,) = p.last_tool_calls
+        assert call.name == "submit_story"
+        text, parts, error = split_auxiliary(json.loads(call.arguments)["content"], cfg.kemini)
+        assert text == "OK" and error is None
+        assert parts == [{"kind": "thinking", "text": "创作安排"}, {"kind": "disclaimer", "text": "声明"}]
+        assert (p.last_native_response is not None) == (api in ("responses", "anthropic"))
         assert len(p.usage_history) == 1
         assert p.last_usage["prompt_tokens"] == 10
         assert p.last_usage["cached_tokens"] == 8
@@ -562,15 +580,24 @@ async def test_complete_preview_keeps_full_response_and_usage(api):
 
         wire_events = [
             {"candidates": [{"finishReason": "STOP"}]},
-            function_chunk({"name": TOOL_NAME, "args": {"content": "OK"}}),
+            function_chunk({"name": "submit_story", "args": {"content": "OK"}}),
             {"usageMetadata": reply(api)["usageMetadata"]},
         ]
     chunks = []
     async with provider(cfg, lambda _: sse(events=wire_events)) as p:
         p.operation_purpose = "narrative"
-        response = await p.chat_complete_with_preview(MESSAGES, chunks.append, tools=TOOLS)
+        submission = api == "gemini"
+        response = await p.chat_complete_with_preview(
+            MESSAGES, chunks.append, tools=story_tools(cfg) if submission else TOOLS, _submit_story=submission
+        )
         assert "".join(chunks) == "OK"
-        assert response.content == "OK" and response.finish_reason == "stop"
+        assert response.finish_reason == "stop"
+        if submission:
+            (call,) = p.last_tool_calls
+            assert call.name == "submit_story" and json.loads(call.arguments) == {"content": "OK"}
+            assert not response.content
+        else:
+            assert response.content == "OK"
         assert response.usage["cached_tokens"] == 8
         assert len(p.usage_history) == 1
 

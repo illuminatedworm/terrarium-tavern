@@ -21,7 +21,13 @@ from tests.support.model_transport import request_payload
 
 
 def operation_context(store, sid, operation, *, scope="narrative"):
-    return ProviderRequestContext(sid, operation, sent_breakpoints=store.cache_breakpoint_history(sid, scope))
+    return ProviderRequestContext(
+        sid,
+        operation,
+        window_id="window-1",
+        device_id=store.device_id(),
+        sent_breakpoints=store.cache_breakpoint_history(sid, scope),
+    )
 
 
 def messages(at, count=6):

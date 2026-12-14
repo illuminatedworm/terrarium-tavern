@@ -2080,6 +2080,8 @@ def test_tool_references_stay_stable_when_documents_are_reordered(story):
 
 
 async def test_prompt_tags_and_tool_contracts_reach_model(story):
+    from tavern.media.config import SPECS as MEDIA_SPECS
+    from tavern.novel.tools import MAIN_SPECS
     from tavern.story.config import STORY_PROMPT
     from tavern.story.tools import SPECS
 
@@ -2112,11 +2114,8 @@ async def test_prompt_tags_and_tool_contracts_reach_model(story):
         )
         assert any("当前用户输入引用 H2" in m.get("content", "") for m in wire["messages"])
         definitions = {t["function"]["name"]: t["function"] for t in wire["extra_body"]["tools"]}
-        from tavern.novel.tools import MAIN_SPECS
-
-        assert set(definitions) == set(SPECS) - {"write_plot"} - set(MAIN_SPECS) - set(
-            session["disabled_tools"]
-        )
+        controlled = {"write_plot", *MAIN_SPECS, *MEDIA_SPECS}
+        assert set(definitions) == set(SPECS) - controlled - set(session["disabled_tools"])
         assert (
             "When variable updates are authorized, submit at least one successful patch this turn"
             in definitions["patch_state"]["description"]
@@ -2441,9 +2440,12 @@ async def test_responses_forced_rollover_tool_choice_matches_protocol(story):
     provider = await make_provider(settings)
     try:
         assert await provider._recover_from_overflow([], None) is None
+        tools = [{"type": "function", "function": {"name": "new_context", "parameters": {"type": "object"}}}]
+        provider.operation_purpose = "narrative"
         payload = await request_payload(
             provider,
             [{"role": "user", "content": "继续"}],
+            tools=tools,
             extra_body={
                 "tool_choice": {"type": "function", "function": {"name": "new_context"}},
                 "parallel_tool_calls": False,
@@ -2451,18 +2453,6 @@ async def test_responses_forced_rollover_tool_choice_matches_protocol(story):
         )
         assert payload["tool_choice"] == {"type": "function", "name": "new_context"}
         assert payload["parallel_tool_calls"] is False
-        tools = [{"type": "function", "function": {"name": "new_context", "parameters": {"type": "object"}}}]
-        provider.operation_purpose = "narrative"
-        assert (
-            provider._begin_kemini(
-                tools,
-                {
-                    "_story_story": True,
-                    "extra_body": {"tool_choice": {"type": "function", "function": {"name": "new_context"}}},
-                },
-            )
-            == tools
-        )
-        assert provider._kemini is None
+        assert [tool["name"] for tool in payload["tools"]] == ["new_context"]
     finally:
         await provider.close()

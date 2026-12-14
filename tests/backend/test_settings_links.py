@@ -7,8 +7,8 @@ from tavern.core.models import Settings
 @pytest.mark.parametrize(
     "changes",
     [
-        {"history_message_cap": 7},
-        {"context_pressure_trigger": 0.05},
+        {"context_tokens": 4096, "reply_tokens": 2048},
+        {"story_config": {"pressure_ratio": 0.05}},
     ],
 )
 def test_invalid_linked_settings_are_rejected(changes):

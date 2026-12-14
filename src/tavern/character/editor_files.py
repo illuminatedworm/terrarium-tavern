@@ -239,12 +239,19 @@ async def read_document(path: str, offset: int = 0, limit: int = 12_000) -> dict
         from tavern.android.documents import read_document as android_read_document
 
         return await android_read_document(path, offset, limit, CONVERSION_TIMEOUT)
+    executable, env = sys.executable, None
+    if os.name == "nt" and os.path.normcase(executable) != os.path.normcase(sys._base_executable):
+        # Like multiprocessing.popen_spawn_win32, bypass the venv redirector.
+        # Killing only the launcher leaves the converter holding the stdout pipe.
+        env = {**os.environ, "__PYVENV_LAUNCHER__": executable}
+        executable = sys._base_executable
     # Spawn is shielded so cancellation during process creation cannot orphan a worker.
     launch = asyncio.create_task(
         asyncio.create_subprocess_exec(
-            sys.executable,
+            executable,
             "-m",
             "tavern.character.editor_file_worker",
+            env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,

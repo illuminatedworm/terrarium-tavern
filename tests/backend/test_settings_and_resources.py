@@ -161,9 +161,12 @@ async def test_proxy_defaults_are_direct_and_explicit_settings_survive(monkeypat
     doc.shared.network.api_proxy = doc.shared.network.hf_proxy = doc.shared.network.resources_proxy = True
     doc.shared.providers[0].use_proxy = True
     doc.shared.send_shortcut = "enter"
+    doc.story.model.reply_tokens = 2048
     # Saved values from an earlier installation remain authoritative after defaults change.
-    assert migrate_settings(doc.model_dump()) == doc
-    assert doc.runtime().use_proxy and doc.runtime().reply_tokens == 2048
+    migrated = migrate_settings(doc.model_dump())
+    assert migrated == doc
+    runtime = migrated.runtime()
+    assert runtime.use_proxy and runtime.reply_tokens == 2048
     calls = []
     real_client = httpx.AsyncClient
 

@@ -119,7 +119,9 @@ def test_concurrent_database_upgrade_backs_up_and_preserves_story_progress(tmp_p
     assert upgraded.card(card["id"])["document"] == card["document"]
     assert upgraded.settings_document().shared.send_shortcut == "shift_enter"
     assert upgraded.settings_document().shared.debug_story_prefix
-    assert upgraded.settings_document().revisions == {"story": 3, "shared": 0}
+    # The media and advisor migrations each touch a scope. Concurrent openers
+    # must advance each affected revision only once across the entire upgrade.
+    assert upgraded.settings_document().revisions == {"story": 4, "shared": 1}
     kept_editor = EditorStore(upgraded)
     reopened_draft = kept_editor.conversation(draft["id"])
     assert reopened_draft["cards"][0] == {**item, "can_undo": True}
