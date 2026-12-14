@@ -197,4 +197,4 @@ SQLite 保存派生索引和向量。BM25 的索引键取决于可检索条目�
 - `GET /api/sessions/{sid}/story/messages/{mid}/lore-previews` 读取已提交记录。`mid` 指保存该次注入的回复或旧消息快照。
 - `GET /api/sessions/{sid}/story/turns/{tid}/lore-previews` 读取未提交记录。明细清理后返回 HTTP 410。`GET /api/turns/{tid}?include_input=true` 可恢复 `input_ready` 的输入和本轮入选目录。
 
-检索质量评估和只读回放见[验证说明](../development/validation.md#检索与模型质量评估)。
+检索质量评估见[验证说明](../development/validation.md#检索与模型质量评估)。

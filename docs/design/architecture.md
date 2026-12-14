@@ -78,6 +78,6 @@ CSP 与请求拦截之外，桌面 realm 在每个文档（含新建子 frame）
 
 解析卡片外部依赖时，优先复用卡级缓存或旧会话已落盘的内容，缺失项下载后按哈希缓存。每个故事保存自己的依赖清单，同一个 URL 的不同内容按清单中的哈希区分。隔离页面中的 esbuild-wasm 只读取清单内的 ES 模块，离线打包，缺少模块会报错。lodash、jquery、zod、yaml 映射到兼容 SDK 的全局对象。`npm run build:sdk` 同时打包脚本工具及其许可。桌面运行已构建的应用时使用 Playwright 自带的 Node 驱动。
 
-服务只监听 loopback，并校验 Host/Origin。API 密钥保存在后端配置，设置响应只提供配置状态；完整备份包含这些密钥，需按私有数据保存。ChatGPT 凭据单独绑定当前安装，迁移后重新连接。窗口、日志、索引和模型权重有不同生命周期。
+服务只监听 loopback，并校验 Host/Origin。API 密钥保存在后端配置，设置响应只提供配置状态；完整备份包含这些密钥，需按私有数据保存。ChatGPT 凭据单独绑定当前安装，迁移后重新连接。
 
 Android 宿主每次启动生成随机令牌，通过 `TAVERN_STARTUP_TOKEN` 传入后端；API 与静态资源都进行常量时间认证。主 WebView 使用 `tavern_session` 的 HttpOnly、SameSite=Strict cookie，原生请求可使用 `X-Tavern-Token` 请求头。令牌模式同时固定实际监听端口的 Host，并拒绝开发服务器的跨来源例外；健康接口只返回平台能力，不回传令牌。桌面未设置该环境变量时保持原本的本地访问边界。
