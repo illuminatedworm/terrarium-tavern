@@ -2,7 +2,8 @@
 import { computed, ref } from 'vue';
 import type { ModelProfile, Provider } from '../../lib/settingsDocument';
 import type { NovelConfig } from '../../lib/novel';
-import { channelProviders, type Channel } from '../../lib/channels';
+import { channelProviders, storyProfileKey, type Channel } from '../../lib/channels';
+import { modelProfileTarget } from '../../lib/modelConnections';
 import ChannelSwitch from '../common/ChannelSwitch.vue';
 import ModelProfileEditor from './ModelProfileEditor.vue';
 import GlobalMessageAdapter from './GlobalMessageAdapter.vue';
@@ -18,7 +19,8 @@ const props = defineProps<{
 }>();
 defineEmits<{ checked: [] }>();
 const channel = ref<Channel>(props.initialChannel || 'standard');
-const key = computed(() => (channel.value === 'chatgpt' ? 'official_model' : 'model'));
+const key = computed(() => storyProfileKey(channel.value));
+const target = computed(() => modelProfileTarget('novel_research', channel.value));
 const base = computed(() => (channel.value === 'chatgpt' ? props.officialMain : props.main));
 const deliveryApi = computed(() => (channel.value === 'chatgpt' ? 'responses' : props.main.api_mode));
 const deliveryApiLabel = computed(() => adapterApis.find((item) => item.value === deliveryApi.value)?.label);
@@ -49,8 +51,7 @@ function follow(value: boolean) {
         :key="channel"
         :profile="profile"
         :providers="channelProviders(providers, channel)"
-        role="novel_research"
-        :channel="channel"
+        :target="target"
         label="用户指定的资料调查模型"
         :effort-options="effortOptions"
         :flush="flush"

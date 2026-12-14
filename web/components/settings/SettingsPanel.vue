@@ -24,6 +24,7 @@ import {
 import SettingsFields from './SettingsFields.vue';
 import PolicySelect from './PolicySelect.vue';
 import ModelProfileEditor from './ModelProfileEditor.vue';
+import { modelProfileTarget } from '../../lib/modelConnections';
 import ProviderSettings from './ProviderSettings.vue';
 import LocalResourceSettings from './LocalResourceSettings.vue';
 import StorageSettings from './StorageSettings.vue';
@@ -62,6 +63,7 @@ const { saved, draft, error, busy, textBusy, textDirty, textErrors, pending } = 
 const pageId = ref('');
 const channel = ref<Channel>(props.initialChannel || 'standard');
 const storyProfile = computed(() => draft.value?.story[storyProfileKey(channel.value)]);
+const storyTarget = computed(() => modelProfileTarget('story', channel.value));
 const providersForChannel = computed(() =>
   channelProviders(draft.value?.shared.providers || [], channel.value),
 );
@@ -387,8 +389,7 @@ onMounted(async () => {
                 :key="channel"
                 :profile="storyProfile"
                 :providers="providersForChannel"
-                :channel="channel"
-                role="story"
+                :target="storyTarget"
                 label="模型连接"
                 :effort-options="effortOptions"
                 :flush="editor.flush"

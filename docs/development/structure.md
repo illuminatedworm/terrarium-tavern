@@ -32,11 +32,18 @@
 | 要查的行为 | 入口 |
 |---|---|
 | 会话切换、未发送输入与异步响应归属 | [sessionController.ts](../../web/lib/sessionController.ts)、[App.vue](../../web/App.vue) |
+| 回合提交、流式回复、续接与审核 | [useStoryTurns.ts](../../web/composables/useStoryTurns.ts)、[turnStream.ts](../../web/lib/turnStream.ts)、[turnRetry.ts](../../web/lib/turnRetry.ts) |
+| 编辑开场白或用户输入、切换回复版本 | [useMessageEditing.ts](../../web/composables/useMessageEditing.ts) |
+| 上下文计量、预览与缓存断点 | [useStoryContext.ts](../../web/composables/useStoryContext.ts)、[ContextPreview.vue](../../web/components/story/ContextPreview.vue)、[useCacheBreakpoints.ts](../../web/composables/useCacheBreakpoints.ts) |
+| 侧栏开合、阅读位置与弹窗焦点 | [useSidebars.ts](../../web/composables/useSidebars.ts)、[useStoryReader.ts](../../web/composables/useStoryReader.ts)、[modal.ts](../../web/lib/modal.ts) |
 | 首页与侧栏列表 | [HomeView.vue](../../web/components/story/HomeView.vue)、[SessionList.vue](../../web/components/story/SessionList.vue)、[CardList.vue](../../web/components/character/CardList.vue)、[WorldbookList.vue](../../web/components/character/WorldbookList.vue) |
 | 全局设置、页面保存与撤销 | [SettingsPanel.vue](../../web/components/settings/SettingsPanel.vue)、[useSettingsEditor.ts](../../web/composables/useSettingsEditor.ts) |
+| 模型参数、连接检查与提供商切换 | [ModelProfileEditor.vue](../../web/components/settings/ModelProfileEditor.vue)、[modelConnections.ts](../../web/lib/modelConnections.ts) |
 | 会话设置、媒体与变量 | [SessionOptions.vue](../../web/components/story/SessionOptions.vue)、[MediaSettings.vue](../../web/components/story/MediaSettings.vue)、[MvuInspector.vue](../../web/components/story/MvuInspector.vue) |
 | 参谋 agent、资料调查与工具开关 | [AdvisorPanel.vue](../../web/components/story/AdvisorPanel.vue)、[NovelPanel.vue](../../web/components/story/NovelPanel.vue)、[StoryTools.vue](../../web/components/story/StoryTools.vue) |
 | 制卡 agent、角色卡与编辑草稿恢复 | [CardWorkspace.vue](../../web/components/character/CardWorkspace.vue)、[CharacterEditor.vue](../../web/components/character/CharacterEditor.vue)、[formDraft.ts](../../web/lib/formDraft.ts) |
+
+模型设置页按角色和渠道选取配置，`modelProfileTarget` 对应连接检查、错误字段路径和消息适配。[制卡 agent 设置](../../web/components/settings/CardAuthorSettings.vue)在同一份配置内切换渠道。[资料调查设置](../../web/components/settings/NovelSettings.vue)单独选择调查模型，汇报消息适配沿用同渠道的剧情模型配置。
 
 世界书条目的列表、筛选、导入与条目弹窗集中在 [LoreBookEditor.vue](../../web/components/character/LoreBookEditor.vue)，角色卡编辑页与世界书库编辑页（[WorldbookEditor.vue](../../web/components/character/WorldbookEditor.vue)）共用。
 

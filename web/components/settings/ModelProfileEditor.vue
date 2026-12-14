@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { api } from '../../lib/api';
 import type { ModelProfile, Provider } from '../../lib/settingsDocument';
 import SettingsFields, { type SettingField } from './SettingsFields.vue';
-import CacheSettingsEditor from './CacheSettingsEditor.vue';
+import CacheSettingsEditor, { type CacheHints } from './CacheSettingsEditor.vue';
 import GlobalMessageAdapter from './GlobalMessageAdapter.vue';
 import { modelEndpoint } from '../../lib/cachePolicy';
 import { geminiControls } from '../../lib/geminiCapabilities';
@@ -12,19 +12,18 @@ import { modelEffortOptions } from '../../lib/reasoningEffort';
 import { useApiReasoning } from '../../lib/apiReasoning';
 import { loadChatGPTAccounts, subscriptionProvider } from '../../lib/chatgptAccounts';
 import ChatGPTUsage from '../common/ChatGPTUsage.vue';
-import { channelProviders, providerChannel, type Channel } from '../../lib/channels';
-import { selectProfileProvider } from '../../lib/modelConnections';
-import ChannelSwitch from '../common/ChannelSwitch.vue';
+import { providerChannel } from '../../lib/channels';
+import { chooseSettingsProvider, type ModelProfileTarget } from '../../lib/modelConnections';
 import SelectMenu from '../common/SelectMenu.vue';
 import ModelSelect from './ModelSelect.vue';
 const props = defineProps<{
   profile: ModelProfile;
   providers: Provider[];
-  role: 'story' | 'novel_research' | 'advisor' | 'card_author';
+  target: ModelProfileTarget;
+  cacheHints?: CacheHints;
   label: string;
   effortOptions: Array<{ value: string; label: string }>;
   flush: () => Promise<unknown>;
-  channel?: Channel;
 }>();
 const emit = defineEmits<{ checked: [] }>();
 const busy = ref(false);
@@ -41,42 +40,20 @@ const { details: apiReasoning, note: reasoningNote } = useApiReasoning(
   () => !subscription.value,
   () => official.value && !subscription.value,
 );
-const editorChannel = ref<Channel>(providerChannel(provider.value));
-const visibleProviders = computed(() =>
-  props.role === 'card_author' ? channelProviders(props.providers, editorChannel.value) : props.providers,
-);
 const providerOptions = computed(() =>
-  visibleProviders.value.map((item) => ({
+  props.providers.map((item) => ({
     value: item.id,
     label:
       item.name +
       (item.auth_mode === 'openai_api_key' ? ' · API' : subscriptionProvider(item) ? ' · SIWC' : ''),
   })),
 );
-function switchEditorChannel(channel: Channel) {
-  editorChannel.value = channel;
-  const providers = channelProviders(props.providers, channel);
-  const previous = providers.find((item) => item.id in props.profile.provider_connections);
-  chooseProvider(previous?.id || providers[0]?.id || '');
-}
-function chooseProvider(value: string) {
-  const firstOfficialApi =
-    props.providers.find((item) => item.id === value)?.auth_mode === 'openai_api_key' &&
-    value !== props.profile.provider_id &&
-    !(value in props.profile.provider_connections);
-  if (firstOfficialApi) props.profile.cache.mode = 'cloud';
-  Object.assign(
+function chooseProvider(id: string) {
+  chooseSettingsProvider(
     props.profile,
-    selectProfileProvider(
-      props.profile,
-      value,
-      providerChannel(props.providers.find((item) => item.id === value)) === 'chatgpt',
-    ),
+    props.providers.find((item) => item.id === id),
   );
 }
-watch(provider, (value) => {
-  if (value) editorChannel.value = providerChannel(value);
-});
 watch(
   subscription,
   async (enabled) => {
@@ -106,15 +83,6 @@ watch(
   () => {
     feedback.value = '';
   },
-);
-const errorPrefix = computed(() =>
-  props.role === 'story'
-    ? `story.${props.channel === 'chatgpt' ? 'official_model' : 'model'}.`
-    : props.role === 'novel_research'
-      ? `story.novel_research.${props.channel === 'chatgpt' ? 'official_model' : 'model'}.`
-      : props.role === 'advisor'
-        ? `shared.advisor.${props.channel === 'chatgpt' ? 'official_model' : 'model'}.`
-        : 'shared.card_author.',
 );
 const common = computed<SettingField[]>(() => [
   { path: 'context_tokens', label: '上下文窗口（tokens）', min: 2048, max: 2000000 },
@@ -184,10 +152,7 @@ async function action(check: boolean) {
   try {
     await props.flush();
     if (check) {
-      const result = await api(
-        `/settings/probe?role=${props.role}${props.channel ? '&channel=' + props.channel : ''}`,
-        {},
-      );
+      const result = await api(props.target.probePath, {});
       feedback.value =
         result.capability === 'accepted'
           ? '连接检查通过，测试上下文已传达。'
@@ -207,11 +172,7 @@ async function action(check: boolean) {
 </script>
 <template>
   <section class="profile-editor" :aria-label="label">
-    <ChannelSwitch
-      v-if="role === 'card_author'"
-      :model-value="editorChannel"
-      @update:model-value="switchEditorChannel"
-    />
+    <slot name="channel" />
     <h4 v-if="label">{{ label }}</h4>
     <div class="profile-connection-row">
       <div class="settings-field-grid profile-connection">
@@ -288,9 +249,7 @@ async function action(check: boolean) {
     </p>
     <ChatGPTUsage :active="subscription" />
     <h4>常用参数</h4>
-    <SettingsFields :value="profile" :fields="common" :error-prefix="errorPrefix"
-      ><slot name="common-extra"
-    /></SettingsFields>
+    <SettingsFields :value="profile" :fields="common" :error-prefix="target.errorPrefix" />
     <p v-if="!subscription" class="muted">{{ reasoningNote }}</p>
     <p v-if="official && !subscription" class="muted">
       输出上限包含正文与内部思考 tokens；达到上限时本次结果不会提交，接口已返回的失败用量仍会记录。
@@ -301,7 +260,7 @@ async function action(check: boolean) {
     <p v-if="subscription" class="muted">输出预留预算仅用于本地上下文计算。SIWC 的采样与缓存由服务端控制。</p>
     <details class="settings-advanced">
       <summary>更多参数：采样细项、分词器与提示缓存</summary>
-      <SettingsFields :value="profile" :fields="advanced" :error-prefix="errorPrefix" />
+      <SettingsFields :value="profile" :fields="advanced" :error-prefix="target.errorPrefix" />
       <CacheSettingsEditor
         v-if="profile.cache && !subscription"
         ref="cacheEditor"
@@ -309,18 +268,18 @@ async function action(check: boolean) {
         :model="profile.model"
         :api="profile.api_mode"
         :official-api="official && !subscription"
-        :card-author="role === 'card_author'"
+        :hints="cacheHints"
       />
       <p v-if="!subscription" class="muted">
         可用的采样参数留空即不发送。独立文本限额使用所选分词器，未知模型采用参考分词器；上下文只显示接口实测。显式缓存断点需要模型支持。
       </p>
     </details>
     <GlobalMessageAdapter
-      v-if="role !== 'novel_research'"
+      v-if="target.adapterLane"
       ref="adapterEditor"
       :model-value="profile.message_adapter"
       :api-mode="subscription ? 'responses' : profile.api_mode"
-      :lane="role"
+      :lane="target.adapterLane"
       @update:model-value="profile.message_adapter = $event"
     />
   </section>

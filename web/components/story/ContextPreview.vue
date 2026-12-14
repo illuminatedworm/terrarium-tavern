@@ -3,7 +3,14 @@ import { computed } from 'vue';
 import Icon from '../common/Icon.vue';
 import ContextMeter from './ContextMeter.vue';
 import ContextRows, { type ContextRowGroup } from './ContextRows.vue';
-import { contextExcerpt, contextMessageContent } from '../../lib/contextPreview';
+import type { StoryContextPreview, JsonObject } from '../../lib/types';
+import {
+  contextExcerpt,
+  contextMessageContent,
+  contextLabel,
+  groupContext,
+  summarizeBudgetSources,
+} from '../../lib/contextPreview';
 import { conversationCacheRateTitle } from '../../lib/editorContextStats';
 import {
   contextTokens as currentContextTokens,
@@ -11,28 +18,54 @@ import {
   contextUsageLabel,
   contextUsageRows,
 } from '../../lib/contextUsage';
-import { localEstimateLabel, localEstimateNote, localTokensLabel } from '../../lib/localEstimate';
+import {
+  localEstimateSources,
+  localEstimateLabel,
+  localEstimateNote,
+  localTokensLabel,
+} from '../../lib/localEstimate';
 
 const props = defineProps<{
-  preview: any;
-  groups: Array<{
-    id: string;
-    source: string;
-    kind: string;
-    label: string;
-    anchor: string;
-    items: any[];
-    tokens: number;
-    count: number;
-  }>;
-  /** Preview-only local tokenizer reference by category. */
-  budgetSources: Array<{ label: string; kind: string; tokens: number; percent: number }>;
+  preview: StoryContextPreview;
+  persona: string;
+  character: string;
   contextTokens: number;
   cacheRate: string;
-  itemTitle: (item: any) => string;
   /** Message id → 1-based round (0 for the opening before the first user turn). */
   rounds: Map<string, number>;
 }>();
+
+const contextGroups = computed(() => groupContext(props.preview?.trace || [], contextLabel));
+const budgetSources = computed(() =>
+  summarizeBudgetSources(
+    localEstimateSources(props.preview?.trace || [], props.preview?.local_estimate, (row) =>
+      String(row.source || 'other'),
+    ),
+    Number(props.preview?.local_estimate?.tokens || 0),
+    contextLabel,
+  ),
+);
+const previewToolNames = computed(() => {
+  const names = new Map<string, string>();
+  for (const item of props.preview?.trace || [])
+    for (const call of item.tool_calls || [])
+      if (!names.has(call.id)) names.set(call.id, call.function?.name || call.name);
+  return names;
+});
+function contextItemTitle(item: JsonObject) {
+  if (item.title) return item.title;
+  const source = String(item.source || '');
+  if (source === 'persona') return `用户 · ${props.persona || ''}`;
+  if (source === 'agent_tools') {
+    if (item.role === 'tool') {
+      return `工具返回 · ${previewToolNames.value.get(item.tool_call_id) || item.tool_call_id || '工具'}`;
+    }
+    const names = (item.tool_calls || []).map((call: JsonObject) => call.function?.name || '工具').join('、');
+    return names ? `工具调用 · ${names}` : `${props.character} · 中间消息`;
+  }
+  if (source === 'history') return `${item.role === 'user' ? props.persona : props.character} · 历史消息`;
+  return contextLabel(source);
+}
 
 const budget = computed(() => Number(props.preview?.daily_context_budget || 0));
 function roundLabel(item: any) {
@@ -40,7 +73,7 @@ function roundLabel(item: any) {
   return round == null ? '' : round ? `第 ${round} 轮` : '开场';
 }
 const rows = computed<ContextRowGroup[]>(() =>
-  props.groups.map((group) => ({
+  contextGroups.value.map((group) => ({
     id: group.id,
     kind: group.kind,
     label: group.label,
@@ -53,7 +86,7 @@ const rows = computed<ContextRowGroup[]>(() =>
       return {
         key: item.position ?? index,
         round: roundLabel(item),
-        title: props.itemTitle(item),
+        title: contextItemTitle(item),
         tag: excerpt.tag,
         excerpt: excerpt.text,
         role: item.role,

@@ -6,6 +6,7 @@ import {
   storyProfileKey,
 } from '../../web/lib/channels';
 import type { ModelProfile, Provider } from '../../web/lib/settingsDocument';
+import { modelProfileTarget } from '../../web/lib/modelConnections';
 
 const providers: Provider[] = [
   {
@@ -32,6 +33,27 @@ describe('channel origin', () => {
   it('keeps the official model profile separate from ordinary profiles', () => {
     expect(storyProfileKey('standard')).toBe('model');
     expect(storyProfileKey('chatgpt')).toBe('official_model');
+    expect(modelProfileTarget('story', 'standard')).toEqual({
+      probePath: '/settings/probe?role=story&channel=standard',
+      errorPrefix: 'story.model.',
+      adapterLane: 'story',
+    });
+    expect(modelProfileTarget('advisor', 'chatgpt')).toEqual({
+      probePath: '/settings/probe?role=advisor&channel=chatgpt',
+      errorPrefix: 'shared.advisor.official_model.',
+      adapterLane: 'advisor',
+    });
+    // Research checks its own profile, but the report adapter belongs to the story.
+    expect(modelProfileTarget('novel_research', 'chatgpt')).toEqual({
+      probePath: '/settings/probe?role=novel_research&channel=chatgpt',
+      errorPrefix: 'story.novel_research.official_model.',
+      adapterLane: undefined,
+    });
+    expect(modelProfileTarget('card_author')).toEqual({
+      probePath: '/settings/probe?role=card_author',
+      errorPrefix: 'shared.card_author.',
+      adapterLane: 'card_author',
+    });
   });
   it('does not copy a model or capabilities across channels', () => {
     const base = {

@@ -5,7 +5,11 @@ import { modelEndpoint } from '../../web/lib/cachePolicy';
 import type { ModelProfile, Provider } from '../../web/lib/settingsDocument';
 import { api } from '../../web/lib/api';
 import { chatgptState } from '../../web/lib/chatgptAccounts';
-import { conversationModelProfile, selectProfileProvider } from '../../web/lib/modelConnections';
+import {
+  chooseSettingsProvider,
+  conversationModelProfile,
+  selectProfileProvider,
+} from '../../web/lib/modelConnections';
 import { clone, difference, rebaseSettings, type SettingsDocument } from '../../web/lib/settingsDocument';
 
 vi.mock('../../web/lib/api', () => ({ api: vi.fn() }));
@@ -20,6 +24,7 @@ describe('persistent model catalog UI', () => {
       model: 'first-model',
       provider_connections: {},
       reply_tokens: 2048,
+      cache: { mode: 'runtime' },
     } as ModelProfile;
     const draft = reactive(clone(original));
     const scope = effectScope();
@@ -72,9 +77,23 @@ describe('persistent model catalog UI', () => {
     ]);
     expect(selectProfileProvider(conversation, 'first.provider').model).toBe('conversation-first');
     expect(reopened.model).toBe('latest-first-model');
-    Object.assign(draft, selectProfileProvider(draft, 'official', true));
+    const official: Provider = {
+      id: 'official',
+      name: '官方',
+      base_url: '',
+      use_proxy: false,
+      auth_mode: 'openai_api_key',
+    };
+    chooseSettingsProvider(draft, official);
     expect([draft.api_mode, draft.api_path, draft.model]).toEqual(['responses', 'v1', '']);
-    Object.assign(draft, selectProfileProvider(draft, 'first.provider'));
+    expect(draft.cache.mode).toBe('cloud');
+    draft.model = 'official-model';
+    draft.cache.mode = 'runtime';
+    const first: Provider = { ...official, id: 'first.provider', auth_mode: 'api_key' };
+    chooseSettingsProvider(draft, first);
+    chooseSettingsProvider(draft, official);
+    expect([draft.cache.mode, draft.model]).toEqual(['runtime', 'official-model']);
+    chooseSettingsProvider(draft, first);
     await catalog.refresh();
     expect(api).toHaveBeenLastCalledWith('/settings/models', {
       provider_id: 'first.provider',

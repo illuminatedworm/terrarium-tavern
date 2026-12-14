@@ -1,10 +1,34 @@
-import { computed, reactive, ref, toRefs, watch, type InjectionKey } from 'vue';
+import { computed, reactive, ref, toRefs, watch, type InjectionKey, type Ref } from 'vue';
 import type { StoryInputOption } from './advisor';
 import { api } from './api';
 import { requestScope } from './turnStream';
 import type { Session } from './types';
 
 export class StaleView extends Error {}
+
+/** The open story and its request lifetime stay in App when individual panels unmount. */
+export interface StoryView {
+  session: Ref<Session | null>;
+  openStory: () => Session;
+  viewScope: ReturnType<typeof createSessionController>;
+  busy: Ref<boolean>;
+  error: Ref<string>;
+  guarded: (action: () => Promise<unknown>) => Promise<unknown>;
+  refreshContextStats: () => Promise<void>;
+}
+
+/** The preview and submission read the same live choices. These are not stored input drafts. */
+export function createTurnControls() {
+  const quickEffort = ref('inherit');
+  const updateVariables = ref(false);
+  const allowEdit = ref(false);
+  const requestOptions = computed(() => ({
+    allow_content_edit: allowEdit.value,
+    update_variables: updateVariables.value,
+    reasoning_effort: quickEffort.value === 'inherit' ? null : quickEffort.value,
+  }));
+  return { quickEffort, updateVariables, allowEdit, requestOptions };
+}
 
 type SessionOptions = Pick<Session, 'persona' | 'persona_data' | 'policy' | 'turn_preference'>;
 export type SessionOptionsDraft = Partial<SessionOptions>;

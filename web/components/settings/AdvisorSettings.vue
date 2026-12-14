@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import type { Provider, SettingsDocument, WebSettings } from '../../lib/settingsDocument';
-import { blankChannelProfile, channelProviders, type Channel } from '../../lib/channels';
+import { blankChannelProfile, channelProviders, storyProfileKey, type Channel } from '../../lib/channels';
+import { modelProfileTarget } from '../../lib/modelConnections';
 import ChannelSwitch from '../common/ChannelSwitch.vue';
 import ModelProfileEditor from './ModelProfileEditor.vue';
 import WebModeSettings from './WebModeSettings.vue';
@@ -15,9 +16,8 @@ const props = defineProps<{
 }>();
 defineEmits<{ checked: []; services: [] }>();
 const channel = ref<Channel>(props.initialChannel || 'standard');
-const profile = computed(() =>
-  channel.value === 'chatgpt' ? props.value.official_model : props.value.model,
-);
+const profile = computed(() => props.value[storyProfileKey(channel.value)]);
+const target = computed(() => modelProfileTarget('advisor', channel.value));
 const providers = computed(() => channelProviders(props.providers, channel.value));
 const source = computed({
   get: () => props.value.model_sources[channel.value] || 'story',
@@ -43,8 +43,7 @@ function create() {
       :key="channel"
       :profile="profile"
       :providers="providers"
-      role="advisor"
-      :channel="channel"
+      :target="target"
       label="参谋 agent 模型"
       :effort-options="effortOptions"
       :flush="flush"

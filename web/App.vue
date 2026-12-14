@@ -19,11 +19,10 @@ import { useContextOperations } from './composables/useContextOperations';
 import { useModelWarmup, type LocalModelStatus, type StartupModels } from './composables/useModelWarmup';
 import { japaneseDictionaryKey, useJapaneseDictionary } from './composables/useJapaneseDictionary';
 import JapaneseDictionaryNotice from './components/common/JapaneseDictionaryNotice.vue';
-import { channelLabels, channelProviders, storyProfileKey, type Channel } from './lib/channels';
+import { channelLabels, channelProviders, type Channel } from './lib/channels';
 import { api } from './lib/api';
 import type { AdvisorPreference, StoryInputOption } from './lib/advisor';
 import { appendVisualInput, hasVisuals } from './lib/visuals';
-import { saveDownload } from './lib/download';
 import { androidHost } from './lib/hostCapabilities';
 import {
   latestSettings,
@@ -34,14 +33,15 @@ import {
 import { refreshSettings, saveSettings } from './lib/settingsApi';
 import { conversationModelProfile } from './lib/modelConnections';
 import { usesChatGPT } from './lib/chatgptAccounts';
-import { canRetryTurn, createTurnContinuation, resumeBlocker } from './lib/turnRetry';
+import { canRetryTurn } from './lib/turnRetry';
+import { useStoryTurns, lastAssistant } from './composables/useStoryTurns';
 import { effortOptions } from './lib/reasoningEffort';
 import ChatGPTUsage from './components/common/ChatGPTUsage.vue';
 import CacheRateStat from './components/common/CacheRateStat.vue';
-import { conversationCacheRate, type ConversationCacheUsage } from './lib/editorContextStats';
-import { contextTokens, contextUsageDetails, contextUsageLabel } from './lib/contextUsage';
-import { cacheRetention } from './lib/cachePolicy';
+import { useStoryContext } from './composables/useStoryContext';
+import { useCacheBreakpoints } from './composables/useCacheBreakpoints';
 import { historyMessageIntervals } from './lib/storyHistory';
+import { useStoryReader } from './composables/useStoryReader';
 import LoreInjectionRecords from './components/records/LoreInjectionRecords.vue';
 import { dialogueLoreRecords, type LoreRecord } from './lib/loreRecords';
 import StoryDialogue from './components/story/StoryDialogue.vue';
@@ -56,10 +56,9 @@ import ExpandableTextarea from './components/common/ExpandableTextarea.vue';
 import PromptField from './components/common/PromptField.vue';
 import StoryProse from './components/story/StoryProse.vue';
 import StoryDraft from './components/story/StoryDraft.vue';
-import { splitStorySegments } from './lib/storySegments';
 import ExperimentalRecords from './components/story/ExperimentalRecords.vue';
 import { latestAuxiliary } from './lib/kemini';
-import { clampRightWidth, defaultReadingLayout, type ReadingLayout } from './lib/dataTransfer';
+import { useSidebars } from './composables/useSidebars';
 import ReadingLayoutPanel from './components/settings/ReadingLayoutPanel.vue';
 import ConversationModelControls from './components/settings/ConversationModelControls.vue';
 import TurnReview from './components/story/TurnReview.vue';
@@ -83,24 +82,16 @@ import WorldbookList from './components/character/WorldbookList.vue';
 import StoryLoading from './components/story/StoryLoading.vue';
 import AppModal from './components/common/AppModal.vue';
 import StartupWarmup from './components/story/StartupWarmup.vue';
-import {
-  observeTurn,
-  requestScope,
-  turnContextInput,
-  turnDraft,
-  type TraceEvent,
-  type TurnContextInput,
-} from './lib/turnStream';
+import { requestScope } from './lib/turnStream';
 import {
   createSessionController,
   createStoryComposer,
+  createTurnControls,
   StaleView,
   storyEditsKey,
   useStoryEdits,
   type SessionOptionsDraft,
 } from './lib/sessionController';
-import { contextKind, groupContext, summarizeBudgetSources } from './lib/contextPreview';
-import { localEstimateSources } from './lib/localEstimate';
 import type {
   BranchMessage,
   CardConversationSummary,
@@ -108,14 +99,10 @@ import type {
   CardRecord,
   CardSummary,
   OrphanDraft,
-  PendingInput,
   Session,
   SessionSummary,
-  StoryContextPreview,
-  StoryContextStats,
   StoryMessageRecord,
   TurnRecord,
-  TurnRequest,
   Worldbook,
   WorldbookSummary,
 } from './lib/types';
@@ -170,17 +157,11 @@ const sessionPortraits = computed(() =>
 );
 const storyPortrait = computed(() => sessionPortraitUrl(session.value));
 const savingSessionTitle = ref(false);
-/** Turn actions are reachable only while a turn is shown. */
-function currentTurn(): TurnRecord {
-  if (!activeTurn.value) throw new Error('没有进行中的回合');
-  return activeTurn.value;
-}
 /** Story actions are reachable only from the open story view. */
 function openStory(): Session {
   if (!session.value) throw new Error('没有打开的故事');
   return session.value;
 }
-const advisorSeen = ref('');
 function applyFullSession(updated: Session) {
   if (session.value?.id === updated.id && updated.revision >= openStory().revision) {
     session.value = updated;
@@ -233,39 +214,35 @@ async function classifyChannel(channel: Channel) {
     notify(e.message);
   }
 }
-const dialogue = ref<{
-  jumpTo: (id: string, offset?: number) => Promise<void> | undefined;
-  jumpBoundary: (edge: 'start' | 'end') => Promise<void> | undefined;
-  releaseAnchor: () => void;
-}>();
-const readingMessageId = ref('');
+const reader = useStoryReader();
+const {
+  dialogue,
+  readingMessageId,
+  chat,
+  draftArticle,
+  followLatest,
+  readingPinned,
+  storyView,
+  trackScroll,
+  pauseFollow,
+  grabScrollbar,
+  navigateMessage,
+  jumpBoundary,
+  scroll,
+} = reader;
 const messageIntervals = computed(() => historyMessageIntervals(session.value?.messages || []));
-const eligibleCacheReplies = computed(() => {
-  const messages = session.value?.messages || [];
-  const roles = new Map(messages.map((message) => [message.id, message.role]));
-  return new Set(
-    messages
-      .filter(
-        (message) => message.role === 'assistant' && !!message.parent && roles.get(message.parent) === 'user',
-      )
-      .map((message) => message.id),
-  );
-});
+const viewScope = createSessionController();
+const viewApi = viewScope.request;
 const storyComposer = createStoryComposer();
-const { input, ooc, oocOpen, regenerateNote } = storyComposer;
+const { input, ooc, oocOpen } = storyComposer;
+const turnControls = createTurnControls();
+const { quickEffort, updateVariables, allowEdit } = turnControls;
 const error = ref(''),
-  busy = ref(false),
-  activeTurn = ref<TurnRecord | null>(null),
-  draft = ref('');
-const draftBreaks = ref<number[]>([]);
-const draftSegments = computed(() => splitStorySegments(draft.value, draftBreaks.value));
+  busy = ref(false);
 const panel = ref(''),
   settings = ref<SettingsDocument | null>(null),
   selected = ref<CardRecord | null>(null);
 const shelfCardLoad = ref<{ id?: string; error?: string } | null>(null);
-const preview = ref<StoryContextPreview | null>(null),
-  trace = ref<TraceEvent[]>([]);
-const previewMessagesBusy = ref(false);
 const settingsPanel = ref<InstanceType<typeof SettingsPanel>>();
 const settingsInitialPage = ref('');
 watch(panel, (value) => {
@@ -350,80 +327,31 @@ const startupModels = ref<StartupModels | null>(null);
 const modelWarmup = useModelWarmup(() => panel.value === 'warmup');
 const japaneseDictionary = useJapaneseDictionary();
 provide(japaneseDictionaryKey, japaneseDictionary);
-const contextStats = ref<StoryContextStats | null>(null);
-const storyRequestInput = ref<TurnContextInput>(null);
-const cacheUsage = ref<ConversationCacheUsage | null>(null);
-const cacheUsageExpiresAt = ref<number | null>(null);
-let cacheUsageTimer: ReturnType<typeof setTimeout> | undefined;
-
-function scheduleCacheUsageExpiry() {
-  clearTimeout(cacheUsageTimer);
-  if (busy.value || contextBusy.value) {
-    cacheUsageExpiresAt.value = null;
-    return;
-  }
-  if (cacheUsageExpiresAt.value == null) return;
-  const remaining = cacheUsageExpiresAt.value * 1000 - Date.now();
-  if (remaining <= 0) cacheUsage.value = null;
-  else cacheUsageTimer = setTimeout(scheduleCacheUsageExpiry, remaining);
-}
-
-function setCacheUsage(stats: StoryContextStats | null) {
-  cacheUsage.value = stats?.cache_usage ?? null;
-  cacheUsageExpiresAt.value = stats?.cache_usage_expires_at ?? null;
-  scheduleCacheUsageExpiry();
-}
-
-function applyPreviewCacheUsage(stats: StoryContextStats, startedWhileBusy: boolean) {
-  const working = busy.value || contextBusy.value;
-  // A reopened running story can load the server's frozen total. Ignore previews
-  // crossing a local task boundary or already showing the terminal statistics.
-  if (startedWhileBusy === working && (!working || stats.cache_usage_expires_at == null))
-    setCacheUsage(stats);
-}
-
-watch([busy, contextBusy], scheduleCacheUsageExpiry);
-watch(contextBusy, (working) => {
-  if (!working && !busy.value) void refreshContextStats();
+const context = useStoryContext({
+  session,
+  viewScope,
+  busy,
+  contextBusy,
+  activeModel,
+  storyConnectionMissing,
+  input,
+  ooc,
+  requestOptions: turnControls.requestOptions,
 });
-const contextEstimateError = ref('');
-let contextStatsRequest = 0;
-let contextRefreshTimer: ReturnType<typeof setTimeout> | undefined;
-watch([input, ooc, () => session.value?.id], ([, , id], [, , previous]) => {
-  clearTimeout(contextRefreshTimer);
-  // Opening a story already requests statistics with its restored draft.
-  if (!id || id !== previous || busy.value) return;
-  contextRefreshTimer = setTimeout(() => {
-    if (!busy.value) void refreshContextStats();
-  }, 350);
-});
-const rewriteExpanded = ref(false);
-const rewriteToggle = ref<HTMLButtonElement>();
-const retryNote = ref(''),
-  retryIncludeReply = ref(false);
-const turnContinuation = createTurnContinuation();
-const pendingContinuation = turnContinuation.pending;
-const sendAfterReview = ref(false);
-watch(
-  () => session.value?.id,
-  (id) => {
-    turnContinuation.cancel();
-    storyComposer.select(id);
-  },
-  { flush: 'sync' },
-);
+const {
+  refreshContextStats,
+  contextStats,
+  storyRequestInput,
+  cacheUsage,
+  contextEstimateError,
+  composerContextLabel,
+  composerContextTitle,
+  cacheRateLabel,
+  preview,
+  previewMessagesBusy,
+  exportNextMessages,
+} = context;
 const storyLoad = ref<{ id: string; creating: boolean; name: string; error: string } | null>(null);
-watch(
-  () => [session.value?.id ?? storyLoad.value?.id, activeTurn.value?.id, activeTurn.value?.status],
-  () => {
-    retryNote.value = activeTurn.value?.request?.regenerate_note || '';
-    retryIncludeReply.value = !!activeTurn.value?.request?.regenerate_include_reply;
-    const request = activeTurn.value?.status !== 'committed' ? activeTurn.value?.request : null;
-    allowEdit.value = !!request?.allow_content_edit;
-  },
-);
-const viewScope = createSessionController();
-const viewApi = viewScope.request;
 const storyEdits = useStoryEdits(() => session.value, viewScope, applyFullSession, notify);
 provide(storyEditsKey, storyEdits);
 const optionsSaving = ref(false);
@@ -433,22 +361,13 @@ const librarySelection = requestScope();
 function leaveStory() {
   const token = viewScope.enter();
   optionsSaving.value = false;
-  sendAfterReview.value = false;
+  turns.detach();
   librarySelection.enter();
-  events?.close();
-  events = undefined;
-  clearTimeout(contextRefreshTimer);
   storyLoad.value = null;
   session.value = null;
-  activeTurn.value = null;
+  turns.clearTurn();
   busy.value = false;
-  trace.value = [];
-  draft.value = '';
-  draftBreaks.value = [];
-  contextStats.value = null;
-  storyRequestInput.value = null;
-  setCacheUsage(null);
-  contextEstimateError.value = '';
+  context.reset();
   cancelMessageEdit();
   return token;
 }
@@ -459,80 +378,68 @@ function retryStoryLoad() {
   const pending = storyLoad.value;
   if (pending) void openSession(pending.id, pending.creating);
 }
-const pendingInput = ref<PendingInput | null>(null);
-// Finished turns are reopened without replaying SSE, so recover their input
-// from the persisted request, including replacements awaiting an atomic commit.
-const visiblePendingInput = computed((): PendingInput | null => {
-  if (pendingInput.value) return pendingInput.value;
-  const request = activeTurn.value?.request;
-  if (!request) return null;
-  const text = request.mode === 'regenerate' ? request.replacement_text : request.text;
-  return text || request.ooc ? { raw: text || '', ooc: request.ooc } : null;
+const storyPage = { session, openStory, viewScope, busy, error, guarded, refreshContextStats };
+const turns = useStoryTurns(storyPage, {
+  storyComposer,
+  turnControls,
+  reader,
+  context,
+  sessions,
+  loadingId: () => storyLoad.value?.id,
+  contextBusy,
+  savingStorySettings,
+  modelSaving,
+  channelModelsReady,
+  syncTurnSettings,
+  openSession,
 });
-const pendingLore = ref<LoreRecord[]>([]);
-const pendingVisible = computed(
-  () =>
-    activeTurn.value &&
-    (['queued', 'running', 'awaiting_review'].includes(currentTurn().status) ||
-      canRetryTurn(activeTurn.value, session.value)),
-);
-watch(
-  () => session.value?.id,
-  () => {
-    pendingInput.value = null;
-    pendingLore.value = [];
-  },
-  { flush: 'sync' },
-);
-const updateVariables = ref(false);
-const variablePreferenceSaving = ref(false);
-const allowEdit = ref(false);
-watch([updateVariables, () => allowEdit.value], () => {
-  if (!busy.value) void refreshContextStats();
-});
-watch(
-  () => [
-    session.value?.id,
-    session.value?.update_variables,
-    session.value?.disabled_tools,
-    activeTurn.value?.id,
-    activeTurn.value?.status,
-  ],
-  () => {
-    // Running/reviewed turns show their captured permission; future turns use
-    // the conversation preference, including after navigation or a reload.
-    const turn = activeTurn.value;
-    const request =
-      turn && ['queued', 'running', 'awaiting_review'].includes(turn.status) ? turn.request : null;
-    updateVariables.value =
-      !!(request?.update_variables ?? session.value?.update_variables) &&
-      !session.value?.disabled_tools?.includes('patch_state');
-  },
-);
-async function saveUpdateVariables() {
-  const sid = openStory().id,
-    token = viewScope.current();
-  variablePreferenceSaving.value = true;
-  try {
-    const updated = await viewApi(
-      `/sessions/${sid}/options?changes_only=true`,
-      { expected_revision: openStory().revision, update_variables: updateVariables.value },
-      'PUT',
-    );
-    // Patch in place; the conversation settings page keeps its own unsaved draft.
-    openStory().update_variables = updated.update_variables;
-    openStory().revision = updated.revision;
-  } catch (e: any) {
-    if (viewScope.owns(token)) {
-      updateVariables.value = !!openStory().update_variables;
-      error.value = e.message;
-    }
-  } finally {
-    variablePreferenceSaving.value = false;
-  }
-}
-const chat = ref<HTMLElement>(),
-  draftArticle = ref<HTMLElement>();
+const {
+  activeTurn,
+  draft,
+  draftSegments,
+  pendingInput,
+  pendingLore,
+  visiblePendingInput,
+  pendingVisible,
+  regeneratingId,
+  rewriteExpanded,
+  rewriteToggle,
+  retryableTurn,
+  pendingContinuation,
+  canOfferResume,
+  resumeBlocked,
+  suggestRestart,
+  retryStatus,
+  inputOptionBlocker,
+  regenerationNote,
+  regenerationIncludeReply,
+  canReferenceReply,
+  latestReply,
+  closeRewriteOptions,
+  regenerateReply,
+  retryTurn,
+  variablePreferenceSaving,
+  saveUpdateVariables,
+  setEffort,
+  send,
+  stop,
+  review,
+  trace,
+} = turns;
+const {
+  editingMessageId,
+  editingMessageText,
+  editingMessageOoc,
+  savingMessageEdit,
+  switchingVersion,
+  editableMessageIds,
+  beginMessageEdit,
+  cancelMessageEdit,
+  saveMessageEdit,
+  switchReplyVersion,
+  beginPendingEdit,
+  savePendingEdit,
+} = turns.editing;
 // The glass composer floats over the message list so prose scrolls beneath it;
 // its measured height reserves matching space at the end of the list and lifts
 // the regeneration panel above it.
@@ -547,108 +454,11 @@ watch(composer, (element, previous) => {
   });
   composerObserver.observe(element);
 });
-const followLatest = ref(true);
-const readingPinned = ref(false);
-/**
- * A sent turn follows the latest content only until its reply's start reaches the
- * top: readers start at the beginning and are slower than the model, so the page
- * then stops and the rest grows below. Whatever ends following (this stop, the
- * reader, a jump) also ends the reveal, so returning to the end later is plain
- * following. Sync, so no later follow can still see a stale reveal.
- */
-let revealReply = false;
-watch(
-  followLatest,
-  (following) => {
-    if (!following) revealReply = false;
-  },
-  { flush: 'sync' },
-);
 // Android gives the composer's strip back to the prose while the reader is away from
 // the latest message; it returns at the end, with the rewrite panel, or while focused
 // (story.css). The jump-to-latest arrow stays, so reaching the input is one tap.
 const composerTucked = computed(() => androidHost && !followLatest.value && !rewriteExpanded.value);
-const pageMode = ref(''),
-  regenerateIncludeReply = ref(false),
-  quickEffort = ref('inherit');
-const editingMessageId = ref(''),
-  editingMessageText = ref(''),
-  editingMessageOoc = ref('');
-const savingMessageEdit = ref(false);
-let editingWasFollowing = false;
-const cacheBreakpointBusy = ref(false);
-const runtimeCacheBreakpoints = computed(() => {
-  const profile = activeModel.value;
-  return !!session.value && profile?.cache?.mode === 'runtime' && storyCacheRetention.value.explicit;
-});
-const storyCacheRetention = computed(() => {
-  const profile = activeModel.value;
-  const cache = profile?.cache || {
-    mode: 'cloud',
-    preset: 'auto',
-    field: 'cache_control',
-    value: {},
-    request: {},
-  };
-  const officialApi =
-    settings.value?.shared.providers.find((p) => p.id === profile?.provider_id)?.auth_mode ===
-    'openai_api_key';
-  const retention = cacheRetention(
-    profile?.model || '',
-    profile?.api_mode || 'chat_completions',
-    cache,
-    officialApi,
-  );
-  // Who controls the cache, as the 缓存 page shows it: the subscription and
-  // implicit-only Gemini leave it to the server; otherwise the saved cache mode.
-  const page = {
-    channel:
-      (session.value?.channel_origin && channelLabels[session.value.channel_origin as Channel]) ||
-      '渠道待确认',
-    role: '正文模型',
-    preset: cache.preset,
-    control: activeSubscription.value
-      ? ('subscription' as const)
-      : retention.implicit
-        ? ('implicit' as const)
-        : cache.mode,
-  };
-  return activeSubscription.value
-    ? {
-        ...retention,
-        ...page,
-        apiLabel: 'Responses',
-        explicit: false,
-        enabled: false,
-        options: [],
-        protocolNote: '',
-        note: '缓存由服务端管理，此通道不支持显式缓存控制。',
-      }
-    : { ...retention, ...page };
-});
-const cacheRequestState = computed(() => {
-  for (let i = trace.value.length - 1; i >= 0; i--) {
-    const event = trace.value[i];
-    if (
-      event.kind === 'provider_request' &&
-      event.payload?.cache &&
-      ['story', 'narrative'].includes(event.payload.purpose)
-    )
-      return event.payload.cache;
-  }
-});
-const cacheBreakpointId = computed(() => {
-  const planned = contextStats.value?.cache;
-  return planned && planned.scope === session.value?.id && planned.revision === session.value?.revision
-    ? planned.message_id || null
-    : session.value?.cache_breakpoint_effective_id || null;
-});
-const sentCacheLabel = computed(() => {
-  const cache = cacheRequestState.value;
-  const at = session.value?.messages.findIndex((m) => m.id === cache?.message_id) ?? -1;
-  return at >= 0 ? `H${at + 1}` : contextLabel(cache?.source || '固定前缀');
-});
-const storyView = ref<'dialogue' | 'work'>('dialogue');
+const pageMode = ref('');
 // Phones fold the header tools into a menu so the header stays one row (story.css).
 const storyToolsOpen = ref(false);
 function closeStoryToolsOnOutside(event: PointerEvent) {
@@ -662,11 +472,6 @@ async function openDialogueFind() {
   window.dispatchEvent(new Event('tavern-dialogue-find'));
 }
 
-const sidebarSection = ref(
-  ['cards', 'worldbooks', 'editor'].includes(localStorage.getItem('tavern-sidebar-section') || '')
-    ? localStorage.getItem('tavern-sidebar-section')!
-    : 'sessions',
-);
 type DeleteTarget =
   | { kind: 'session'; item: SessionSummary }
   | { kind: 'editor'; item: CardConversationSummary }
@@ -674,37 +479,35 @@ type DeleteTarget =
 const deleteBubble = ref<
   (DeleteTarget & { title: string; above: boolean; left: number; arrowLeft: number; top: number }) | null
 >(null);
-const inspectorTab = ref('mvu'),
-  optionsNotice = ref('');
-const inspectorPages = computed(() => [
-  { id: 'advisor', label: '参谋', icon: 'compass' },
-  { id: 'cache', label: '缓存', icon: 'bolt' },
-  { id: 'tools', label: '工具', icon: 'wrench' },
-  { id: 'novel', label: '调查', icon: 'book' },
-  { id: 'mvu', label: 'MVU 变量', icon: 'braces' },
-  { id: 'scene', label: '场景', icon: 'map' },
-  { id: 'media', label: '配音与生图', icon: 'media' },
-  { id: 'options', label: '会话设置', icon: 'sliders' },
-]);
-// Mirrors the left rail: clicking the open page collapses, any other page opens there.
-function openInspector(id: string) {
-  if (inspectorTab.value === id && !layout.value.rightCollapsed) return void toggleRightSidebar();
-  showInspector(id);
-}
-function showInspector(id: string) {
-  inspectorTab.value = id;
-  if (layout.value.rightCollapsed) void toggleRightSidebar();
-}
-async function followToolSource(id: string) {
-  showInspector(id);
-  await nextTick();
-  document.getElementById(`inspector-tab-${id}`)?.focus();
-}
-// Once opened, the advisor chat stays mounted for this story so a running reply
-// survives switching to another inspector page.
-watch([inspectorTab, () => session.value?.id], ([tab, id]) => {
-  if (tab === 'advisor' && id) advisorSeen.value = id;
-});
+const optionsNotice = ref('');
+const {
+  layout,
+  readingStyle,
+  sidebarSection,
+  inspectorTab,
+  inspectorPages,
+  advisorSeen,
+  inspectorSeen,
+  mediaSeen,
+  mobileSidebar,
+  rightOverlay,
+  rightDrawerOpen,
+  leftSidebarClose,
+  mobileSidebarButton,
+  rightSidebarToggle,
+  rightSidebarOpen,
+  toggleLeftSidebar,
+  toggleRightSidebar,
+  closeRightSidebar,
+  startRightResize,
+  resizeRightBy,
+  openInspector,
+  showInspector,
+  followToolSource,
+} = useSidebars(
+  () => session.value?.id,
+  () => !!session.value && !pageMode.value,
+);
 let optionsNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 function clearOptionsNotice() {
   clearTimeout(optionsNoticeTimer);
@@ -728,120 +531,11 @@ const activeNovelCount = computed(() =>
 );
 const forkPoints = ref<BranchMessage[]>([]),
   forkFromPicker = ref(false);
-const regeneratingId = computed(() =>
-  busy.value && activeTurn.value?.request?.mode === 'regenerate' ? currentTurn().request.message_id : null,
-);
 let deleteTrigger: HTMLElement | null = null;
-watch(sidebarSection, (value) => localStorage.setItem('tavern-sidebar-section', value));
 // A delayed library read may not reopen an editor over a newer navigation or modal.
 watch([sidebarSection, pageMode, panel, editorConversationId], () => librarySelection.enter(), {
   flush: 'sync',
 });
-const layout = ref<ReadingLayout>({
-  ...defaultReadingLayout(window.innerWidth),
-  ...JSON.parse(localStorage.getItem('tavern-layout') || '{}'),
-});
-watch(layout, (value) => localStorage.setItem('tavern-layout', JSON.stringify(value)), { deep: true });
-// On <html> so teleported dialogs and popovers follow the same material choice.
-watch(
-  () => layout.value.glass !== false,
-  (glass) => document.documentElement.classList.toggle('no-glass', !glass),
-  { immediate: true },
-);
-const mobileSidebarQuery = window.matchMedia('(max-width: 620px)');
-const mobileSidebar = ref(mobileSidebarQuery.matches);
-const rightOverlayQuery = window.matchMedia('(max-width: 1200px)');
-const rightOverlay = ref(rightOverlayQuery.matches);
-// Drawers are transient on narrow screens: a stored "expanded" state (often saved
-// while a desktop window was being narrowed) must not reopen one over the story.
-if (rightOverlay.value) layout.value.rightCollapsed = true;
-if (mobileSidebar.value) layout.value.leftCollapsed = true;
-const rightDrawerOpen = computed(
-  () => rightOverlay.value && !!session.value && !pageMode.value && !layout.value.rightCollapsed,
-);
-watch(
-  rightDrawerOpen,
-  (open) => {
-    if (open) layout.value.leftCollapsed = true;
-  },
-  { immediate: true },
-);
-// The inspector pages mount when first shown for a story and then stay mounted, so
-// collapsing the inspector or visiting the advisor keeps the card status panel alive
-// instead of rebuilding its frame on every reopen. The media page keeps its own draft and scroll.
-const inspectorSeen = ref('');
-const mediaSeen = ref('');
-watch(
-  [() => layout.value.rightCollapsed, inspectorTab, () => session.value?.id],
-  ([collapsed, tab, id]) => {
-    if (collapsed || !id) return;
-    if (tab === 'media') mediaSeen.value = id;
-    else if (tab !== 'advisor') inspectorSeen.value = id;
-  },
-  { immediate: true },
-);
-const leftSidebarClose = ref<HTMLButtonElement | null>(null);
-const mobileSidebarButton = ref<HTMLButtonElement | null>(null);
-const rightSidebarToggle = ref<HTMLButtonElement | null>(null);
-const rightSidebarOpen = ref<HTMLButtonElement | null>(null);
-function syncMobileSidebar(event: MediaQueryListEvent) {
-  mobileSidebar.value = event.matches;
-}
-function syncRightOverlay(event: MediaQueryListEvent) {
-  rightOverlay.value = event.matches;
-  // Zooming or narrowing a desktop window must not pop the inspector open over the story.
-  if (event.matches) layout.value.rightCollapsed = true;
-}
-async function toggleLeftSidebar() {
-  if (layout.value.leftCollapsed && mobileSidebar.value) layout.value.rightCollapsed = true;
-  layout.value.leftCollapsed = !layout.value.leftCollapsed;
-  if (!mobileSidebar.value) return;
-  await nextTick();
-  (layout.value.leftCollapsed ? mobileSidebarButton.value : leftSidebarClose.value)?.focus();
-}
-async function toggleRightSidebar() {
-  if (layout.value.rightCollapsed && rightOverlay.value) layout.value.leftCollapsed = true;
-  layout.value.rightCollapsed = !layout.value.rightCollapsed;
-  if (!rightOverlay.value) return;
-  await nextTick();
-  (layout.value.rightCollapsed ? rightSidebarOpen.value : rightSidebarToggle.value)?.focus();
-}
-function closeRightSidebar() {
-  if (!layout.value.rightCollapsed) void toggleRightSidebar();
-}
-const readingStyle = computed(() => ({
-  '--story-font-size': layout.value.fontSize + 'px',
-  '--story-line-height': layout.value.lineHeight,
-  '--reading-width': layout.value.readingWidth + 'px',
-  '--story-font-family':
-    layout.value.fontFamily === 'serif'
-      ? '"Noto Serif SC", "SimSun", Georgia, serif'
-      : '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif',
-}));
-let stopRightResize: undefined | (() => void);
-function resizeRightBy(delta: number) {
-  layout.value.rightWidth = clampRightWidth(layout.value.rightWidth + delta);
-}
-function startRightResize(event: PointerEvent) {
-  if (layout.value.rightCollapsed || rightOverlay.value) return;
-  event.preventDefault();
-  stopRightResize?.();
-  const startX = event.clientX,
-    startWidth = layout.value.rightWidth;
-  const move = (e: PointerEvent) => {
-    layout.value.rightWidth = clampRightWidth(startWidth + startX - e.clientX);
-  };
-  const stop = () => {
-    window.removeEventListener('pointermove', move);
-    window.removeEventListener('pointerup', stop);
-    document.body.classList.remove('resizing-sidebar');
-    stopRightResize = undefined;
-  };
-  stopRightResize = stop;
-  document.body.classList.add('resizing-sidebar');
-  window.addEventListener('pointermove', move);
-  window.addEventListener('pointerup', stop);
-}
 // Story-changing controls wait for the running turn, an open message edit and any review.
 const storyLocked = computed(
   () =>
@@ -851,79 +545,29 @@ const storyLocked = computed(
     activeTurn.value?.status === 'awaiting_review',
 );
 const notesLocked = computed(() => storyLocked.value || contextBusy.value || switchingVersion.value);
-const retryableTurn = computed(() =>
-  canRetryTurn(activeTurn.value, session.value) ? activeTurn.value : null,
-);
-// Continuing and starting over are separate, explicit choices; continuing
-// replays the saved context and can keep failing the same way.
-const canOfferResume = computed(() => !!retryableTurn.value?.resumable);
-const resumeBlocked = computed(() =>
-  retryableTurn.value
-    ? resumeBlocker(retryableTurn.value, openStory(), {
-        allow_content_edit: allowEdit.value,
-        update_variables: updateVariables.value,
-        regenerate_include_reply: retryIncludeReply.value,
-      })
-    : null,
-);
-const suggestRestart = computed(() => (retryableTurn.value?.resume_failures ?? 0) >= 2);
-// Sending a new message while a story turn is unfinished waits for the
-// user's choice; the chosen retry then sends it once the turn is saved.
-const sendAfterRetry = ref(false);
-// The automatic send reads the live draft. Keep advisor options out of it
-// from the initial retry choice through commit, including the review step.
-const inputOptionBlocker = computed(() => {
-  if (sendAfterRetry.value || pendingContinuation.value || sendAfterReview.value)
-    return '已安排自动接发，暂不可填入';
-  return busy.value ? '正文生成中，暂不可填入' : '';
-});
-watch(
-  () => retryableTurn.value?.id,
-  () => (sendAfterRetry.value = false),
-);
-const retryStatus = computed(() => {
-  const turn = retryableTurn.value;
-  if (!turn) return '';
-  const parts = [
-    turn.request.expected_revision !== openStory().revision
-      ? '会话设置已变更，需按当前设置重新开始本轮。'
-      : turn.status === 'cancelled'
-        ? '本次生成已停止，草稿未提交。'
-        : '本次生成失败，正文与状态未提交。',
-  ];
-  if (canOfferResume.value && suggestRestart.value)
-    parts.push(`已连续 ${turn.resume_failures} 次继续仍未完成，建议重新开始本轮。`);
-  if (sendAfterRetry.value) parts.push('请先选择如何完成上一轮，保存成功后会自动发送输入框中的新发言。');
-  return parts.join('');
-});
-watch(
-  () => activeTurn.value?.status,
-  (status) => {
-    const request = retryableTurn.value?.request;
-    // Failed input stays directly editable; an automatic floating panel would
-    // cover its retry controls. Plain regeneration keeps its rewrite options.
-    rewriteExpanded.value =
-      status === 'error' && request?.mode === 'regenerate' && request.replacement_text == null;
+const {
+  eligibleCacheReplies,
+  cacheBreakpointBusy,
+  runtimeCacheBreakpoints,
+  storyCacheRetention,
+  cacheRequestState,
+  cacheBreakpointId,
+  sentCacheLabel,
+  saveCacheBreakpoint,
+  toggleCacheBreakpointFollow,
+  saveCacheRetention,
+} = useCacheBreakpoints(storyPage, {
+  sessions,
+  activeModel,
+  activeSubscription,
+  settings,
+  trace,
+  contextStats,
+  locked: () =>
+    !!editingMessageId.value || activeTurn.value?.status === 'awaiting_review' || switchingVersion.value,
+  async saveRetention(path, value) {
+    acceptSettings(await saveSettings(loadedSettings(), 'story', { [path]: value }));
   },
-);
-function turnError(value: string) {
-  return value?.includes('runtime.variableUpdate') || value?.includes('MVU_UPDATE_INVALID')
-    ? '模型的变量更新无效，本次正文与状态未提交。草稿已保留，可以点击“重新生成”。'
-    : value;
-}
-const latestReply = computed(() =>
-  session.value?.messages.at(-1)?.role === 'assistant' && session.value?.messages.at(-1)?.parent
-    ? openStory().messages.at(-1)
-    : null,
-);
-const editableMessageIds = computed(() => {
-  if (session.value?.opening_editable && !contextBusy.value) return new Set([session.value.messages[0].id]);
-  const request = retryableTurn.value?.request;
-  // A failed send/replacement owns the latest input; edit its persisted request
-  // as a fresh attempt instead of offering another edit on the committed pair.
-  if (request && (request.mode === 'send' || request.replacement_text != null)) return new Set<string>();
-  const user = session.value?.messages.at(-2);
-  return new Set(user?.role === 'user' && user.id === latestReply.value?.parent ? [user.id] : []);
 });
 const mvuPanel = computed(() => {
   const messages = session.value?.messages || [];
@@ -976,71 +620,12 @@ async function setSessionScriptPermission(enabled: boolean) {
     scriptPermissionBusy.value = false;
   }
 }
-let events: EventSource | undefined;
 const currentCard = computed(
   () =>
     cards.value.find((c) => c.id === session.value?.card) ||
     (sessionCard.value?.id === session.value?.card ? sessionCard.value : null),
 );
 const name = computed(() => currentCard.value?.name || '新的故事，正等着你');
-const contextLabels: Record<string, string> = {
-  system: '系统提示',
-  rules: '规则',
-  lore: '世界书（按设定位置）',
-  lore_constant: '顶部常驻世界书',
-  lore_depth: '世界书（历史深度插入）',
-  lore_conversation: '中途注入世界书',
-  character: '角色',
-  card_system_prompt: '角色卡系统提示',
-  card_personality: '角色卡性格',
-  card_scenario: '角色卡场景',
-  system_prompt: '角色卡系统提示',
-  description: '角色卡描述',
-  personality: '角色卡性格',
-  scenario: '角色卡场景',
-  persona: '用户',
-  examples: '示例',
-  memory: '记忆',
-  handoff: '交接笔记',
-  handoff_chapters: '交接章节',
-  roleplay_draft: '本轮正文草稿',
-  kemini_filler: 'Kemini 填充文本',
-  kemini_clear: 'Kemini 清理提示',
-  kemini_identity: 'Kemini 身份提示',
-  kemini_info: 'Kemini 背景说明',
-  kemini_roleplay: 'Kemini 角色扮演要求',
-  kemini_acknowledgement: 'Kemini 确认回复',
-  kemini_control: 'Kemini 输出要求',
-  note_list: '长期笔记目录',
-  agent_tools: '当前窗口工具记录',
-  turn_commit: '回合完成标记',
-  context_status: '窗口与记忆状态',
-  context_policy: '上下文窗口机制',
-  cloud_compaction: '云端压缩状态',
-  context_budget: '窗口预算提示',
-  mvu_rules: 'MVU 变量规则',
-  turn_variable_instruction: '本轮变量授权',
-  tool_definitions: '工具定义',
-  history: '历史',
-  tool_protocol: '工具协议',
-  plot: '剧情规划',
-  author_note: '作者注释',
-  state: '状态',
-  input: '本轮输入',
-  post: '后置指令',
-  inject: '脚本注入',
-  turn_instruction: '补充要求',
-  regenerate_instruction: '重生成要求',
-  regenerate_reference: '待重写回复参考',
-  reply_correction: '回复纠正要求',
-  'provider-fallback': '兼容提示',
-  session_preference: '本轮偏好',
-  chat_framing: '请求封装',
-};
-function contextLabel(source: string) {
-  const kind = contextKind(source);
-  return contextLabels[source] || contextLabels[kind] || source || '其他';
-}
 const loreRecords = computed(() => {
   const messages = session.value?.messages || [];
   return dialogueLoreRecords(
@@ -1085,16 +670,6 @@ async function removeLore(record: LoreRecord) {
     removingLore.value = false;
   }
 }
-const contextGroups = computed(() => groupContext(preview.value?.trace || [], contextLabel));
-const budgetSourceSummary = computed(() =>
-  summarizeBudgetSources(
-    localEstimateSources(preview.value?.trace || [], preview.value?.local_estimate, (row) =>
-      String(row.source || 'other'),
-    ),
-    Number(preview.value?.local_estimate?.tokens || 0),
-    contextLabel,
-  ),
-);
 const stateTab = ref<StateTab>('memory');
 // Rounds count user turns; replies belong to the round of the input they answer.
 const messageRounds = computed(() => {
@@ -1109,58 +684,6 @@ const messageRounds = computed(() => {
 const storyRounds = computed(() =>
   (session.value?.messages || []).map((message) => messageRounds.value.get(message.id)!),
 );
-const previewToolNames = computed(() => {
-  const names = new Map<string, string>();
-  for (const item of preview.value?.trace || [])
-    for (const call of item.tool_calls || [])
-      if (!names.has(call.id)) names.set(call.id, call.function?.name || call.name);
-  return names;
-});
-function contextItemTitle(item: JsonObject) {
-  if (item.title) return item.title;
-  const source = String(item.source || '');
-  if (source === 'persona') return `用户 · ${session.value?.persona || ''}`;
-  if (source === 'agent_tools') {
-    if (item.role === 'tool') {
-      return `工具返回 · ${previewToolNames.value.get(item.tool_call_id) || item.tool_call_id || '工具'}`;
-    }
-    const names = (item.tool_calls || []).map((call: JsonObject) => call.function?.name || '工具').join('、');
-    return names ? `工具调用 · ${names}` : `${name.value} · 中间消息`;
-  }
-  if (source === 'history') return `${item.role === 'user' ? session.value?.persona : name.value} · 历史消息`;
-  return contextLabel(source);
-}
-const cacheRateLabel = computed(() => conversationCacheRate(cacheUsage.value));
-const composerContextLabel = computed(() => {
-  const measured = storyRequestInput.value;
-  const limit = contextStats.value?.context_limit ?? activeModel.value.context_tokens;
-  if (measured === 'new_window') return `— / ${limit.toLocaleString()} tokens · 等待新窗口实测`;
-  if (measured) {
-    const { tokens, context_limit, request_number, input_scope, delta } = measured;
-    const sample =
-      tokens == null ? '暂无实测' : input_scope === 'last_iteration' ? '主模型采样实测输入' : '实测输入';
-    const change =
-      delta == null
-        ? ''
-        : delta === 0
-          ? ' · 与上次相同'
-          : ` · 较上次 ${delta > 0 ? '+' : ''}${delta.toLocaleString()}`;
-    return `${tokens?.toLocaleString() ?? '—'} / ${context_limit.toLocaleString()} tokens · 本轮第 ${request_number} 次${sample}${change}`;
-  }
-  const current = contextEstimateError.value
-    ? '—'
-    : (contextTokens(contextStats.value)?.toLocaleString() ?? '—');
-  const running = busy.value ? (current === '—' ? ' · 等待本轮实测' : ' · 进行中，显示此前快照') : '';
-  return `${current} / ${limit.toLocaleString()} tokens · ${contextUsageLabel(contextStats.value)}${running}`;
-});
-const composerContextTitle = computed(() => {
-  if (storyRequestInput.value === 'new_window') return '窗口已切换，等待新窗口的首次剧情请求返回输入用量。';
-  if (storyRequestInput.value)
-    return `${composerContextLabel.value}。接口在响应结束后报告该次输入用量，随后执行的工具结果随下一次请求计量。`;
-  return (
-    contextEstimateError.value || `上次实测输入 / 上下文窗口上限；${contextUsageDetails(contextStats.value)}`
-  );
-});
 async function guarded(fn: () => Promise<any>) {
   error.value = '';
   try {
@@ -1211,40 +734,7 @@ async function afterDataImport(result: {
     Object.assign(layout.value, result.browser_preferences.layout);
   await guarded(load);
 }
-async function refreshContextStats() {
-  if (!session.value) return;
-  const request = ++contextStatsRequest;
-  if (storyConnectionMissing.value) {
-    contextStats.value = null;
-    contextEstimateError.value = '请先为当前故事选择可用的提供商。';
-    return;
-  }
-  const sid = openStory().id,
-    token = viewScope.current();
-  const running = busy.value || contextBusy.value;
-  try {
-    const stats: StoryContextStats = await api(
-      `/sessions/${sid}/preview?stats_only=true`,
-      storyPreviewInput(),
-    );
-    if (!viewScope.owns(token) || request !== contextStatsRequest) return;
-    if (!running && !busy.value) storyRequestInput.value = null;
-    contextStats.value = stats;
-    applyPreviewCacheUsage(stats, running);
-    contextEstimateError.value = '';
-  } catch (cause) {
-    if (viewScope.owns(token) && request === contextStatsRequest) {
-      if (!running && !busy.value) storyRequestInput.value = null;
-      contextEstimateError.value = String(cause);
-    }
-  }
-}
-function lastAssistant(messages: StoryMessageRecord[]) {
-  for (let i = messages.length - 1; i >= 0; i--) if (messages[i].role === 'assistant') return messages[i];
-}
 async function openSession(id: string, creating = false, createdSession?: Session) {
-  regenerateIncludeReply.value = false;
-  rewriteExpanded.value = false;
   const token = leaveStory();
   storyLoad.value = {
     id,
@@ -1258,7 +748,7 @@ async function openSession(id: string, creating = false, createdSession?: Sessio
   pageMode.value = '';
   inspectorTab.value = 'mvu';
   clearOptionsNotice();
-  quickEffort.value = localStorage.getItem(`tavern-effort-${id}`) || 'inherit';
+  turns.prepareStory(id);
   if (window.innerWidth < 760) layout.value.leftCollapsed = true;
   try {
     const opened: Session = createdSession || (await api(`/sessions/${id}?reader=true`));
@@ -1269,7 +759,6 @@ async function openSession(id: string, creating = false, createdSession?: Sessio
     const last = active || opened.turns[0];
     // An active turn is always reloaded below, so only full turns are restored.
     let restored: TurnRecord | null = null;
-    let restoredDraft = '';
     if (
       last &&
       ['running', 'queued', 'awaiting_review', 'error', 'cancelled', 'interrupted'].includes(last.status)
@@ -1278,22 +767,17 @@ async function openSession(id: string, creating = false, createdSession?: Sessio
       if (!viewScope.owns(token)) return;
       if (active || canRetryTurn(turn, opened)) {
         restored = turn;
-        restoredDraft = turn.draft;
       }
     }
     session.value = opened;
-    activeTurn.value = restored;
-    pendingInput.value = restored?.input_ready?.message ?? null;
-    pendingLore.value = restored?.input_ready?.lore_admissions ?? [];
-    draft.value = restoredDraft;
-    draftBreaks.value = restored?.draft_breaks || [];
+    turns.restoreTurn(restored);
     // A review may have completed in another view between the session and turn reads.
     busy.value = !!active && restored?.status !== 'awaiting_review';
     if (window.innerWidth < 760) layout.value.leftCollapsed = true;
     localStorage.setItem('tavern-session', id);
     // Publish the complete reading state before dismissing the loading screen.
     storyLoad.value = null;
-    if (busy.value && restored) observe(restored.id);
+    if (busy.value && restored) turns.observe(restored.id);
     const latest = lastAssistant(opened.messages);
     if (!restored && latest) await navigateMessage(latest.id);
     else await scroll(restored ? 'reply' : 'latest');
@@ -1301,7 +785,7 @@ async function openSession(id: string, creating = false, createdSession?: Sessio
   } catch (e: any) {
     if (!viewScope.owns(token)) return;
     session.value = null;
-    activeTurn.value = null;
+    turns.clearTurn();
     busy.value = false;
     if (storyLoad.value) storyLoad.value.error = e.message || String(e);
   }
@@ -1427,144 +911,8 @@ function useStoryInputOption(option: StoryInputOption) {
   const field = option.text ? composer : oocField;
   nextTick(() => field.value?.querySelector('textarea')?.focus());
 }
-function atLatest() {
-  const el = chat.value;
-  return !!el && el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
-}
-function trackScroll() {
-  if (chat.value && !readingPinned.value) followLatest.value = atLatest();
-}
-function pauseFollow(event: WheelEvent) {
-  readingPinned.value = false;
-  if (event.deltaY < 0 && chat.value && chat.value.scrollHeight > chat.value.clientHeight)
-    followLatest.value = false;
-}
-/** Dragging the scrollbar is reading control too; clicks inside the story are not. */
-function grabScrollbar(event: PointerEvent) {
-  if (event.target === event.currentTarget) readingPinned.value = false;
-}
-async function navigateMessage(id: string) {
-  storyView.value = 'dialogue';
-  readingPinned.value = true;
-  followLatest.value = false;
-  await nextTick();
-  await dialogue.value?.jumpTo(id);
-}
-async function locateCacheBreakpoint() {
-  if (cacheBreakpointId.value) await navigateMessage(cacheBreakpointId.value);
-  else {
-    storyView.value = 'dialogue';
-    dialogue.value?.releaseAnchor();
-    readingPinned.value = true;
-    followLatest.value = false;
-    await nextTick();
-    chat.value?.scrollTo({ top: 0, behavior: 'instant' });
-  }
-}
-async function jumpBoundary(edge: 'start' | 'end') {
-  readingPinned.value = true;
-  followLatest.value = false;
-  await nextTick();
-  await dialogue.value?.jumpBoundary(edge);
-  // Reaching the end of the newest message is reading the latest: resume following
-  // so the floating jump button does not linger over a fully read story.
-  if (edge === 'end' && atLatest()) await scroll('latest');
-}
-/**
- * Where the streaming reply sits while not following and its start is on screen
- * or above it. Tool and story activity is listed above the draft and the committed
- * reply replaces it, so these changes must not move the text being read.
- */
-function draftReadingOffset() {
-  const scroller = chat.value,
-    node = draftArticle.value;
-  if (followLatest.value || storyView.value !== 'dialogue' || !scroller || !node) return undefined;
-  const top = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-  return top < scroller.clientHeight ? top : undefined;
-}
-async function holdDraft(offset: number) {
-  await nextTick();
-  const scroller = chat.value,
-    node = draftArticle.value;
-  if (scroller && node)
-    scroller.scrollTop += node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset;
-}
-/** `start` takes over scrolling: follow the latest content, or reveal a sent turn's reply. */
-async function scroll(start?: 'latest' | 'reply') {
-  if (start) {
-    readingPinned.value = false;
-    dialogue.value?.releaseAnchor();
-    followLatest.value = true;
-    revealReply = start === 'reply';
-  }
-  await nextTick();
-  const scroller = chat.value;
-  if (!scroller || !followLatest.value) return;
-  let top = scroller.scrollHeight;
-  const node = revealReply ? draftArticle.value : undefined;
-  if (node) {
-    // Same 16px reading gap as a message jump. Stop before following would pass the
-    // start; the pin keeps the end tolerance from resuming following until the reader acts.
-    const replyTop =
-      scroller.scrollTop + node.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 16;
-    if (replyTop < scroller.scrollHeight - scroller.clientHeight) {
-      top = replyTop;
-      readingPinned.value = true;
-      followLatest.value = false;
-    }
-  }
-  scroller.scrollTo({ top, behavior: 'instant' });
-}
-const regenerationNote = computed({
-  get: () => (retryableTurn.value ? retryNote.value : regenerateNote.value),
-  set: (value: string) => {
-    if (retryableTurn.value) retryNote.value = value;
-    else regenerateNote.value = value;
-  },
-});
-const regenerationIncludeReply = computed({
-  get: () => (retryableTurn.value ? retryIncludeReply.value : regenerateIncludeReply.value),
-  set: (value: boolean) => {
-    if (retryableTurn.value) retryIncludeReply.value = value;
-    else regenerateIncludeReply.value = value;
-  },
-});
-const canReferenceReply = computed(() =>
-  retryableTurn.value ? retryableTurn.value.request.mode === 'regenerate' : !!latestReply.value,
-);
-async function closeRewriteOptions() {
-  rewriteExpanded.value = false;
-  await nextTick();
-  rewriteToggle.value?.focus({ preventScroll: true });
-}
-async function regenerateReply() {
-  if (
-    busy.value ||
-    variablePreferenceSaving.value ||
-    editingMessageId.value ||
-    activeTurn.value?.status === 'awaiting_review'
-  )
-    return;
-  if (retryableTurn.value) await retryTurn(false);
-  else if (latestReply.value) await send('regenerate', latestReply.value, '', regenerateNote.value);
-}
-/** Resume keeps the saved progress; otherwise the same input starts over from the pre-turn state. */
-async function retryTurn(resume: boolean) {
-  if (!retryableTurn.value || busy.value || variablePreferenceSaving.value || editingMessageId.value) return;
-  if (resume && resumeBlocked.value) return;
-  const turn = retryableTurn.value;
-  const sendNext = sendAfterRetry.value && !!(input.value.trim() || ooc.value.trim());
-  await submitStoryTurn(
-    {
-      ...turn.request,
-      ...storyTurnOptions(),
-      // The rewrite note belongs to starting over; a continuation keeps its own.
-      regenerate_note: resume ? turn.request.regenerate_note : retryNote.value.trim(),
-      regenerate_include_reply: retryIncludeReply.value,
-      resume_turn_id: resume ? turn.id : null,
-    },
-    sendNext,
-  );
+function locateCacheBreakpoint() {
+  return reader.locateCacheBreakpoint(cacheBreakpointId.value);
 }
 async function selectShelfCard(request: () => Promise<CardRecord>, readId?: string) {
   const token = leaveStory();
@@ -1697,11 +1045,7 @@ function sessionLoreSaved(value: Session) {
     void openSession(value.id, false, value);
     return;
   }
-  activeTurn.value = null;
-  pendingInput.value = null;
-  pendingLore.value = [];
-  draft.value = '';
-  draftBreaks.value = [];
+  turns.clearTurn();
   pageMode.value = '';
   applyFullSession(value);
 }
@@ -1805,405 +1149,13 @@ async function cardStarted(s: any) {
   }
   await opening;
 }
-function setEffort(value: string) {
-  quickEffort.value = value;
-  if (session.value) {
-    localStorage.setItem(`tavern-effort-${openStory().id}`, value);
-    void refreshContextStats();
-  }
-}
-function storyRequestOptions() {
-  return {
-    allow_content_edit: allowEdit.value,
-    update_variables: updateVariables.value,
-    reasoning_effort: quickEffort.value === 'inherit' ? null : quickEffort.value,
-  };
-}
-function storyPreviewInput() {
-  return { text: input.value, ooc: ooc.value, ...storyRequestOptions() };
-}
-function storyTurnOptions() {
-  return {
-    operation_id: crypto.randomUUID(),
-    expected_revision: openStory().revision,
-    ...storyRequestOptions(),
-  };
-}
-async function send(
-  mode: 'send' | 'regenerate' = 'send',
-  message?: StoryMessageRecord,
-  text?: string,
-  note = '',
-) {
-  if (!session.value || busy.value || activeTurn.value?.status === 'awaiting_review') return;
-  const sid = session.value.id;
-  const value = text ?? input.value;
-  // Only the composer carries ooc text; plain regeneration reuses the stored message's.
-  const oocValue = mode === 'send' && text === undefined ? ooc.value.trim() : '';
-  if (mode === 'send' && !value.trim() && !oocValue) return;
-  if (mode === 'send' && retryableTurn.value) {
-    input.value = value;
-    sendAfterRetry.value = true;
-    return;
-  }
-  const submitted = await submitStoryTurn({
-    ...storyTurnOptions(),
-    text: value,
-    ooc: oocValue,
-    mode,
-    message_id: message?.id,
-    regenerate_note: note,
-    regenerate_include_reply: mode === 'regenerate' && regenerateIncludeReply.value,
-  });
-  if (submitted && mode === 'send') storyComposer.sent(sid, value, oocValue);
-}
-async function submitStoryTurn(request: TurnRequest, continueWithInput = false): Promise<TurnRecord | false> {
-  if (!session.value || busy.value || variablePreferenceSaving.value) return false;
-  if (savingStorySettings.value) {
-    notify('请等待当前修改保存完成。');
-    return false;
-  }
-  if (modelSaving.value || contextBusy.value || !session.value.channel_origin || !channelModelsReady.value) {
-    notify(
-      contextBusy.value
-        ? '请先完成或取消上下文整理。'
-        : !session.value.channel_origin
-          ? '请先确认此对话的渠道归属。'
-          : '请先配置此渠道的模型连接。',
-    );
-    return false;
-  }
-  const sid = openStory().id,
-    token = viewScope.current();
-  ++contextStatsRequest;
-  clearTimeout(contextRefreshTimer);
-  storyRequestInput.value = null;
-  busy.value = true;
-  error.value = '';
-  pendingInput.value = null;
-  pendingLore.value = [];
-  try {
-    const turn: TurnRecord = await api(`/sessions/${sid}/turns`, request);
-    if (!viewScope.owns(token)) return turn;
-    const story = openStory();
-    story.opening_editable = false;
-    activeTurn.value = turn;
-    const pendingText = request.mode === 'regenerate' ? request.replacement_text : request.text;
-    if (pendingText || request.ooc) pendingInput.value = { raw: pendingText || '', ooc: request.ooc };
-    regenerateNote.value = '';
-    regenerateIncludeReply.value = false;
-    rewriteExpanded.value = false;
-    if (!story.turns.some((record) => record.id === turn.id)) story.work_count += 1;
-    if (continueWithInput) turnContinuation.start(turn.id, token);
-    void scroll('reply');
-    observe(turn.id);
-    return turn;
-  } catch (e: any) {
-    if (viewScope.owns(token)) {
-      error.value = e.message;
-      busy.value = false;
-      void refreshContextStats();
-    }
-    return false;
-  }
-}
-
-function observe(id: string) {
-  events?.close();
-  const sid = openStory().id,
-    token = viewScope.current();
-  // Rebuild from sequence zero on reopen instead of appending replay to a draft snapshot.
-  const ownsTurn = () => viewScope.owns(token) && activeTurn.value?.id === id;
-  draft.value = '';
-  draftBreaks.value = [];
-  trace.value = [];
-  events = observeTurn(
-    id,
-    ownsTurn,
-    (event) => {
-      // A reader who just reached the end resumes following before this event's
-      // content lands; its scroll event may only arrive after the growth.
-      if (!followLatest.value) trackScroll();
-      if (event.kind === 'text' || event.kind === 'text_reset') {
-        draft.value = turnDraft(draft.value, event);
-        if (event.payload.breaks) draftBreaks.value = event.payload.breaks;
-        else if (event.kind === 'text_reset') draftBreaks.value = [];
-        void scroll();
-      } else {
-        const reading = draftReadingOffset();
-        trace.value.push(event);
-        storyRequestInput.value = turnContextInput(storyRequestInput.value, event);
-        if (event.kind === 'story_prefix_debug') notify(event.payload.message);
-        if (event.kind === 'input_ready') {
-          pendingInput.value = event.payload.message;
-          pendingLore.value =
-            event.payload.lore_admissions ??
-            (event.payload.lore_injections || []).filter(
-              (r: { source_ids?: string[] }) => r.source_ids?.at(-1) === event.payload.message.id,
-            );
-        }
-        if (reading !== undefined) void holdDraft(reading);
-        else void scroll();
-        if (event.kind === 'error') error.value = turnError(event.payload.message);
-      }
-    },
-    async () => {
-      try {
-        const settingsSync = syncTurnSettings();
-        const [turn, updated]: [TurnRecord, Session] = await Promise.all([
-          api(`/turns/${id}?reader=true`),
-          api(`/sessions/${sid}?reader=true`),
-        ]);
-        if (!ownsTurn()) return;
-        const following = followLatest.value,
-          top = chat.value?.scrollTop || 0,
-          reading = draftReadingOffset();
-        const completedReply = turn.status === 'committed' ? lastAssistant(updated.messages) : null;
-        // Completion never moves the reader: following stays at the end, and a reply
-        // short enough to never reach the reveal stop simply ends there.
-        revealReply = false;
-        activeTurn.value = turn;
-        draft.value = turn.draft;
-        draftBreaks.value = turn.draft_breaks || [];
-        busy.value = false;
-        session.value = updated;
-        await nextTick();
-        if (!ownsTurn()) return;
-        if (following) await scroll();
-        else if (completedReply && reading !== undefined) {
-          // Keep the reply where its draft was read; the pin also absorbs its
-          // activity records, which load after the commit and sit above it.
-          readingPinned.value = true;
-          await dialogue.value?.jumpTo(completedReply.id, reading);
-        } else {
-          chat.value?.scrollTo({ top, behavior: 'instant' });
-          followLatest.value = false;
-        }
-        if (!ownsTurn()) return;
-        const summary = sessions.value.find((item) => item.id === sid);
-        if (summary)
-          Object.assign(summary, {
-            revision: updated.revision,
-            title: updated.title,
-            persona: updated.persona,
-          });
-        await settingsSync;
-        if (!ownsTurn()) return;
-        // Install the committed session/revision before treating the composer
-        // as the next turn. Failed continuations never consume its input.
-        if (turnContinuation.finish(turn, token)) await send();
-        else await refreshContextStats();
-      } catch (e: any) {
-        if (ownsTurn()) {
-          turnContinuation.cancel();
-          error.value = e.message;
-          busy.value = false;
-        }
-      }
-    },
-  );
-}
-
-async function stop() {
-  turnContinuation.cancel();
-  if (activeTurn.value) await guarded(() => viewApi(`/turns/${currentTurn().id}/cancel?reader=true`, {}));
-}
-async function review(accept: boolean) {
-  const sid = openStory().id,
-    token = viewScope.current();
-  await guarded(async () => {
-    const turn: TurnRecord = await viewApi(`/turns/${currentTurn().id}/review?reader=true`, { accept });
-    if (!viewScope.owns(token)) return;
-    const sendNext = turnContinuation.finish(turn, token);
-    const opening = openSession(sid),
-      openingToken = viewScope.current();
-    // openSession resets the old view's continuation. Its draft will be sent
-    // only after both the reviewed story and its settings have been restored.
-    sendAfterReview.value = sendNext;
-    await Promise.all([opening, syncTurnSettings()]);
-    if (!viewScope.owns(openingToken)) return;
-    sendAfterReview.value = false;
-    if (sendNext && session.value?.id === sid) await send();
-  });
-}
-function beginPendingEdit() {
-  if (!retryableTurn.value || busy.value || editingMessageId.value || !visiblePendingInput.value) return;
-  pauseForMessageEdit();
-  editingMessageId.value = '__pending__';
-  editingMessageText.value = visiblePendingInput.value.raw;
-  editingMessageOoc.value = visiblePendingInput.value.ooc || '';
-}
-async function savePendingEdit() {
-  if (!retryableTurn.value) return;
-  const previous = retryableTurn.value.request;
-  await submitInputEdit({
-    ...previous,
-    ...(previous.mode === 'regenerate'
-      ? { replacement_text: editingMessageText.value }
-      : { text: editingMessageText.value }),
-    ooc: editingMessageOoc.value.trim(),
-  });
-}
-function pauseForMessageEdit() {
-  rewriteExpanded.value = false;
-  const top = chat.value?.scrollTop || 0;
-  const token = viewScope.current();
-  editingWasFollowing = followLatest.value;
-  followLatest.value = false;
-  dialogue.value?.releaseAnchor();
-  void nextTick(() =>
-    requestAnimationFrame(() => {
-      if (viewScope.owns(token) && editingMessageId.value && chat.value) chat.value.scrollTop = top;
-    }),
-  );
-}
-let editingMessageRevision = 0;
-function beginMessageEdit(message: StoryMessageRecord) {
-  if (
-    !editableMessageIds.value.has(message.id) ||
-    busy.value ||
-    switchingVersion.value ||
-    editingMessageId.value ||
-    activeTurn.value?.status === 'awaiting_review'
-  )
-    return;
-  pauseForMessageEdit();
-  editingMessageId.value = message.id;
-  editingMessageText.value = message.raw;
-  editingMessageOoc.value = message.ooc || '';
-  editingMessageRevision = openStory().revision;
-}
-function cancelMessageEdit() {
-  const previous = editingMessageId.value;
-  editingMessageId.value = '';
-  editingMessageText.value = '';
-  editingMessageOoc.value = '';
-  savingMessageEdit.value = false;
-  if (previous)
-    void nextTick(() => {
-      if (editingMessageId.value) return;
-      if (chat.value)
-        followLatest.value =
-          editingWasFollowing &&
-          chat.value.scrollHeight - chat.value.scrollTop - chat.value.clientHeight <= 48;
-      document
-        .querySelector<HTMLButtonElement>(`[data-message-id="${previous}"] button[aria-label="编辑"]`)
-        ?.focus({ preventScroll: true });
-    });
-}
-const switchingVersion = ref(false);
-async function switchReplyVersion(message: StoryMessageRecord, offset: number) {
-  if (
-    busy.value ||
-    switchingVersion.value ||
-    editingMessageId.value ||
-    activeTurn.value?.status === 'awaiting_review'
-  )
-    return;
-  const target = message.versions?.[(message.version_index ?? 0) + offset];
-  if (!target || message.id !== session.value?.head) return;
-  switchingVersion.value = true;
-  try {
-    await guarded(async () => {
-      session.value = await viewApi(
-        `/sessions/${openStory().id}/messages/${message.id}/version?reader=true`,
-        { head: target, expected_revision: openStory().revision },
-        'PUT',
-      );
-      activeTurn.value = null;
-      pendingInput.value = null;
-      pendingLore.value = [];
-      draft.value = '';
-      error.value = '';
-      await refreshContextStats();
-    });
-  } finally {
-    switchingVersion.value = false;
-  }
-}
-async function saveMessageEdit(message: StoryMessageRecord) {
-  if (message.role === 'assistant' && !message.parent) {
-    if (savingMessageEdit.value || busy.value || contextBusy.value) return;
-    const token = viewScope.current();
-    savingMessageEdit.value = true;
-    try {
-      await guarded(async () => {
-        session.value = await viewApi(
-          `/sessions/${openStory().id}/opening`,
-          { text: editingMessageText.value, expected_revision: editingMessageRevision },
-          'PUT',
-        );
-        cancelMessageEdit();
-        await refreshContextStats();
-      });
-    } finally {
-      if (viewScope.owns(token)) savingMessageEdit.value = false;
-    }
-    return;
-  }
-  if (!editableMessageIds.value.has(message.id) || !latestReply.value) return;
-  await submitInputEdit({
-    ...storyTurnOptions(),
-    mode: 'regenerate',
-    message_id: latestReply.value.id,
-    replacement_text: editingMessageText.value,
-    ooc: editingMessageOoc.value.trim(),
-  });
-}
-async function submitInputEdit(request: TurnRequest) {
-  if (
-    (!editingMessageText.value.trim() && !editingMessageOoc.value.trim()) ||
-    busy.value ||
-    switchingVersion.value ||
-    savingMessageEdit.value ||
-    activeTurn.value?.status === 'awaiting_review'
-  )
-    return;
-  const token = viewScope.current();
-  savingMessageEdit.value = true;
-  try {
-    const submitted = await submitStoryTurn({
-      ...request,
-      ...storyTurnOptions(),
-      resume_turn_id: null,
-      regenerate_note: '',
-      regenerate_include_reply: false,
-    });
-    if (submitted && viewScope.owns(token)) cancelMessageEdit();
-  } finally {
-    if (viewScope.owns(token)) savingMessageEdit.value = false;
-  }
-}
 async function inspectContext() {
+  if (!session.value) return;
+  const token = viewScope.current();
   await guarded(async () => {
-    const running = busy.value || contextBusy.value;
-    preview.value = await viewApi(`/sessions/${openStory().id}/preview`, {
-      ...storyPreviewInput(),
-      local_estimate: true,
-    });
-    contextStats.value = preview.value;
-    applyPreviewCacheUsage(preview.value!, running);
-    contextEstimateError.value = '';
-    panel.value = 'context';
+    await context.inspect();
+    if (viewScope.owns(token)) panel.value = 'context';
   });
-}
-async function exportNextMessages() {
-  if (!session.value || busy.value || previewMessagesBusy.value) return;
-  previewMessagesBusy.value = true;
-  try {
-    await guarded(async () => {
-      const sid = openStory().id;
-      const messages = await viewApi(`/sessions/${sid}/messages-preview`, storyPreviewInput());
-      const saved = await saveDownload(
-        new Blob([JSON.stringify(messages, null, 2)], { type: 'application/json;charset=utf-8' }),
-        `messages-preview-${sid}.json`,
-      );
-      if (!saved) return;
-      notify('已导出完整 messages 数组。只读预览未运行神经召回，实际发送时的世界书命中可能不同。');
-    });
-  } finally {
-    previewMessagesBusy.value = false;
-  }
 }
 async function showForkPoints() {
   if (
@@ -2250,77 +1202,6 @@ async function createFork() {
     });
   } finally {
     creatingFork.value = false;
-  }
-}
-async function saveCacheBreakpoint(
-  automatic: boolean,
-  messageId: string | null = null,
-  interval?: number,
-  offset?: number,
-) {
-  if (
-    !session.value ||
-    busy.value ||
-    cacheBreakpointBusy.value ||
-    editingMessageId.value ||
-    activeTurn.value?.status === 'awaiting_review' ||
-    switchingVersion.value
-  )
-    return;
-  cacheBreakpointBusy.value = true;
-  try {
-    await guarded(async () => {
-      const sid = openStory().id;
-      const updated = await viewApi(
-        `/sessions/${sid}/cache-breakpoint?changes_only=true`,
-        {
-          automatic,
-          message_id: automatic ? null : messageId,
-          expected_revision: openStory().revision,
-          follow_interval: interval,
-          reply_offset: offset,
-        },
-        'PUT',
-      );
-      const story = openStory();
-      for (const field of [
-        'revision',
-        'cache_breakpoint_auto',
-        'cache_breakpoint_message',
-        'cache_breakpoint_effective_id',
-        'cache_breakpoint_follow',
-        'cache_breakpoint_reason',
-      ] as const)
-        Object.assign(story, { [field]: updated[field] });
-      const listed = sessions.value.find((item) => item.id === sid);
-      if (listed) listed.revision = updated.revision;
-      await refreshContextStats();
-    });
-  } finally {
-    cacheBreakpointBusy.value = false;
-  }
-}
-function toggleCacheBreakpointFollow() {
-  const automatic = !session.value?.cache_breakpoint_auto;
-  void saveCacheBreakpoint(automatic, automatic ? null : cacheBreakpointId.value);
-}
-async function saveCacheRetention(value: string) {
-  if (busy.value || cacheBreakpointBusy.value || !storyCacheRetention.value.enabled) return;
-  const channel = openStory().channel_origin;
-  if (!channel) {
-    notify('请先确认此旧对话的渠道归属，再修改缓存时效。');
-    return;
-  }
-  const scope = 'story';
-  const path = storyProfileKey(channel) + '.cache.retention';
-  cacheBreakpointBusy.value = true;
-  try {
-    await guarded(async () => {
-      acceptSettings(await saveSettings(loadedSettings(), scope, { [path]: value }));
-      notify('缓存时效已保存，从下一次请求生效。');
-    });
-  } finally {
-    cacheBreakpointBusy.value = false;
   }
 }
 async function saveOptions(draft: SessionOptionsDraft) {
@@ -2374,12 +1255,9 @@ onMounted(() => {
     japaneseDictionary.observe(stream);
     return stream;
   });
-  mobileSidebarQuery.addEventListener('change', syncMobileSidebar);
-  rightOverlayQuery.addEventListener('change', syncRightOverlay);
   document.addEventListener('pointerdown', closeDeleteOnOutside);
   document.addEventListener('pointerdown', closeStoryToolsOnOutside);
   document.addEventListener('scroll', closeDeleteOnViewportChange, true);
-  document.addEventListener('visibilitychange', scheduleCacheUsageExpiry);
   window.addEventListener('resize', closeDeleteOnViewportChange);
   guarded(async () => {
     await load();
@@ -2405,18 +1283,11 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   stopNovelObservation?.();
-  mobileSidebarQuery.removeEventListener('change', syncMobileSidebar);
-  rightOverlayQuery.removeEventListener('change', syncRightOverlay);
   clearOptionsNotice();
-  clearTimeout(contextRefreshTimer);
-  clearTimeout(cacheUsageTimer);
   document.removeEventListener('pointerdown', closeDeleteOnOutside);
   document.removeEventListener('pointerdown', closeStoryToolsOnOutside);
   document.removeEventListener('scroll', closeDeleteOnViewportChange, true);
-  document.removeEventListener('visibilitychange', scheduleCacheUsageExpiry);
   window.removeEventListener('resize', closeDeleteOnViewportChange);
-  events?.close();
-  stopRightResize?.();
   composerObserver?.disconnect();
 });
 useTimedError(error);
@@ -3461,7 +2332,7 @@ useTimedError(error);
             @message-adapter="panel = 'message-adapter'"
             :export-disabled="storyLocked || previewMessagesBusy"
             :exporting="previewMessagesBusy"
-            @export-request="exportNextMessages"
+            @export-request="guarded(exportNextMessages)"
             @save="saveOptions"
             @script-permission="setSessionScriptPermission"
             @presets-saved="acceptSettings"
@@ -3607,13 +2478,12 @@ useTimedError(error);
             @confirm="createFork"
           />
           <ContextPreview
-            v-else-if="panel === 'context'"
+            v-else-if="panel === 'context' && preview"
             :preview="preview"
-            :groups="contextGroups"
-            :budget-sources="budgetSourceSummary"
+            :persona="session?.persona || ''"
+            :character="name"
             :context-tokens="Number(activeModel?.context_tokens || 0)"
             :cache-rate="cacheRateLabel"
-            :item-title="contextItemTitle"
             :rounds="messageRounds"
           />
           <ShareDialog

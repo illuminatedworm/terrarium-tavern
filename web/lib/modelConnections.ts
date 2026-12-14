@@ -5,7 +5,35 @@ import {
   type ModelProfile,
   type Provider,
 } from './settingsDocument';
-import { providerChannel } from './channels';
+import { providerChannel, storyProfileKey, type Channel } from './channels';
+
+const profileScope = { story: 'story', advisor: 'shared.advisor', novel_research: 'story.novel_research' };
+
+// Validation, the probe and the optional adapter must all refer to the same profile.
+// Card Author has one profile across channels. Research reports use the story adapter.
+export function modelProfileTarget(
+  ...[role, channel]: ['story' | 'advisor' | 'novel_research', Channel] | ['card_author']
+) {
+  return {
+    errorPrefix:
+      role === 'card_author' ? 'shared.card_author.' : `${profileScope[role]}.${storyProfileKey(channel)}.`,
+    probePath: `/settings/probe?role=${role}${channel ? '&channel=' + channel : ''}`,
+    adapterLane: role === 'novel_research' ? undefined : role,
+  };
+}
+export type ModelProfileTarget = ReturnType<typeof modelProfileTarget>;
+
+/** Only a first selection in settings initializes cache mode. Conversation overrides never do. */
+export function chooseSettingsProvider(profile: ModelProfile, provider: Provider | undefined) {
+  const id = provider?.id ?? '';
+  const firstOfficialApi =
+    provider?.auth_mode === 'openai_api_key' &&
+    id !== profile.provider_id &&
+    !(id in profile.provider_connections);
+  const selected = selectProfileProvider(profile, id, providerChannel(provider) === 'chatgpt');
+  if (firstOfficialApi) selected.cache.mode = 'cloud';
+  Object.assign(profile, selected);
+}
 
 function connection(profile: ModelConnection): ModelConnection {
   return { api_mode: profile.api_mode, api_path: profile.api_path, model: profile.model };

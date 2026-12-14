@@ -16,7 +16,7 @@
 
 - 根页面不横向或纵向滚动。对话、侧栏、编辑页和弹窗内容各自滚动，长内容和窄视口下所有操作仍可达。正文两侧留白对称，尊重用户的排版和侧栏偏好。
 - 悬浮输入框按实际高度给最新消息和重写面板留出空间。场外输入框开合时，[阅读导航](../web/components/story/DialogueTools.vue)相对阅读区保持稳定。用户翻看历史时保持[阅读位置](../docs/guides/story-history.md#定位历史)。
-- 侧栏空间不足时优先保留正文宽度。抽屉开合要管理焦点、隔离背景交互，不因桌面展开偏好自动盖住正文。改断点时同步核对 [App.vue](../web/App.vue) 的媒体查询与 [shell.css](../web/styles/shell.css)。
+- 侧栏空间不足时优先保留正文宽度。抽屉开合要管理焦点、隔离背景交互，不因桌面展开偏好自动盖住正文。改断点时同步核对 [useSidebars.ts](../web/composables/useSidebars.ts) 的媒体查询、[App.vue](../web/App.vue) 的页面切换逻辑与 [shell.css](../web/styles/shell.css)。
 - 窄屏布局适用于各平台。仅在 [Android 宿主](../web/lib/hostCapabilities.ts)下启用专属交互，留出系统栏安全区，避免影响桌面窄窗口。
 - [弹窗](../web/components/common/AppModal.vue)按用途固定高度，受视口上限约束。切换标签、内容或加载状态时外框稳定。自定义模态层共用 [v-modal](../web/lib/modal.ts) 隔离背景、约束键盘焦点并在关闭后恢复焦点。各弹窗提供可见焦点和关闭入口，按业务需要处理未保存修改。
 
@@ -25,7 +25,7 @@
 - 同一视图只突出一个主操作。危险操作、选中态和键盘焦点要容易分辨。统一用 [Icon.vue](../web/components/common/Icon.vue) 的线性图标，纯图标按钮提供 `aria-label` 和 `title`。
 - 即时生效的持久开关用 `input[type=checkbox].switch` 和 `role="switch"`。草稿明确标出未保存状态。切换检查栏页面时保留进行中的咨询和媒体设置草稿。
 - 说明禁用原因、加载状态和失败后的重试方式，后台维护失败也要反馈。徽标与后台记录口径一致，区分接口实测和本地预测。
-- 改剧情上下文预览的消息类型或来源时，按实际返回的 `trace[].source` 补齐 [App.vue](../web/App.vue) 的 `contextLabels`，核对[预览分组](../web/lib/contextPreview.ts)、条目与用量图例的中文名称。
+- 改剧情上下文预览的消息类型或来源时，按实际返回的 `trace[].source` 补齐 [contextPreview.ts](../web/lib/contextPreview.ts) 的 `contextLabels`，核对[预览分组、条目与用量图例](../web/components/story/ContextPreview.vue)的中文名称。
 
 ## 样式与构建
 
