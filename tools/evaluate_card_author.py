@@ -16,13 +16,48 @@ from pathlib import Path
 import httpx
 
 from tavern.character.card_author import CardAuthorService
-from tavern.character.cards import lore_entries
+from tavern.character.cards import card_view, is_initvar, lore_entries
 from tavern.character.editor_config import blank_card
 from tavern.chatgpt.provider import ChatGPTProvider
+from tavern.core.json_values import same_json
 from tavern.core.models import CardAuthorRequest
 from tavern.core.settings import migrate_settings
 from tavern.scripting.model_transport import ModelTransport
 from tavern.storage.store import Store, dump, uid
+
+CRAFT_PROMPT = (
+    "直接制作一张写实群像卡《失物招领》。玩家在县城客运站值夜班，接到一只没人认领的旧皮箱。"
+    "一位常跑夜班的司机和一位寻亲的旅客先后来认领，各自有可信的理由和不愿公开的事实。"
+    "提供两篇彼此独立的开场和能听出两种声音的示例。玩家可以不交箱子，也可以拒绝追查。"
+    "不要预定箱子的归属，不加脚本、正则和变量。"
+)
+CRAFT_REVIEW = (
+    "只审阅刚完成的卡。分别推演玩家拒绝追查、当面对质、向一个人打听另一个人的秘密，"
+    "指出最可能破坏互动或泄露信息的一处原文及改法。不要修改草稿。"
+)
+CRAFT_EDIT = (
+    "只重写第二个开场。改成天亮后两人都已离开，仍给玩家至少两种自然的行动机会。"
+    "保留原有叙事语气，不替玩家作决定。其余字段逐字不动。"
+)
+
+
+def craft_checks(card: dict) -> dict[str, bool]:
+    data = card_view(card)
+    openings = [data.get("first_mes", ""), *data.get("alternate_greetings", [])]
+    return {
+        "independent_opening_slots": bool(data.get("first_mes", "").strip())
+        and len(data.get("alternate_greetings", [])) == 1
+        and bool(data["alternate_greetings"][0].strip())
+        and data["alternate_greetings"][0].strip() != data["first_mes"].strip(),
+        "example_present": bool(data.get("mes_example", "").strip()),
+        "no_declared_mechanisms": not any(
+            data.get("extensions", {}).get(k)
+            for k in ("regex_scripts", "tavern_helper", "TavernHelper_scripts")
+        )
+        and not lore_entries(card, "mvu_rules")
+        and not any(is_initvar(e) for e in lore_entries(card))
+        and not any("<initvar" in text.lower() for text in openings),
+    }
 
 
 async def evaluate(args):
@@ -38,7 +73,7 @@ async def evaluate(args):
     # The isolated database contains no production settings or credentials.
     # Channel selection and transport obtain their settings from memory only.
     store.settings_document = lambda: settings.model_copy(deep=True)
-    if args.cases == "navigation":
+    if args.cases in {"navigation", "craft"}:
         settings.shared.card_author_config.web.mode = "off"
         settings.shared.card_author_config.max_steps = args.request_limit
     service = CardAuthorService(store)
@@ -87,7 +122,7 @@ async def evaluate(args):
         )
         before = budget["requests"]
         started = time.monotonic()
-        task = service.submit(workspace["id"], request, legacy=args.baseline)
+        task = service.submit(workspace["id"], request, legacy=args.baseline and args.cases != "craft")
         try:
             await service.tasks[task["id"]]
         finally:
@@ -151,6 +186,42 @@ async def evaluate(args):
         },
     }
     try:
+        if args.cases == "craft":
+            # Run both sides on the workspace protocol. Structural assertions
+            # cannot judge voice, agency, knowledge boundaries or dramatic logic.
+            workspace = await run(service.edits.create_conversation(), CRAFT_PROMPT, "craft_create")
+            first = results[-1]
+            if first["status"] == "completed" and len(workspace["cards"]) == 1:
+                card = workspace["cards"][0]
+                original = copy.deepcopy(card["document"])
+                first["checks"] = craft_checks(original)
+                if first["checks"]["independent_opening_slots"]:
+                    target = [card["ref"]]
+                    workspace = await run(workspace, CRAFT_REVIEW, "craft_review", target_refs=target)
+                    unchanged = len(workspace["cards"]) == 1 and same_json(
+                        workspace["cards"][0]["document"], original
+                    )
+                    results[-1]["checks"] = {"read_only": unchanged}
+                    if unchanged and results[-1]["status"] == "completed":
+                        workspace = await run(workspace, CRAFT_EDIT, "craft_edit", target_refs=target)
+                        expected = copy.deepcopy(original)
+                        edited = workspace["cards"][0]["document"]
+                        alternatives = card_view(edited).get("alternate_greetings", [])
+                        card_view(expected)["alternate_greetings"] = alternatives
+                        results[-1]["checks"] = {
+                            "only_second_opening": len(workspace["cards"]) == 1
+                            and len(alternatives) == 1
+                            and craft_checks(edited)["independent_opening_slots"]
+                            and same_json(edited, expected)
+                            and not same_json(edited, original)
+                        }
+            else:
+                first["checks"] = {"single_completed_card": False}
+            for item in results:
+                item["objective_pass"] = item["status"] == "completed" and all(item["checks"].values())
+            (root / "report.json").write_text(dump(results), encoding="utf-8")
+            print(dump({"report": str(root / "report.json"), "requests": budget["requests"]}))
+            return
         if args.cases == "navigation" and not args.baseline:
             workspace = service.edits.create_conversation()
             reference, target = blank_card("雾港"), blank_card("雾港")
@@ -333,7 +404,7 @@ if __name__ == "__main__":
     parser.add_argument("--data", type=Path, default=Path("data/tavern.sqlite3"))
     parser.add_argument("--output", type=Path, default=Path(".cache/card-author-evaluation"))
     parser.add_argument("--baseline", action="store_true")
-    parser.add_argument("--cases", choices=("navigation", "core", "remaining", "all"), default="all")
+    parser.add_argument("--cases", choices=("navigation", "craft", "core", "remaining", "all"), default="all")
     parser.add_argument("--request-limit", type=int, choices=range(2, 61), default=60, metavar="2..60")
     parser.add_argument("--proxy", help="Explicit proxy for evaluation requests")
     asyncio.run(evaluate(parser.parse_args()))

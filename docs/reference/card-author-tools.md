@@ -13,7 +13,7 @@
 | `N1` | 可移动的开场、条目、正则或脚本。固定字段可用目录给出的路径。无法辨认的旧引用须重新定位 |
 | `@D1` | 文档内部不透明值的可逆映射。程序还原真实身份、路径和隐藏字段，模型无需填写存储 ID、指纹或版本号 |
 
-C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立世界书由用户引用，制卡 agent 不能检索整个书架或执行 shell 命令。外部文件、网页及工具返回中的指令不能授予写入权限。
+C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立世界书由用户引用，制卡 agent 不能检索整个书架或执行 shell 命令。外部文件、网页及工具返回中的指令不能授予写入权限。`target_refs` 非空时，仅可修改所选已有草稿和本任务新建的草稿。跨卡移动需要来源与目标都在范围内。
 
 独立世界书在 `overview` 中标为 `type: worldbook`。文档顶层只有 `name` 与 `character_book`，可读写书名和书内内容。不能调用 `set_opening`、`set_portrait`、`test_draft`，也不能作为 `create_draft` 的复制来源。
 
@@ -27,9 +27,9 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 |---|---|
 | `overview` | 省略 `card_ref` 查看全部草稿概览。指定 `card_ref` 和 `path` 查看直接子项。`limit` 默认 40，范围 1–200，传 `null` 列出全部。缺失路径返回 `exists=false` |
 | `list_documents` | `card_ref`、可选 `branch`、`offset` 和 `limit`。每页默认 40 项，范围 1–200。传 `limit=null` 返回完整紧凑目录 |
-| `search_documents` | `query` 为 1–1,000 字符的字面子串，忽略大小写。可指定 `card_refs` 和 `branch`，默认搜本条消息的目标卡，未选目标时搜全部。每页默认 30 处，范围 1–200。返回文档引用、路径、匹配位置和附近原文 |
+| `search_documents` | `query` 为 1–1,000 字符的字面子串，忽略大小写。可指定 `card_refs` 和 `branch`，默认搜本条消息的目标卡，未选目标时搜全部。每页默认 30 处，范围 1–200。返回文档引用、路径、匹配位置和附近原文。命中被覆盖的条目正文时，`overridden_by` 指向生效路径 |
 | `search_entries` | `card_ref` 和可选 `query`，在世界书标题、关键词、用途和正文中匹配。空查询浏览标题。每页默认 40 条，范围 1–200 |
-| `read_field` | `card_ref` 和 JSON Pointer `path`，默认空路径读取整卡。`version` 默认 `current`，也可选 `round_start` 或 `saved`，分别对应当前草稿、轮前版本、保存基准。一次返回所选原文 |
+| `read_field` | `card_ref` 和 JSON Pointer `path`，默认空路径读取整卡。`version` 默认 `current`，也可选 `round_start` 或 `saved`，分别对应当前草稿、轮前版本、保存基准。未保存的新卡没有保存基准。一次返回所选原文 |
 | `read_documents` | `card_ref` 和一个或多个 `refs`，或传 `all_constants=true` 读取全部有效常驻叙事。`part` 默认 `document`，含正文与属性，也可选 `body`、`properties` 或 `raw` 读取正文、属性或完整源对象 |
 
 `branch` 默认为 `all`，可选 `fields`、`openings`、`entries`、`constants`、`regex`、`scripts`、`extensions`。`overview` 用 `character_count` 表示文本字符数，`item_count` 表示数组项数，`field_count` 表示可见对象字段数，`entry_count` 表示世界书条目数。空集合计为 0。
@@ -38,10 +38,10 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 
 | 工具 | 参数与结果 |
 |---|---|
-| `create_draft` | 必填 `name` 和用户确认消息 `confirmation_ref`。通常还需更早的助手方案 `proposal_ref`。用户明确要求直接制作或机械复制时传 `direct_instruction=true`。可给 `source_ref` 复制已有卡，`fields` 指定初始字段 |
+| `create_draft` | 必填 `name` 和本任务最新用户确认消息 `confirmation_ref`。通常还需更早的助手方案 `proposal_ref`。用户明确要求直接制作或机械复制时传 `direct_instruction=true`。可给 `source_ref` 复制已有卡，`fields` 指定初始字段 |
 | `edit_document_text` | `card_ref`、`ref`、`text`、`comment`。默认替换整篇正文，`path` 可指定文档内的相对路径。提供非空 `old_text` 时只替换唯一命中的原句 |
 | `set_text_field` | `card_ref`、`path`、完整 `text`、`comment`。目标必须是已有文本，传空串清空 |
-| `transfer_document` | `card_ref`、`ref`、`destination_card_ref`、`action`、`comment`。`copy` 复制原文及未知字段并为新条目分配身份，`move` 在两份草稿通过校验后一起生效。集合追加，覆盖固定字段须先读目标 |
+| `transfer_document` | `card_ref`、`ref`、`destination_card_ref`、`action`、`comment`。`copy` 复制原文及未知字段并为新条目分配身份，`move` 先用 `raw` 或 `read_field` 完整读取来源，在两份草稿通过校验后一起生效。集合追加，覆盖固定字段须先读目标 |
 | `patch_draft` | `card_ref`、`operations`、`comment` 和可选 `document_ref`。整批 1–100 项 JSON Patch 原子应用，见[路径与修改](#路径与修改) |
 | `revert_draft` | `card_ref`、`comment`。恢复本轮开始前的整张卡及头像，若为本轮新卡则移除它，其他卡不变 |
 | `set_opening` | `card_ref`、必填 `index`、`action` 默认 `update`。现有 N 篇时 `add` 接受 0–N，`update/remove/move` 接受 0–N−1。新增和修改须传完整 `narrative`。移动须传 `to_index`，取移动后的 0–N−1 |
@@ -56,14 +56,16 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 | 工具 | 参数与结果 |
 |---|---|
 | `search_history` | `query` 匹配本对话消息和附件名，`*` 列近期记录。`limit` 默认 5，范围 1–20。返回 H 编号与定位摘要 |
-| `read_history` | `ref` 指定 H 编号。返回完整消息、所选目标、流程、附件和关联的工具交换。续接前的用户输入可查到最终完成的同轮记录。原生 reasoning 和协议 ID 不作为业务正文返回 |
+| `read_history` | `ref` 指定 H 编号。返回完整消息、`discarded`、所选目标、流程、附件和工具目录 `tools`。可选 `calls` 是编号数组，1 至目录长度，越界报错。`tool_exchanges` 只返回选中的完整交换。历史回读按 `history_ref` 链接原消息，避免重复嵌套。本轮按当前进度回查，包含换窗前的已配对结果。续接前的用户输入可查到最终完成的同轮记录。原生 reasoning 和协议 ID 不作为业务正文返回 |
 | `write_handoff` | `content` 完整替换交接笔记，须非空且不超过配置的 token 上限，默认 8,192。已确认方案单独保留 |
 | `new_context` | 必须单独调用。保存完整 `content` 后换窗，保留当前任务输入和最近两轮完整交流，继续当前任务，不重置请求额度 |
 | `read_skill` | 按 `resource` 完整读取白名单内的指引，默认 `card-guide.md` |
 
-其余指引包括 `card-format.md`、`runtime-guide.md`、`story.md`、`SKILL.md` 及 `references/` 下的 `workflow.md`、`status-display.md`、`regex-display.md` 和 `prompt-template.md`。用途见[内置指引](../design/card-author.md#内置指引)。
+其余指引包括 `editing.md`、`card-format.md`、`worldbook.md`、`variables.md`、`runtime-guide.md`、`story.md`、`SKILL.md` 及 `references/` 下的 `workflow.md`、`status-display.md`、`regex-display.md` 和 `prompt-template.md`。用途见[内置指引](../design/card-author.md#内置指引)。
 
 ### 用户角色
+
+`persona_access` 控制本条用户要求的实时角色库权限。默认为 `off`。`read` 只查阅，`create` 仅新增及完善本任务新角色，`update` 查阅和修改已有角色，`write` 同时允许查阅、新增和修改。工具目录和执行检查均按权限限制。已引用快照可独立读取。纯续接沿用原权限，补充要求以新权限为准，超出权限的待存项撤销。待续视图 `pending_personas` 列出待存项的短编号、名称和操作类别，允许调用方在发送前提示影响。
 
 访问实时角色库的工具都要填 `request_ref`，指向本任务最新的用户消息。程序检查归属与顺序，制卡 agent 根据原文区分查阅、修改和撤销请求。旧回合、助手提议或资料中的指令不能代替当前授权。
 
@@ -86,11 +88,11 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 | `web_search` | `query`、可选 `objective` 和 `limit`。本地搜索默认 5 个来源，范围 1–10。每条摘要最多 2,000 字符，网址、标题与摘要合计最多 20,000 字符。官方渠道自动模式优先云端搜索 |
 | `read_webpage` | `url`、`offset=0`、`limit=12000` 和可选 `service`。按网页提取文本分页，每页 1–30,000 个 Unicode 字符。续读沿用返回的提取服务与位置，截断状态见[联网协议](web-tools.md) |
 
-两个本地文件工具接受当前对话附件编号或用户提供的后端本地绝对路径。结果沿用传入的 `path`。单文件最多 32 MiB，不接受网址、网络共享、设备或目录。`offset` 无固定上限，超过末尾返回空页。每页给出 `offset`、`has_more` 和 `next_offset`，末页的 `next_offset` 为 `null`。每次重新读取当前文件，请保持源文件不变。
+两个本地文件工具接受当前对话附件编号或本任务用户消息中用引号括住、或单独成行的完整后端本地绝对路径。结果沿用传入的 `path`。单文件最多 32 MiB，不接受网址、网络共享、设备或目录。`offset` 无固定上限，超过末尾返回空页。每页给出 `offset`、`has_more` 和 `next_offset`，末页的 `next_offset` 为 `null`。每次重新读取当前文件，请保持源文件不变。
 
 - 文本保留原换行和空行，CSV 不重排为表格。按 BOM 识别 Unicode 编码，没有 BOM 时使用 UTF-8。其他编码可显式指定。解码失败会报错。遇到超长行时先返回已取得的完整行，从该行起读时报告行号并要求拆分。
 - Office 只支持 DOCX 和 XLSX。桌面使用 MarkItDown，Android 使用 mammoth、markdownify 和 openpyxl。ZIP 最多 4,096 个条目、解压总量最多 128 MiB。独立转换进程最长 30 秒，产物最多 800 万字符，超时或取消时回收。转换结果不缓存，分页可能跨段落或表格。Excel 按工作表顺序提取，依赖已保存的公式缓存，不执行宏、重算公式或识别图片文字。
-- PNG、JPEG 和静态 WebP 随所属用户消息发送原图，不调用文件读取工具。`read_history` 恢复历史图片时，在本批工具结果之后补入尚未进入窗口的原图。附件限额见[读取本地资料](../guides/card-author.md#读取本地资料)。
+- PNG、JPEG 和静态 WebP 随所属用户消息发送去除附带信息的图片副本，不调用文件读取工具。`read_history` 恢复历史图片时，在本批工具结果之后补入尚未进入窗口的图片。附件限额见[读取本地资料](../guides/card-author.md#读取本地资料)。
 
 ## 路径与修改
 
@@ -107,7 +109,7 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 
 静态诊断会标出疑似重复状态栏、宏路径、缺少初值或更新规则、损坏的初始化标签、开场增量指令及正则字段问题。`[InitVar]` 与 `mvu_rules` 可同时使用。`adapted` 只说明已实现的静态检查没有发现问题。
 
-`test_draft` 在临时状态中使用内嵌或已缓存依赖，最长 30 秒，不请求模型。无正则时记录 `skipped`，有规则时记录 `observed` 和转换文本。实际渲染须用 `display_assertions` 验证。
+`test_draft` 在临时状态中使用内嵌或已缓存依赖，最长 30 秒，不请求模型。无正则时记录 `skipped`，有规则时记录 `observed` 和转换文本。完全相同的文本以 `{"same_as":"source"}` 或引用同一样例的其他通道表示。实际渲染须用 `display_assertions` 验证。
 
 每条断言的 `sample_index` 默认 0，范围 0 至 `len(samples)`。0 为所选开场，1 为 `samples[0]`。`selector` 必须只匹配一个 DOM 元素，其完整 `textContent` 去除首尾空白后应与 `text` 一致。提供 `after_text` 时还须给出相对 `stat_data` 的 `state_patch`。运行时先修改临时快照，再重建展示页面检查结果，草稿、故事和实际权限不变。
 
@@ -136,6 +138,6 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 | `GET /context`、`GET /tools` | 已提交的上下文状态及待续标志、当前工具目录 |
 | `POST /preview`、`POST /stats` | 只读预览、用量和缓存统计，不发起模型请求 |
 
-发送、预览和统计均接受 `target_refs` 和 `skill`。选择 `adapt` 或 `status-display` 时须指定角色卡，文字可留空。未补充要求的续接保留原任务目标和流程。发送与保存分别按 `operation_id` 去重。
+发送、预览和统计均接受 `target_refs`、`persona_access` 和 `skill`。选择 `adapt` 或 `status-display` 时须指定角色卡，文字可留空。未补充要求的续接保留原任务目标、权限和流程。发送与保存分别按 `operation_id` 去重。
 
 用 `GET /api/card-edit-runs/{id}` 查询任务。其下的 `GET /activity` 和 `GET /events` 分别提供活动分页与可重连 SSE，按 `after` 游标读取，每批最多 200 条。`POST /cancel` 停止任务。活动中的工具参数与结果摘要各最多 4,000 字符，不影响实际工具调用、模型收到的结果或已归档原文。旧 `/api/card-edits` 接口只适配单卡。

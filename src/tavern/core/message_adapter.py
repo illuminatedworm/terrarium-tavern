@@ -48,7 +48,6 @@ TYPES = {
             role="user",
             scopes=("story",),
         ),
-        MessageType("editor_environment", "对话时间与系统环境", scopes=("card_author",)),
         MessageType("tool_protocol", "剧情工具协议", scopes=("story",)),
         MessageType("context_policy", "上下文窗口机制", scopes=("story",)),
         MessageType("novel_status", "资料调查运行状态", configurable=True, scopes=("story",)),
@@ -91,7 +90,18 @@ TYPES = {
             )
         ],
         *[
-            MessageType("editor_" + name, label, "tavern_editor_" + name, True, True, scopes=("card_author",))
+            MessageType(
+                "editor_" + name,
+                label,
+                "tavern_editor_" + name,
+                True,
+                True,
+                role="user"
+                if name
+                in {"overview", "briefs", "handoff", "persona_attachments", "persona_changes", "files"}
+                else "system",
+                scopes=("card_author",),
+            )
             for name, label in (
                 ("overview", "草稿概览"),
                 ("briefs", "确认资料"),
@@ -101,6 +111,7 @@ TYPES = {
                 ("persona_changes", "待保存用户角色"),
                 ("adapt", "适配要求"),
                 ("pressure", "窗口压力"),
+                ("budget", "制卡额度与权限"),
                 ("final_ref", "已保存回复引用"),
             )
         ],
@@ -272,6 +283,7 @@ def default_rule(name, api, lane="story"):
         not definition.configurable
         or base in wrapped
         or base.startswith("card_")
+        or (base.startswith("editor_") and definition.role == "user")
         or api in ("anthropic", "gemini")
         and definition.role in ("system", "developer")
     )

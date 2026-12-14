@@ -24,7 +24,9 @@ def workspace_view(workspace, reader):
         item = {key: run[key] for key in ("id", "status", "error")}
         if pending and run["id"] == pending["run"]:
             item["request"] = {
-                key: run["request"][key] for key in ("target_refs", "skill") if key in run["request"]
+                key: run["request"][key]
+                for key in ("target_refs", "skill", "persona_access")
+                if key in run["request"]
             }
         runs.append(item)
     workspace["runs"] = runs

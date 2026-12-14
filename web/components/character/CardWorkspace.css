@@ -266,7 +266,22 @@
   gap: 4px;
 }
 .cw-reference-actions {
-  flex: none;
+  flex-wrap: wrap;
+  flex: 0 1 auto;
+}
+.cw-persona-access {
+  font-size: var(--fs-sm);
+  color: var(--text-secondary);
+  max-width: 100%;
+  min-height: var(--cw-context-height);
+  padding: 0 4px;
+}
+.cw-permission-note {
+  color: var(--warning);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+  max-height: 4.5em;
+  overflow: auto;
 }
 .cw-reference-list {
   min-width: 0;

@@ -7,7 +7,6 @@ import time
 from tavern.character.card_workflow import validate_document, validation_report
 from tavern.character.cards import card_view, diagnose
 from tavern.character.editor_cache import DEFAULT_FOLLOW
-from tavern.character.editor_environment import capture_environment
 from tavern.character.editor_worldbook import (
     NAME_LIMIT,
     is_worldbook,
@@ -144,25 +143,6 @@ class Conversations:
             (dump(payload), int(increment), time.time(), workspace["id"]),
         )
 
-    def environment_snapshot(self, db, workspace, timestamp=None):
-        if workspace.get("environment"):
-            return copy.deepcopy(workspace["environment"])
-        # Old conversations can recover their first request's time, but cannot
-        # reconstruct the OS used then. Never silently present today's OS as it.
-        first = db.execute(
-            """SELECT r.created FROM card_author_messages m
-            LEFT JOIN card_edit_runs r ON r.id=m.run
-            WHERE m.workspace=? AND m.role='user' ORDER BY m.seq LIMIT 1""",
-            (workspace["id"],),
-        ).fetchone()
-        snapshot = capture_environment(first[0] if first and first[0] is not None else timestamp)
-        if first:
-            snapshot["legacy"] = True
-            if first[0] is None:
-                snapshot["local_time"] = "未记录（首次请求日志已清理）"
-                snapshot["utc_offset"] = "未记录"
-        return snapshot
-
     def check(self, db, wid, revision, idle=True, *, metadata_only=False):
         workspace = self.load(db, wid, metadata_only=metadata_only)
         if workspace["revision"] != revision:
@@ -283,11 +263,18 @@ class Conversations:
                 "attachments": attachments.get(f"H{r['seq']}", []),
             }
             for r in db.execute(
-                f"""SELECT m.*, CASE WHEN m.role='user' THEN json_extract(r.request,'$.skill') END AS skill,
+                f"""WITH RECURSIVE live(id) AS (
+                    SELECT id FROM card_edit_runs WHERE workspace=? AND status IN ('queued','running','completed')
+                    UNION SELECT run FROM card_author_progress WHERE workspace=?
+                    UNION SELECT json_extract(a.request,'$.resume_run_id') FROM live l
+                    JOIN card_edit_runs a ON a.id=l.id WHERE a.workspace=? AND json_extract(a.request,'$.resume_run_id') IS NOT NULL
+                )
+                SELECT m.*, CASE WHEN m.role='user' THEN json_extract(r.request,'$.skill') END AS skill,
+                   CASE WHEN m.role='user' AND r.id IS NOT NULL AND r.id NOT IN (SELECT id FROM live) THEN 1 ELSE 0 END AS discarded,
                    CASE WHEN m.role='user' THEN json_extract(r.request,'$._target_labels') END AS target_labels
                    FROM card_author_messages m LEFT JOIN card_edit_runs r ON r.id=m.run
                    WHERE m.workspace=? {where} ORDER BY m.seq""",
-                (wid, ref, ref) if ref is not None else (wid,),
+                (wid, wid, wid, wid, ref, ref) if ref is not None else (wid, wid, wid, wid),
             )
         ]
 
@@ -336,6 +323,7 @@ class Conversations:
     def pending_drafts(db, wid):
         row = db.execute(
             """SELECT run,json_extract(payload,'$.working') AS working,
+            json_extract(payload,'$.persona_changes') AS personas,
             coalesce(json_extract(payload,'$.calls'),0) AS calls FROM card_author_progress WHERE workspace=?""",
             (wid,),
         ).fetchone()
@@ -347,6 +335,14 @@ class Conversations:
             "cards": working["cards"],
             "state": working["state"],
             "calls": row["calls"],
+            "pending_personas": [
+                {
+                    "ref": ref,
+                    "name": change["data"]["name"],
+                    "action": "create" if change["base_version"] == 0 else "update",
+                }
+                for ref, change in json.loads(row["personas"] or "{}").items()
+            ],
         }
 
     @staticmethod

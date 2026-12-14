@@ -10,8 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from tavern.character.editor_cache import follows_replies
-from tavern.character.editor_context import EditorContext
+from tavern.character.editor_context import EditorContext, cancel_pending_calls
 from tavern.character.editor_guides import SKILL_ENTRIES, target_labels
+from tavern.character.editor_personas import apply_persona_scope
 from tavern.character.editor_runtime_config import editor_runtime_config
 from tavern.character.editor_sandbox import test_card
 from tavern.character.editor_tools import EditorTools, tool_definitions
@@ -260,7 +261,8 @@ def register_conversation_routes(app, editor):
         cfg = editor_runtime_config(editor.store, wid, {})
         with editor.store.connection() as db:
             row = db.execute(
-                "SELECT json_extract(payload,'$.web_fallback') FROM card_author_progress WHERE workspace=?",
+                """SELECT json_extract(p.payload,'$.web_fallback'),json_extract(r.request,'$.persona_access')
+                FROM card_author_progress p JOIN card_edit_runs r ON r.id=p.run WHERE p.workspace=?""",
                 (wid,),
             ).fetchone()
         return WebSession(
@@ -268,7 +270,7 @@ def register_conversation_routes(app, editor):
             cfg,
             "card_author",
             failed=bool(row and row[0]),
-        ).definitions(tool_definitions())
+        ).definitions(tool_definitions(row[1] if row and row[1] else "off"))
 
     @app.get(base + "/{wid}/context")
     def context(wid: str):
@@ -296,7 +298,6 @@ def register_conversation_routes(app, editor):
         with editor.store.connection() as db:
             db.execute("BEGIN")
             workspace = editor.edits.load(db, wid)
-            environment = editor.edits.environment_snapshot(db, workspace)
             history = editor.edits.messages(wid, db, files=workspace.get("files", []))
             pending = db.execute(
                 "SELECT run,payload FROM card_author_progress WHERE workspace=?", (wid,)
@@ -318,7 +319,6 @@ def register_conversation_routes(app, editor):
             wid=wid,
             rid="preview",
             legacy=False,
-            environment=environment,
             cache_follow=workspace["cache_follow"],
             files=workspace.get("files", []),
             working=working,
@@ -337,15 +337,18 @@ def register_conversation_routes(app, editor):
             owner.cfg,
             "card_author",
             failed=bool(progress and progress.get("web_fallback")),
-        ).definitions(tool_definitions())
-        owner.context = EditorContext(saved, owner, history=history)
-        owner.tools = EditorTools(owner)
+        ).definitions(tool_definitions(request.get("persona_access", "off")))
         if payload.text.strip() or payload.skill:
+            sequence = history[-1]["seq"] + 1 if history else 1
+            owner.current_refs.append(f"H{sequence}")
+            apply_persona_scope(owner, steering=bool(progress))
+            if progress:
+                cancel_pending_calls(owner, saved)
             labels = target_labels(editor.edits, working["cards"], payload.target_refs, payload.skill)
             text = payload.text if payload.text.strip() else SKILL_ENTRIES[payload.skill][0]
-            sequence = history[-1]["seq"] + 1 if history else 1
-            owner.context.add_history(
+            history.append(
                 {
+                    "seq": sequence,
                     "role": "user",
                     "ref": f"H{sequence}",
                     "content": text,
@@ -354,6 +357,8 @@ def register_conversation_routes(app, editor):
                     "attachments": [f for f in workspace.get("files", []) if not f.get("message_ref")],
                 }
             )
+        owner.context = EditorContext(saved, owner, history=history)
+        owner.tools = EditorTools(owner)
         return owner
 
     @app.post(base + "/{wid}/stats")
@@ -402,11 +407,7 @@ def register_conversation_routes(app, editor):
             }
             for message in adapt_messages(messages, owner.cfg)[0]
         ]
-        tools = (
-            [d for d in owner.definitions if d.get("function", {}).get("name") == "new_context"]
-            if owner.context.must_rollover
-            else owner.definitions
-        )
+        tools = owner.context.request_tools()
         return {
             "messages": messages,
             "adapter_revision": adapter_snapshot(owner.cfg)["revision"],
@@ -415,5 +416,5 @@ def register_conversation_routes(app, editor):
             "context_limit": owner.cfg.context_tokens,
             "preview_only": True,
             **owner.context.image_stats(),
-            "note": "只读预览；图片仅展示附件引用、格式与尺寸，实际请求发送原图。尚未执行模型和工具，不包含后续工具读取结果。未保存的环境快照仅供预览，首次发送时才固定。",
+            "note": "只读预览；图片仅展示引用、格式和尺寸，发送副本移除附带的卡片数据和图片元数据。预览不执行工具。",
         }

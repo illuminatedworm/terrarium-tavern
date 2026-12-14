@@ -404,7 +404,7 @@ async def test_editor_rebuilds_stale_context(tmp_path, monkeypatch, change):
             assert "last_call_notice" not in json.dumps(editor.wire(editor.requests[-1]))
             assert "本轮最后一次调用" not in json.dumps(editor.wire(editor.requests[-1]), ensure_ascii=False)
             saved = editor.service.edits.context(editor.workspace["id"])
-            assert saved["version"] == 5 and "last_call_notice" not in str(saved["messages"])
+            assert saved["version"] == 6 and "last_call_notice" not in str(saved["messages"])
     finally:
         await editor.service.close()
 
@@ -475,8 +475,7 @@ def test_editor_rollover_uses_observed_input_and_preserves_reasoning():
     cfg._context_meter = SimpleNamespace(usage=lambda *_: usage)
     owner = SimpleNamespace(
         cfg=cfg,
-        definitions=[],
-        environment=None,
+        definitions=[{"function": {"name": "new_context"}}, {"function": {"name": "read_skill"}}],
         cache_follow=DEFAULT_FOLLOW,
         edits=SimpleNamespace(messages=lambda wid: []),
         tools=SimpleNamespace(overview=lambda: {"cards": []}),
@@ -504,6 +503,7 @@ def test_editor_rollover_uses_observed_input_and_preserves_reasoning():
     usage.update(tokens=12000, coverage="exact")
     messages = context.prepare()
     assert context.must_rollover
+    assert context.request_tools() == [{"function": {"name": "new_context"}}]
     assert messages[1]["reasoning_content"] == reasoning * 5
 
 

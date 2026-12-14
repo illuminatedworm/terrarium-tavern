@@ -310,6 +310,7 @@ class CardAuthorModelOptions(BaseModel):
     reasoning_effort: ReasoningEffort | None = None
     target_refs: list[str] = Field(default_factory=list)
     skill: Literal["adapt", "status-display"] | None = None
+    persona_access: Literal["off", "read", "create", "update", "write"] = "off"
 
     @field_validator("model")
     @classmethod

@@ -109,6 +109,7 @@ watch(
         @focusout="focusLeft"
       >
         <div class="scope-heading"><strong>本轮目标</strong><span>可多选</span></div>
+        <p class="scope-help">勾选后只能修改选中的已有草稿。未勾选时按本轮要求判断。</p>
         <label v-for="card in cards" :key="card.ref" class="scope-option">
           <input
             v-model="selection"
@@ -254,6 +255,11 @@ watch(
   gap: 8px;
   margin: 0;
   padding: 6px 9px;
+}
+.scope-help {
+  margin: 0 9px 6px;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
 }
 .scope-heading {
   margin-bottom: 3px;

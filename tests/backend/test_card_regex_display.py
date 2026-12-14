@@ -71,7 +71,7 @@ async def test_published_recipe_is_available_written_and_tested_through_editor_t
         for check in observed["checks"]:
             if check["check"] == "regex":
                 for channel in ("input_model", "output_model", "input_display"):
-                    assert check["observed"][channel] == check["source"]
+                    assert check["observed"][channel] == {"same_as": "source"}
                 assert check["observed"]["output_display"].startswith(check["source"])
         draft = editor.edits.conversation(workspace["id"])["cards"][0]["document"]
         assert draft["extensions"]["regex_scripts"] == [rule]

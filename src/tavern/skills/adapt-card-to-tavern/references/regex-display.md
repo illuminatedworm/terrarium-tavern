@@ -1,6 +1,6 @@
 # 正则挂载 HTML / MVU 前端
 
-制作、保留或迁移状态前端时按本契约实现，项目已有接口无需用户另行提供。用户把变量更新称为 patch note 时，指的是 `patch_state` 的状态更新；正则不解析工具日志，剧情正文只承载叙事内容。
+制作、保留或迁移状态前端时按本契约实现，项目已有接口无需用户另行提供。正则不解析工具日志，剧情正文只承载叙事内容。
 
 ## 运行链路
 
@@ -17,7 +17,7 @@
 2. 用 `patch_draft` 写入 `extensions.regex_scripts`。数组已存在时用 `/-` 追加，缺数组时添加数组，缺 `extensions` 时先创建父对象。这些新增操作可直接提交。修改已有规则时用已完整读取的具体路径。
 3. 原卡用于隐藏开场或历史数据块的规则保留，可以放在展示挂载规则之前。展示规则可能有多条（不同面板、开场与后续回复、深度条件），新增规则不替换已有规则，逐条核对命中与顺序。
 
-以下是最小可运行规则，演示读取有来源的 Money 初值。实际制作要保留原卡的样式、布局和所有已映射字段：
+以下是最小可运行规则，演示读取有来源的 Money 初值。实际制作要保留原卡的样式、布局、显示条件和所有已映射字段：
 
 ```json
 {
@@ -40,7 +40,7 @@
 - `findRegex` 是 JavaScript 正则，可写成 `/pattern/flags` 或裸 pattern（裸式默认 g）。
 - `replaceString` 是 JavaScript `String.replace` 的替换串，支持 `$&`、`$1`；字面 `$` 写成 `$$`，避免 HTML/JavaScript 中的 `$` 被当作替换标记。
 - JSON 中的反斜线、换行和引号按 JSON 转义。
-- 通道取值见 `runtime-guide.md` 的“正则与通道”；展示规则用 `markdownOnly: true, promptOnly: false`。
+- 通道取值见 `runtime-guide.md` 的“通道”；展示规则用 `markdownOnly: true, promptOnly: false`。
 
 ## 前端写法
 
@@ -57,7 +57,7 @@
 ## 验证闭环
 
 1. 按具体路径回读新增和改动的规则，运行 `validate_draft`，修复字段别名、类型和通道提示。
-2. 对每个开场运行 `test_draft`，带一段纯叙事 `samples`：确认展示规则不影响模型和用户通道，原有隐藏规则继续剥离数据，`output_display` 包含前端。有隐藏规则时，`output_model` 与原始开场不同是正常的。无正则时结果为 skipped，只有转换结果时为 observed，二者都不代表前端已通过。
+2. 对每个受影响的开场运行 `test_draft`，带一段纯叙事 `samples`：确认展示规则不影响模型和用户通道，原有隐藏规则继续剥离数据，`output_display` 包含前端。有隐藏规则时，`output_model` 与原始开场不同是正常的。无正则时结果为 skipped，只有转换结果时为 observed。`same_as` 表示与同一样例里的指定通道或 source 原文完全一致。这两种状态都不代表前端已通过。
 3. 提供 `display_assertions` 验证真实 DOM，再提供 `state_patch` 与 `after_text` 验证更新后重新绘制。`sample_index=0` 是所选开场，1..N 是 samples。示例假设初值 Money=0：
 
 ```json

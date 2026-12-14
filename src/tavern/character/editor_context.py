@@ -7,16 +7,55 @@ from tavern.character.editor_attachments import message_content
 from tavern.character.editor_cache import FINAL_REF_PREFIX, follows_replies, reply_breakpoint
 from tavern.character.editor_documents import DocumentDirectory
 from tavern.character.editor_draft_state import draft_changes, draft_versions
-from tavern.character.editor_environment import environment_message
 from tavern.character.editor_guides import SKILL_ENTRIES, guide_text, scoped_text
 from tavern.character.editor_images import IMAGE_REFS, image_refs, image_stats
+from tavern.character.editor_personas import ACCESS_NAMES
 from tavern.character.editor_reads import reconcile
-from tavern.core.cache_policy import fingerprint, shares_editor_cloud_prefix
+from tavern.core.cache_policy import fingerprint
 from tavern.core.context_usage import context_usage, pressure_tokens
 from tavern.core.message_adapter import adapt_messages, runtime_messages
 from tavern.core.model_view import HANDLE, ModelView
 from tavern.scripting.native_response import portable
 from tavern.scripting.request_context import response_origin
+
+
+def cancel_pending_calls(owner, saved: dict) -> None:
+    """Close unexecuted calls before appending a supplement, in preview and on send."""
+    pending = owner.pending_calls
+    if not pending:
+        return
+    returned = {r["tool_call_id"] for r in pending.get("results", [])}
+    for call in pending["assistant"].get("tool_calls", []):
+        if call["id"] in returned:
+            continue
+        result = {
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "_tool_error": True,
+            "content": json.dumps(
+                {"cancelled": True, "message": "用户补充了新要求，此调用尚未执行，请重新判断"},
+                ensure_ascii=False,
+            ),
+        }
+        saved["messages"].append(result)
+        owner.trace.append(result)
+    owner.pending_calls = None
+
+
+def trace_start(trace: list[dict]) -> int:
+    # Call IDs are scoped to a batch. A later attempt may reuse them.
+    start, rollover = 0, None
+    for i, message in enumerate(trace):
+        if message["role"] == "assistant":
+            calls = message.get("tool_calls") or []
+            rollover = (
+                calls[0]["id"] if len(calls) == 1 and calls[0]["function"]["name"] == "new_context" else None
+            )
+        elif rollover and message.get("tool_call_id") == rollover:
+            if not message.get("_tool_error"):
+                start = i + 1
+            rollover = None
+    return start
 
 
 def signature(working):
@@ -34,8 +73,7 @@ class EditorContext:
             [
                 self.owner.cfg.card_author_config.system_prompt,
                 self.owner.definitions,
-                self.owner.environment,
-                "message-attachments-v1",
+                "editor-materials-v2",
             ]
         )
 
@@ -51,14 +89,12 @@ class EditorContext:
         }
 
     def header(self):
-        messages = [self.system_message()]
-        if self.owner.environment:
-            messages.append(
-                environment_message(
-                    self.owner.environment, header=not shares_editor_cloud_prefix(self.owner.cfg)
-                )
-            )
-        return messages
+        return [self.system_message()]
+
+    def request_tools(self) -> list[dict]:
+        if self.must_rollover:
+            return [d for d in self.owner.definitions if d.get("function", {}).get("name") == "new_context"]
+        return self.owner.definitions
 
     def __init__(self, saved, owner, *, history=None):
         self.owner = owner
@@ -75,7 +111,7 @@ class EditorContext:
         }
         seen = dict.fromkeys(saved.get("seen", ())) if saved else {}
         self.reason = None
-        if not saved or saved.get("version") != 5:
+        if not saved or saved.get("version") != 6:
             self.reason = "initial_context" if not saved else "context_version_changed"
         elif saved["origin"] != self.origin:
             self.reason = "provider_or_model_changed"
@@ -91,7 +127,7 @@ class EditorContext:
         if (
             self.reason
             and saved
-            and saved.get("version") in (2, 3, 4, 5)
+            and saved.get("version") in (2, 3, 4, 5, 6)
             and self.reason != "literal_handle_collision"
         ):
             self.view.forward = copy.deepcopy(saved["view"]["forward"])
@@ -138,21 +174,7 @@ class EditorContext:
             # successful rollover) portable on model/policy rebuild, so a
             # continue with another provider does not redo completed work.
             # Completed old exchanges remain available through read_history.
-            rollovers = {
-                call["id"]
-                for m in owner.trace
-                for call in m.get("tool_calls", [])
-                if call["function"]["name"] == "new_context"
-            }
-            start = max(
-                (
-                    i + 1
-                    for i, m in enumerate(owner.trace)
-                    if m.get("tool_call_id") in rollovers and not m.get("_tool_error")
-                ),
-                default=0,
-            )
-            for message in owner.trace[start:]:
+            for message in owner.trace[trace_start(owner.trace) :]:
                 self.messages.append(
                     portable(message) if message["role"] == "assistant" else copy.deepcopy(message)
                 )
@@ -179,6 +201,11 @@ class EditorContext:
         self.must_rollover = False
 
     def add_history(self, message):
+        if message.get("discarded"):
+            # Keep the authored text available via read_history, not as a live
+            # instruction (or an implicit request to resend discarded images).
+            self.seen[message["ref"]] = None
+            return
         content = scoped_text(message["content"], message.get("target_labels", []), message.get("skill"))
         self.add_message(message["role"], f"[{message['ref']}]\n{content}", message.get("attachments", []))
         self.seen[message["ref"]] = None
@@ -197,16 +224,6 @@ class EditorContext:
         refs = image_refs(files)
         if refs:
             message[IMAGE_REFS] = refs
-        if role == "user" and len(self.messages) == 2:
-            environment = self.messages[1]
-            if (
-                environment.get("message_type") == "editor_environment"
-                and environment["runtime_phase"] == "body"
-            ):
-                # End the initial developer group before the conversation's
-                # timestamp, so OpenAI can implicitly reuse the shared rules.
-                self.messages.insert(1, message)
-                return
         self.messages.append(message)
 
     def recall_images(self, ref):
@@ -258,30 +275,41 @@ class EditorContext:
 
     def prepare(self):
         owner = self.owner
-        overview = owner.tools.overview()
         cards = owner.working["cards"]
         versions = self.versions(cards)
+        # Keep full field metadata behind the explicit overview tool. Changes
+        # only carry refreshed summary fields and pointers requiring attention.
+        overview = {"cards": [owner.tools.card_summary(c) for c in cards]}
         value = {"overview": overview, "documents": versions}
         previous = self.frames.get("overview")
         if previous != value:
-            reconcile(owner.reads, owner.working["cards"])
-            content = copy.deepcopy(overview)
+            reconcile(owner.reads, cards)
+            content = overview
             if previous is not None:
                 changes = draft_changes(previous.get("documents"), versions)
-                prior_rows = {c["ref"]: c for c in previous.get("overview", {}).get("cards", [])}
-                edited = {row["card_ref"] for row in changes["updated"]}
-                content = {
-                    "cards": [
-                        c for c in overview["cards"] if c["ref"] in edited or c != prior_rows.get(c["ref"])
-                    ],
-                    "changes": changes,
-                    "active_refs": list(versions),
-                }
+                prior = {c["ref"]: c for c in previous.get("overview", {}).get("cards", [])}
+                rows = []
+                for row in overview["cards"]:
+                    ref = row["ref"]
+                    old = prior.get(ref)
+                    if old is None:
+                        rows.append(row)
+                    elif row != old:
+                        rows.append(
+                            {
+                                "ref": ref,
+                                **{
+                                    k: row.get(k)
+                                    for k in sorted(row.keys() | old.keys())
+                                    if row.get(k) != old.get(k)
+                                },
+                            }
+                        )
+                content = {"cards": rows, "changes": changes, "active_refs": list(versions)}
             self.update(
                 "overview",
                 value,
-                "当前草稿概览（首次列出全部卡片，后续只追加变化的卡；active_refs 为当前引用。removed 已移除，updated 可能需要重读。"
-                "目录与摘录只供定位；用 list_documents、search_documents 找文档，read_documents 读取原文）：",
+                "当前草稿概览（资料仅供定位，变更以最新记录为准）：",
                 content=content,
             )
         # UI selection grants use of this exact snapshot, not write permission
@@ -295,18 +323,28 @@ class EditorContext:
                 "重新引用后需重读；空列表表示无引用；引用不授权修改用户角色库）：",
                 content=[{"persona_ref": ref, "name": item["name"]} for ref, item in personas.items()],
             )
-        self.update(
-            "briefs",
-            [{"card_ref": c["ref"], "text": c["brief"]} for c in owner.working["cards"] if c.get("brief")],
-            "已确认的创作资料原文：",
-        )
-        self.update("handoff", owner.working["state"].get("handoff", ""), "当前交接笔记（空值表示已清空）：")
+        briefs = [{"card_ref": c["ref"], "text": c["brief"]} for c in cards if c.get("brief")]
+        if briefs or "briefs" in self.frames:
+            before = {v["card_ref"]: v["text"] for v in self.frames.get("briefs", [])}
+            self.update(
+                "briefs",
+                briefs,
+                "已确认方案（历史资料，新要求优先）：",
+                content=[v for v in briefs if v["text"] != before.get(v["card_ref"])],
+            )
+        note = owner.working["state"].get("handoff", "")
+        if note or "handoff" in self.frames:
+            self.update("handoff", note, "此前的工作笔记（仅供参考，以用户原文和当前草稿为准）：")
         changes = getattr(owner, "persona_changes", {})
-        if changes or "persona_changes" in self.frames:
+        if (
+            changes
+            or self.frames.get("persona_changes")
+            or (len(owner.current_refs) > 1 and "persona_changes" not in self.frames)
+        ):
             self.update(
                 "persona_changes",
-                [{"persona_ref": ref, **change["data"]} for ref, change in changes.items()],
-                "本任务待保存的用户角色（正常完成时保存；新要求撤销操作时用 update_persona(revert=true)）：",
+                [{"persona_ref": ref, "name": change["data"]["name"]} for ref, change in changes.items()],
+                "待存用户角色以此为准（补充要求已撤销权限外的待存项，空列表表示无待存修改）：",
             )
         skill = owner.request.get("skill")
         if skill:
@@ -320,8 +358,23 @@ class EditorContext:
             )
         elif owner.request.get("adapt"):
             self.update("adapt", True, "本轮用户要求适配工作流：先读取 SKILL.md，按其中的顺序读取后续资料。")
-        else:
-            self.update("adapt", False, "本轮无额外适配要求：")
+        elif self.frames.get("adapt"):
+            self.update("adapt", False, "此前点选的流程已结束。", content="")
+        cfg = owner.cfg.card_author_config
+        maximum = 12 if getattr(owner, "legacy", False) else cfg.max_steps
+        current = max(1, getattr(owner, "calls", 0))
+        remaining = maximum - current
+        latest = owner.current_refs[-1] if owner.current_refs else None
+        access = owner.request.get("persona_access", "off")
+        # Announce the grant once per input/window, then only at milestones.
+        # Keep the observation tied to its call number as history accumulates.
+        if latest and (current == 1 or "budget" not in self.frames or remaining in (20, 5, 2, 1, 0)):
+            self.update(
+                "budget",
+                [latest, current, maximum, cfg.handoff_tokens, access],
+                f"当前要求 {latest}。本次发送或继续的第 {current}/{maximum} 次请求，之后可用 {remaining} 次。交接笔记上限 {cfg.handoff_tokens} tokens。用户角色库权限为{ACCESS_NAMES[access]}。",
+                content="",
+            )
         measured = len(self.messages)
         self.last_usage = self.usage()
         tokens = pressure_tokens(self.last_usage)
@@ -364,7 +417,7 @@ class EditorContext:
         return context_usage(
             adapt_messages(runtime_messages(self.messages, "card_author"), self.owner.cfg)[0],
             self.owner.cfg,
-            self.owner.definitions,
+            self.request_tools(),
         )
 
     def rollover(self):
@@ -389,7 +442,7 @@ class EditorContext:
         # mutate it again. Copying the complete trace and read ledger first
         # would double the work for every tool checkpoint.
         return {
-            "version": 5,
+            "version": 6,
             "directory": self.directory.state,
             "origin": self.origin,
             "policy": self.policy,

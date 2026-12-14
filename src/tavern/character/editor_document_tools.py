@@ -63,7 +63,11 @@ class DocumentTools:
             "constants": {
                 "count": len(constants),
                 "body_chars": sum(len(n.text or "") for n in constants),
-                "sample": [n.listing(self.view.text) for n in constants[:5]],
+                # Untitled entries get an ordinal here. Only a deliberate
+                # directory lookup should include excerpts from their bodies.
+                "sample": [
+                    {"ref": n.ref, "title": preview(self.view.text(n.title), 60)} for n in constants[:5]
+                ],
             },
         }
         self.summaries[item["ref"]] = item["document"], summary
@@ -110,8 +114,18 @@ class DocumentTools:
                 for match in pattern.finditer(visible):
                     if args.offset <= total < args.offset + args.limit:
                         start, end = match.span(1)
+                        hit = {}
+                        if (
+                            node.branch == "entries"
+                            and path in {node.path + "/content", node.path + "/extensions/content"}
+                            and node.body
+                        ):
+                            actual = node.path + node.body
+                            if path != actual:
+                                hit["overridden_by"] = self.view.pointer(actual)
                         hits.append(
                             {
+                                **hit,
                                 "card_ref": ref,
                                 "ref": self.public_ref(node),
                                 "title": node.title,

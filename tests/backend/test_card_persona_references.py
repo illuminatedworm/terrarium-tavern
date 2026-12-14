@@ -53,7 +53,7 @@ async def test_persona_reference_enters_actual_messages_without_storage_metadata
         # the already-sent prefix or pretending historical input never existed.
         frames = [m for m in model.call_log[0] if "当前用户角色引用" in m.get("content", "")]
         assert description not in dump(frames)
-        assert frames[-1]["content"].endswith("[]")
+        assert "[]" in frames[-1]["content"] and frames[-1]["role"] == "user"
         assert "该用户角色未在本对话中引用，或引用已移除" in dump(model.call_log[1])
     finally:
         await editor.close()

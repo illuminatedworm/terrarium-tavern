@@ -6,9 +6,9 @@ import warnings
 from io import BytesIO
 from typing import TypedDict
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
-from tavern.character.cards import strip_card_png_data
+from tavern.character.cards import PNG, png_chunks, strip_card_png_data
 from tavern.character.editor_files import MAX_FILE_BYTES
 from tavern.core.tokens import IMAGE_REFS as IMAGE_REFS
 
@@ -75,6 +75,36 @@ def _attachment_bytes(store, wid: str, file: dict) -> bytes:
     return data
 
 
+def model_image(data: bytes, mime: str) -> bytes:
+    """Sanitize only the outbound copy. Keep orientation and original dimensions."""
+    if mime == "image/png" and b"eXIf" not in data:
+        # Drop named text chunks (including embedded cards), private chunks and
+        # trailing data without decoding or recompressing the pixel stream.
+        keep = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB"}
+        return PNG + b"".join(raw for kind, _, raw in png_chunks(data) if kind in keep)
+    with Image.open(BytesIO(data)) as image:
+        if (
+            mime == "image/jpeg"
+            and data.endswith(b"\xff\xd9")
+            and all(
+                key == "APP0" and value.startswith(b"JFIF\0") and len(value) == 14
+                for key, value in image.applist
+            )
+        ):
+            return data
+        image.load()
+        clean = ImageOps.exif_transpose(image)
+        if clean.mode == "P" and "transparency" in clean.info:
+            clean = clean.convert("RGBA")
+        clean.info.clear()
+        buffer = BytesIO()
+        options = {"image/jpeg": {"quality": 95}, "image/webp": {"lossless": True}}
+        clean.save(buffer, image.format, **options.get(mime, {}))
+        if buffer.tell() > MAX_FILE_BYTES:
+            raise ValueError("去除附带信息后的图片超过 32 MiB，请缩小后重新上传。")
+        return buffer.getvalue()
+
+
 def materialize_images(messages: list[dict], store, wid: str, files: list[dict]) -> list[dict]:
     """Hydrate a request copy only, scoped to the run's already-sent attachments."""
     attached = {item["ref"]: item for item in files if item.get("message_ref")}
@@ -95,7 +125,7 @@ def materialize_images(messages: list[dict], store, wid: str, files: list[dict])
                 if file is None or file["extension"] not in IMAGE_FORMATS:
                     raise ValueError(f"图片附件 {ref} 不存在或不属于当前已发送消息，请重新选择。")
                 if ref not in loaded:
-                    data = _attachment_bytes(store, wid, file)
+                    data = model_image(_attachment_bytes(store, wid, file), file["mime_type"])
                     loaded[ref] = (
                         "data:" + file["mime_type"] + ";base64," + base64.b64encode(data).decode("ascii")
                     )

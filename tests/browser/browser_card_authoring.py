@@ -64,11 +64,16 @@ async def main(scope_only=False):
                     composer = page.get_by_role("textbox", name="制卡要求", exact=True)
                     await expect(composer).to_be_visible()
                     await expect(page.get_by_role("button", name="内置技能", exact=True)).to_have_count(1)
+                    access = page.get_by_role("combobox", name="本轮用户角色库权限")
+                    await expect(access).to_have_value("off")
+                    await access.select_option("read")
                     await composer.fill("先给一个方案，不制作")
                     await page.get_by_role("button", name="发送", exact=True).click()
                     await expect(page.locator(".cw-message")).to_have_count(2)
                     wid = editor.edits.conversations()[0]["id"]
                     assert editor.edits.conversation(wid)["cards"] == []
+                    assert editor.edits.conversation(wid)["runs"][0]["request"]["persona_access"] == "read"
+                    await expect(access).to_have_value("off")
                     editor.provider_factory = lambda: ToolLLM(
                         [
                             (
@@ -137,6 +142,11 @@ async def main(scope_only=False):
                     await expect(composer).to_have_value("修改 C1 的描述")
                     await composer.press("ControlOrMeta+Shift+z")
                     await expect(composer).to_have_value("修改 C2 的描述")
+                    await page.get_by_role("button", name=re.compile("^选择本轮目标")).click()
+                    scope = page.get_by_role("dialog", name="选择本轮编辑目标")
+                    await scope.get_by_role("checkbox", name=re.compile("C1")).uncheck()
+                    await scope.get_by_role("checkbox", name=re.compile("C2")).check()
+                    await page.keyboard.press("Escape")
                     editor.provider_factory = lambda: ToolLLM(
                         [
                             ("read_field", {"card_ref": "C2", "path": "/description"}),
@@ -199,7 +209,9 @@ async def main(scope_only=False):
                         assert history["skill"] == "status-display"
                         assert "references/status-display.md 全文" in dump(model.call_log[0])
                         assert not errors, errors
-                        print("Card Author references, number insertion, targets and skills accepted in the browser.")
+                        print(
+                            "Card Author references, number insertion, targets and skills accepted in the browser."
+                        )
                         return
                     await page.get_by_role("button", name="移除流程 迁移正文状态栏").click()
                     await expect(page.locator(".cw-message")).to_have_count(6)

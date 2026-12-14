@@ -19,10 +19,17 @@ export interface EditorCard {
   can_undo?: boolean;
   validation?: { valid: boolean; errors: string[]; warnings: string[] };
 }
+export type PersonaAccess = 'off' | 'read' | 'create' | 'update' | 'write';
 export interface EditorRun {
   id: string;
   status: string;
-  request?: { text?: string; resume_run_id?: string; target_refs?: string[]; skill?: EditorSkillId | null };
+  request?: {
+    persona_access?: PersonaAccess;
+    text?: string;
+    resume_run_id?: string;
+    target_refs?: string[];
+    skill?: EditorSkillId | null;
+  };
   response?: string;
   error: string | null;
 }
@@ -57,7 +64,13 @@ export interface EditorConversation {
   state: { handoff?: string; window?: number; persona_attachments?: Record<string, EditorPersona> };
   messages: EditorMessage[];
   runs: EditorRun[];
-  pending: { run: string; cards: EditorCard[]; state: Record<string, any>; calls: number } | null;
+  pending: {
+    pending_personas?: { ref: string; name: string; action: 'create' | 'update' }[];
+    run: string;
+    cards: EditorCard[];
+    state: Record<string, any>;
+    calls: number;
+  } | null;
 }
 
 export interface EditorCacheFollow {

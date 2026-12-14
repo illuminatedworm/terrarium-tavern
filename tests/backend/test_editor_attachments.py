@@ -137,10 +137,19 @@ async def test_submit_atomicity_cancel_resume_and_legacy_migration(tmp_path):
     assert len(editor.edits.messages(wid)[0]["attachments"]) == 1
     # The first input and its attachment belong to the completed exchange even
     # though a different attempt owns the final reply and the archived trace.
-    followup = ToolLLM([("new_context", {"content": "继续核对附件"}), ("read_history", {"ref": "H1"})])
+    followup = ToolLLM(
+        [
+            ("new_context", {"content": "继续核对附件"}),
+            ("read_history", {"ref": "H1"}),
+            ("read_history", {"ref": "H1", "calls": [1]}),
+        ]
+    )
     assert (await run(editor, wid, followup, "核对前一轮读取的原文"))["status"] == "completed"
     assert any("[H1]\n读取附件" in row["content"] for row in followup.call_log[1] if row["role"] == "user")
     receipt = next(row for row in followup.call_log[2] if row["role"] == "tool")
+    assert json.loads(receipt["content"])["tools"] == [{"number": 1, "tool": "read_text_file"}]
+    assert "fixture" not in receipt["content"]
+    receipt = [row for row in followup.call_log[3] if row["role"] == "tool"][-1]
     assert "fixture" in json.loads(receipt["content"])["tool_exchanges"][0]["result"]
     # Reproduce the previous conversation-scoped representation for a read file.
     with editor.store.connection() as db:

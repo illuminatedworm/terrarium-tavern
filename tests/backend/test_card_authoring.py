@@ -20,13 +20,17 @@ from tavern.storage.store import SCHEMA_VERSION, Conflict, Store, dump, uid
 from tests.backend.test_card_author import ToolLLM, import_fixture
 
 
-async def run(editor, wid, provider, text="修改已引用卡片", resume=None):
+async def run(editor, wid, provider, text="修改已引用卡片", resume=None, **options):
     editor.provider_factory = lambda: provider
     workspace = editor.edits.conversation(wid)
     result = editor.submit(
         wid,
         CardAuthorRequest(
-            text=text, expected_revision=workspace["revision"], operation_id=uid(), resume_run_id=resume
+            text=text,
+            expected_revision=workspace["revision"],
+            operation_id=uid(),
+            resume_run_id=resume,
+            **options,
         ),
         legacy=False,
     )
@@ -222,12 +226,15 @@ async def test_reference_promotion_multi_card_and_invalid_target(tmp_path):
         [
             ("read_field", {"card_ref": "C1", "path": "/description"}),
             patch("C1", "只修改 A"),
+            ("read_field", {"card_ref": "C2", "path": "/description"}),
+            patch("C2", "误改参考卡"),
             patch("C99", "错误目标"),
         ]
     )
     try:
-        result = await run(editor, wid, provider)
+        result = await run(editor, wid, provider, target_refs=["C1"])
         assert result["status"] == "completed"
+        assert "只能修改本轮勾选" in dump(provider.call_log[-1])
         current = editor.edits.conversation(wid)
         assert current["cards"][0]["kind"] == "draft"
         assert current["cards"][0]["document"]["description"] == "只修改 A"

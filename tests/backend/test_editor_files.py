@@ -297,7 +297,19 @@ async def test_short_path_handles_restore_without_granting_draft_reads(tmp_path)
     path = tmp_path / "12345678-1234-1234-1234-123456789abc.txt"
     path.write_text("世界观资料", encoding="utf-8")
     view = ModelView(str(path))
-    owner = SimpleNamespace(context=SimpleNamespace(view=view), legacy=False, reads={})
+    owner = SimpleNamespace(
+        context=SimpleNamespace(view=view),
+        legacy=False,
+        reads={},
+        wid="w",
+        files=[],
+        current_refs=["H1"],
+        edits=SimpleNamespace(
+            messages=lambda *args, **kwargs: [{"role": "user", "content": f"读取“{path}”"}]
+        ),
+    )
+    with pytest.raises(ValueError, match="用户原文"):
+        await EditorTools(owner).execute("read_text_file", {"path": str(tmp_path / "other.txt")})
     result = await EditorTools(owner).execute("read_text_file", {"path": view.text(str(path))})
     assert result["text"] == "世界观资料"
     assert "12345678-1234" not in result["path"]
@@ -320,7 +332,8 @@ async def test_file_pages_reach_model_intact_with_errors_and_native_schema(tmp_p
                 editor.tool(2, "read_document", {"path": str(document), "limit": 30}),
                 editor.tool(3, "read_document", {"path": str(tmp_path / "missing.docx")}),
                 blocks(api, "读取完成"),
-            ]
+            ],
+            text=f"{path}\n{document}\n{tmp_path / 'missing.docx'}",
         )
         body = json.loads(editor.requests[1].content)
         wire = editor.wire(editor.requests[1])
@@ -392,7 +405,9 @@ async def test_resume_uses_saved_page_without_rereading_changed_file(tmp_path):
                 yield chunk
 
     try:
-        failed = await run(editor, workspace["id"], Failure([("read_text_file", {"path": str(path)})]))
+        failed = await run(
+            editor, workspace["id"], Failure([("read_text_file", {"path": str(path)})]), text=str(path)
+        )
         assert failed["status"] == "error"
         path.write_text("源文件已改变", encoding="utf-8")
         await editor.close()

@@ -11,6 +11,7 @@ import {
   type EditorCacheFollow,
   type EditorConversation,
   type EditorPersona,
+  type PersonaAccess,
 } from '../../lib/cardAuthor';
 import type { CardReferenceOption } from '../../lib/cardReferences';
 import type { ConversationModelSelection, ModelProfile, Provider } from '../../lib/settingsDocument';
@@ -66,6 +67,7 @@ const input = ref(sessionStorage.getItem(`tavern-editor-input-${props.conversati
 const scopeKey = `tavern-editor-scope-${props.conversationId}`;
 const savedScope = JSON.parse(sessionStorage.getItem(scopeKey) || '{}');
 const targetRefs = ref<string[]>(savedScope.targets || []);
+const personaAccess = ref<PersonaAccess>('off');
 const chosenSkill = ref<EditorSkillId | null>(savedScope.skill || null);
 const scopeCards = computed(() => workspace.value?.pending?.cards || workspace.value?.cards || []);
 const taskTargets = computed(() => scopeCards.value.filter((c) => targetRefs.value.includes(c.ref)));
@@ -73,6 +75,16 @@ const continuingRequest = computed(() =>
   !input.value.trim() && !chosenSkill.value && workspace.value?.pending
     ? workspace.value.runs.find((r) => r.id === workspace.value?.pending?.run)?.request
     : undefined,
+);
+const activeRequest = computed(() => active.value?.request ?? continuingRequest.value);
+const shownAccess = computed({
+  get: () => (activeRequest.value ? (activeRequest.value.persona_access ?? 'off') : personaAccess.value),
+  set: (value) => (personaAccess.value = value),
+});
+const droppedPersonas = computed(() =>
+  (workspace.value?.pending?.pending_personas ?? [])
+    .filter((p) => shownAccess.value !== 'write' && shownAccess.value !== p.action)
+    .map((p) => p.name),
 );
 const skillTitle = (id?: string | null) => editorSkillPresets.find((s) => s.id === id)?.title;
 const quickEffort = ref(localStorage.getItem(`tavern-editor-effort-${props.conversationId}`) || 'inherit');
@@ -222,7 +234,9 @@ watch(
   { flush: 'sync' },
 );
 watch(quickEffort, (value) => localStorage.setItem(`tavern-editor-effort-${props.conversationId}`, value));
-watch([input, quickEffort, targetRefs, chosenSkill, () => props.modelProfile], () => scheduleStats());
+watch([input, quickEffort, targetRefs, chosenSkill, personaAccess, () => props.modelProfile], () =>
+  scheduleStats(),
+);
 watch([targetRefs, chosenSkill], () =>
   sessionStorage.setItem(scopeKey, JSON.stringify({ targets: targetRefs.value, skill: chosenSkill.value })),
 );
@@ -281,6 +295,7 @@ function modelOptions() {
     reasoning_effort: quickEffort.value === 'inherit' ? null : quickEffort.value,
     target_refs: targetRefs.value,
     skill: chosenSkill.value,
+    persona_access: personaAccess.value,
   };
 }
 function scheduleStats() {
@@ -414,6 +429,7 @@ async function send(resume = false) {
     });
     if (!alive) return;
     input.value = '';
+    personaAccess.value = 'off';
     chosenSkill.value = null;
     for (const file of workspace.value!.files || []) {
       if (run.request._file_refs?.includes(file.ref)) file.message_ref = run.request._input_ref;
@@ -835,6 +851,19 @@ onBeforeUnmount(() => {
                     :uploading="uploadingFiles"
                     @choose="addFileReferences"
                   />
+                  <select
+                    v-model="shownAccess"
+                    class="cw-persona-access"
+                    aria-label="本轮用户角色库权限"
+                    title="仅控制实时用户角色库。已引用的快照可直接查阅。"
+                    :disabled="busy || !!active || !!continuingRequest"
+                  >
+                    <option value="off">角色库关闭</option>
+                    <option value="read">角色库只读</option>
+                    <option value="create">仅新增角色</option>
+                    <option value="update">查阅与修改</option>
+                    <option value="write">查阅、增改</option>
+                  </select>
                 </div>
                 <div
                   v-if="
@@ -885,6 +914,22 @@ onBeforeUnmount(() => {
                 @update:model-value="targetRefs = $event"
                 @remove-skill="clearSkill"
               />
+            </div>
+            <div
+              v-if="
+                !active &&
+                ((!continuingRequest && droppedPersonas.length) ||
+                  ['create', 'update', 'write'].includes(shownAccess))
+              "
+              class="cw-permission-note"
+              role="status"
+            >
+              <span v-if="!continuingRequest && droppedPersonas.length"
+                >按当前权限补充要求，将撤销待存的用户角色修改（{{ droppedPersonas.join('、') }}）。</span
+              >
+              <span v-if="['create', 'update', 'write'].includes(shownAccess)"
+                >本轮获准的用户角色变更在任务成功时直接写入角色库。</span
+              >
             </div>
             <textarea
               ref="composer"

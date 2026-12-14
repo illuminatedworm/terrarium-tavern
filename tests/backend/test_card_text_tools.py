@@ -77,6 +77,12 @@ async def test_worldbook_append_edit_copy_and_cross_card_move_preserve_identity(
     assert tools.owner.working == before
     copied = await tools.execute("transfer_document", {**args, "action": "copy"})
     assert len(dest["document"]["character_book"]["entries"]) == 2
+    with pytest.raises(ValueError, match="完整读取"):
+        await tools.execute(
+            "transfer_document",
+            {**args, "card_ref": "C2", "ref": copied["ref"], "destination_card_ref": "C1", "action": "move"},
+        )
+    await tools.execute("read_documents", {"card_ref": "C2", "refs": [copied["ref"]], "part": "raw"})
     await tools.execute(
         "transfer_document",
         {
@@ -201,8 +207,14 @@ async def test_removing_read_array_element_does_not_authorize_unseen_successor()
 
 async def test_previews_and_historical_versions_do_not_grant_current_read_evidence():
     tools, item = tools_for()
+    item["document"]["creator_notes"] = "https://example.invalid/private?token=private-query"
+    item["document"]["character_book"]["entries"][0]["extensions"] = {"content": "实际生效"}
     tools.owner.base = copy.deepcopy(tools.owner.working)
     item["base_document"] = copy.deepcopy(item["document"])
+    report = await tools.execute("validate_draft", {"card_ref": "C1"})
+    assert "private-query" not in str(report) and report["compatibility"]["url_count"] == 1
+    hits = await tools.execute("search_documents", {"query": "普通世界设定"})
+    assert hits["matches"][0]["overridden_by"] == "/character_book/entries/0/extensions/content"
     await tools.execute("overview", {"card_ref": "C1"})
     await tools.execute("search_entries", {"card_ref": "C1", "query": "人物"})
     for version in ("saved", "round_start"):
@@ -379,3 +391,31 @@ async def test_failed_atomic_patch_preserves_document_and_read_versions():
         )
     assert item["document"] == before and tools.owner.reads == reads
     assert known(reads, "C1", item["document"], "/description")
+
+
+async def test_history_after_rollover_can_select_current_results_without_recursive_replay():
+    tools, _ = tools_for()
+    owner = tools.owner
+    owner.current_refs = ["H1"]
+    owner.wid = "workspace"
+    owner.files = []
+    owner.edits.messages = lambda *a, **k: [{"ref": "H1", "role": "user", "content": "核对本轮"}]
+
+    def pair(name, args, result):
+        return [
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "reused", "function": {"name": name, "arguments": dump(args)}}],
+            },
+            {"role": "tool", "tool_call_id": "reused", "content": dump(result)},
+        ]
+
+    owner.trace = pair("read_field", {"card_ref": "C1"}, {"text": "完整原文尾部"})
+    owner.trace.extend(pair("new_context", {"content": "继续"}, {"accepted": True}))
+    first = await tools.execute("read_history", {"ref": "H1", "calls": [1]})
+    assert "完整原文尾部" in first["tool_exchanges"][0]["result"]
+    owner.trace.extend(pair("read_history", {"ref": "H1", "calls": [1]}, first))
+    nested = await tools.execute("read_history", {"ref": "H1", "calls": [3]})
+    assert "完整原文尾部" not in dump(nested)
+    assert nested["tool_exchanges"][0]["history_ref"] == "H1"
+    assert not owner.reads

@@ -86,7 +86,9 @@ const cacheHints: CacheHints = ({ officialApi, retention, implicit }) => {
     <WebModeSettings :value="value.web" :services="services" @services="$emit('services')" />
     <fieldset>
       <legend>制卡 agent 系统提示词</legend>
-      <p class="muted">保存后从下一次发送或继续生效，工具权限与草稿审核仍由程序控制。</p>
+      <p class="muted">
+        保存后从下一次发送或继续生效，用户角色库权限按本轮选择，角色卡和世界书仍需审阅后保存。
+      </p>
       <slot />
     </fieldset>
   </div>

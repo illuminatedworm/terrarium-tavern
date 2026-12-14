@@ -113,7 +113,18 @@ async def test_preview_stats_and_upload_size_are_truthful(tmp_path, monkeypatch)
             item = next(m for m in body["messages"] if m.get("attachments"))
             assert item["attachments"][0]["width"] == 24
             assert encoded not in preview.text and str(tmp_path) not in preview.text
-            assert "实际请求发送原图" in body["note"]
+            assert "移除附带的卡片数据" in body["note"]
+            from PIL.PngImagePlugin import PngInfo
+
+            from tavern.character.editor_images import model_image
+
+            extra = PngInfo()
+            extra.add_text("chara", "private-card")
+            extra.add_text("Comment", "private-comment")
+            source = BytesIO()
+            with Image.open(BytesIO(data)) as png:
+                png.save(source, "PNG", pnginfo=extra)
+            assert model_image(source.getvalue(), "image/png") == data
             stats = (await client.post(base + "/stats", json={"text": "参考图片"})).json()
             assert stats["image_count"] == 1
             # Only a real user message binds pending files; previews stay read-only.

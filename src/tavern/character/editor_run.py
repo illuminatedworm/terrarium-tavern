@@ -6,9 +6,10 @@ import json
 import time
 
 from tavern.character.card_workflow import diagnostics, validate_document
-from tavern.character.editor_context import EditorContext
+from tavern.character.editor_context import EditorContext, cancel_pending_calls
 from tavern.character.editor_images import materialize_images, portrait_digest
-from tavern.character.editor_tools import EditorTools, tool_definitions
+from tavern.character.editor_personas import apply_persona_scope
+from tavern.character.editor_tools import WRITE_TOOLS, EditorTools, tool_definitions
 from tavern.character.editor_worldbook import is_worldbook, validate_worldbook_document
 from tavern.core.json_values import same_json
 from tavern.core.message_adapter import provider_messages
@@ -23,25 +24,10 @@ class PendingWrite(ValueError):
     """A native final response included a rejected write; only the user can resume."""
 
 
-WRITE_TOOLS = {
-    "create_draft",
-    "patch_draft",
-    "set_text_field",
-    "edit_document_text",
-    "transfer_document",
-    "set_opening",
-    "set_portrait",
-    "revert_draft",
-    "create_persona",
-    "update_persona",
-}
-
-
 class EditorRun:
     def __init__(self, service, rid, workspace, cfg, request, progress):
         self.service, self.store, self.edits, self.rid = service, service.store, service.edits, rid
         self.wid, self.request, self.cfg = workspace["id"], request, cfg
-        self.environment = workspace.get("environment")
         self.cache_follow = workspace["cache_follow"]
         self.files = [f for f in workspace.get("files", []) if f.get("message_ref")]
         self.working = (
@@ -57,6 +43,7 @@ class EditorRun:
         self.reads = {}  # Restored with the visible context, not the run boundary.
         self.persona_reads = progress.get("persona_reads", {}) if progress else {}
         self.persona_changes = progress.get("persona_changes", {}) if progress else {}
+        apply_persona_scope(self, steering=bool(progress and self.request.get("text", "").strip()))
         self.trace = progress.get("trace", []) if progress else []
         self.pending_calls = progress.get("pending_calls") if progress else None
         saved = progress["context"] if progress else self.edits.context(self.wid)
@@ -68,7 +55,8 @@ class EditorRun:
             self.event,
             failed=bool(progress and progress.get("web_fallback")),
         )
-        self.definitions = self.web_session.definitions(tool_definitions())
+        self.base_tools = tool_definitions(request.get("persona_access", "off"))
+        self.definitions = self.web_session.definitions(self.base_tools)
         self.web = WebTools(
             self.cfg.web,
             self.cfg.network,
@@ -76,24 +64,11 @@ class EditorRun:
             mode=self.cfg.card_author_config.web.mode,
             event=self.event,
         )
-        # Steering must close an old batch before a new user message reaches the
-        # provider. Never execute a stale proposed mutation after changed intent.
-        if progress and self.request.get("text", "").strip() and self.pending_calls:
-            returned = {r["tool_call_id"] for r in self.pending_calls.get("results", [])}
-            for call in self.pending_calls["assistant"].get("tool_calls", []):
-                if call["id"] not in returned:
-                    result = {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "_tool_error": True,
-                        "content": dump(
-                            {"cancelled": True, "message": "用户补充了新要求，此调用尚未执行，请重新判断"}
-                        ),
-                    }
-                    saved["messages"].append(result)
-                    self.trace.append(result)
-            self.pending_calls = None
+        if progress and self.request.get("text", "").strip():
+            cancel_pending_calls(self, saved)
         self.context = EditorContext(saved, self)
+        if self.context.reason:
+            self.persona_reads = {}
         self.tools = EditorTools(self)
         # `calls` is this run's budget; `requests` numbers every attempt of the
         # unfinished round, so an explicit continue does not restart at 1.
@@ -140,7 +115,7 @@ class EditorRun:
         )
 
     def web_fallback(self):
-        self.definitions = self.web_session.definitions(tool_definitions())
+        self.definitions = self.web_session.definitions(self.base_tools)
         # Switching only the search executor must not discard this unfinished
         # turn's completed reads/results on a later resume.
         self.context.refresh_tool_policy()
@@ -343,9 +318,8 @@ class EditorRun:
             self.event("context_baseline", self.request_context.audit())
         await self.execute_pending()
         maximum = 12 if self.legacy else self.cfg.card_author_config.max_steps
-        # The final answer is this run's last prose, possibly written beside the
-        # closing tool batch; intermediate prose stays in the activity log.
-        reply = ""
+        # Text accompanying a tool call predates its result. Only a later
+        # response can interpret a check, a failed read or a context switch.
         for _ in range(maximum):
             if self.calls >= maximum:
                 break
@@ -378,7 +352,7 @@ class EditorRun:
             async for chunk in self.web_session.chat(
                 provider,
                 provider_messages(provider, outbound, self.cfg),
-                tool_definitions(),
+                self.context.request_tools() if self.context.must_rollover else self.base_tools,
                 extra_body=options,
                 on_fallback=self.web_fallback,
             ):
@@ -411,10 +385,6 @@ class EditorRun:
                 except (ValueError, TypeError):
                     raise ValueError("模型工具参数不是合法 JSON 对象；本轮进度保留") from None
             assistant = self.response(provider, text, calls)
-            if text.strip():
-                reply = text
-            # As in story generation, only the native end signal completes the round; a
-            # response yielding for tools continues even when it carries prose.
             ended = completion.action == "end"
             if not calls:
                 if self.context.must_rollover:
@@ -434,9 +404,9 @@ class EditorRun:
                     self.context.messages.append(assistant)
                     self.trace.append(assistant)
                     continue
-                if not reply.strip():
+                if not text.strip():
                     raise ValueError("模型没有返回完整说明，本轮进度保留")
-                self.commit(provider, reply, assistant)
+                self.commit(provider, text, assistant)
                 return
             self.context.messages.append(assistant)
             self.trace.append(assistant)
@@ -465,9 +435,10 @@ class EditorRun:
                     raise PendingWrite(
                         f"待续。已暂存变更：{'、'.join(changed) or '无'}。未执行成功：{'、'.join(rejected)}。可继续、补充要求或丢弃进度。"
                     )
-                # Executed tools stay paired; a resume asks the model again.
-                if not reply.strip():
-                    raise ValueError("模型没有返回完整说明，本轮进度保留")
-                self.commit(provider, reply)
-                return
+                # Retain the one-request legacy single-card write protocol.
+                # For the workspace, even an end signal with calls needs a
+                # follow-up. Never commit a guess about the last tool result.
+                if self.legacy and text.strip() and all(c.name in WRITE_TOOLS for c in calls):
+                    self.commit(provider, text)
+                    return
         raise ValueError("本次模型调用额度已用完，进度已保留；可继续或补充要求")

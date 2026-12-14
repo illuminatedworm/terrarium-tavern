@@ -57,6 +57,11 @@ class CardAuthorService:
                             0
                         ]
                     )
+                    # A blank resume cannot widen an existing grant. Old tasks
+                    # predate the access selector and need an explicit supplement.
+                    payload["persona_access"] = prior_request.get("persona_access", "off")
+                    if progress.get("persona_changes") and payload["persona_access"] == "off":
+                        raise ValueError("旧任务有待存用户角色，请补充要求并选择本轮角色库权限。")
                     for key in ("target_refs", "skill", "adapt"):
                         if key in prior_request:
                             payload[key] = prior_request[key]
@@ -76,9 +81,6 @@ class CardAuthorService:
             if not self.provider_factory:
                 require_model_connection(cfg)
             now = time.time()
-            new_environment = not workspace.get("environment")
-            if new_environment:
-                workspace["environment"] = self.edits.environment_snapshot(db, workspace, now)
             if payload["text"].strip():
                 payload["_input_ref"] = self.edits.message(db, wid, "user", payload["text"], rid)
                 payload["_file_refs"] = []
@@ -86,7 +88,7 @@ class CardAuthorService:
                     if not file.get("message_ref"):
                         file["message_ref"] = payload["_input_ref"]
                         payload["_file_refs"].append(file["ref"])
-            if new_environment or payload.get("_file_refs"):
+            if payload.get("_file_refs"):
                 self.edits.write(db, workspace, increment=False)
             db.execute(
                 "INSERT INTO card_edit_runs(id,workspace,operation,request,status,created) VALUES (?,?,?,?,'queued',?)",

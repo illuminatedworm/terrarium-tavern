@@ -92,6 +92,9 @@ def transfer(tools, args):
         {ref: LoreIdentities(doc) for ref, doc in changed.items()} if node.branch == "entries" else {}
     )
     if moving:
+        # Removing an original needs current source evidence, even if the
+        # destination would be append-only. Copy never removes a source.
+        tools.require_read(source["ref"], src_path)
         if node.branch == "openings" and node.labels["opening"] == 1:
             original = card_view(origin)
             alternatives = original.get("alternate_greetings") or []

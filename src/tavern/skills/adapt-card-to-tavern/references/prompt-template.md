@@ -13,7 +13,7 @@
 ## 步骤
 
 1. 完整读取并列出每处插件语法的位置和意图：插值、条件文本、状态栏、初值、变量写入、注入位置，或生成时的副作用。
-2. 先按 MVU 三要素归位：初值进入标准初始化，变量变化进入 `mvu_rules` 规则，展示进入展示正则。要求模型输出状态栏的段落，无论是否包在条件里，都按 `references/status-display.md` 迁移，不需要转换条件。
+2. 先按 MVU 三要素归位：初值进入标准初始化，变量变化进入 `mvu_rules` 规则，展示进入展示正则。要求模型输出状态栏的段落，无论是否包在条件里，都按 `references/status-display.md` 迁移，保留显示条件和数据可见范围。
 3. 其余内容按下面的映射改写。改写后原位置不再保留插件语法。
 4. 不能可靠改写的保留原文，列为未转换项，说明影响：插件语法会原样进入模型文本或界面。不擅自删除作者逻辑，删除或改设计前先和用户商定。
 5. 报告时逐处写明位置、原用途、改写方式和可靠性（等价、近似、降级、未转换）。有未转换项时报告为部分适配；降级项要逐项说明行为差异。
@@ -22,20 +22,20 @@
 
 | 插件用法 | 改写为 | 可靠性 |
 |---|---|---|
-| `<%- getvar('stat_data.x') %>`、`<%= variables.stat_data.x %>`、`print(…)` 输出变量 | 模型文本用 `{{getvar::stat_data.x}}`；展示用 `{{format_message_variable::stat_data.x}}` 或 `get_message_variable` | 等价（只读）。放在角色字段或常驻条目会使请求前缀随取值变化；如需基于状态推理，可写清变量含义并使用变量查询工具 |
+| `<%- getvar('stat_data.x') %>`、`<%= variables.stat_data.x %>`、`print(…)` 输出变量 | 模型文本用 `{{getvar::stat_data.x}}`；展示用 `{{format_message_variable::stat_data.x}}` 或 `get_message_variable` | 只读标量且转义效果一致时等价；对象、缺失值或 HTML 转义行为不同则需核对。放在角色字段或常驻条目会使请求前缀随取值变化；如需基于状态推理，可写清变量含义并使用变量查询工具 |
 | `[InitialVariables]` 标题、`@@initial_variables` 装饰器 | 标题改为 `[InitVar] …`，正文保留 YAML/JSON 对象，删除装饰器行 | 等价。插件初值位于变量根，本项目初值位于 `stat_data` 下；正文顶层若是 `stat_data:` 则去掉这一层，其他位置引用这些变量的路径统一补上 `stat_data.` |
 | `userName`、`charName`、`assistantName` | `{{user}}`、`{{char}}` | 等价 |
 | `<#escape-ejs>` 包裹、`<%%` 转义 | 去掉包裹标签，`<%%` 改为字面 `<%` | 等价 |
-| `@@activate` | 条目设为常驻 | 等价 |
-| `@@dont_activate` | 条目关闭 | 等价 |
-| `@@always_enabled` | 条目启用 | 等价 |
-| `@@private`、`@@preload`、`@@only_preload`、`@@dont_preload`、无法识别的 `@@xxx` | 删除装饰器行。条目只为预加载执行代码时，见“未实现” | 等价 |
+| `@@activate` | 核对条件后设为启用的常驻叙事条目 | 近似，注意是否扩大可见范围 |
+| `@@dont_activate` | 普通叙事条目关闭 | 近似，不适用于初始化或变量规则 |
+| `@@always_enabled` | 按原用途启用 | 近似，仍受本项目准入规则约束 |
+| `@@private`、预加载装饰器、未知的 `@@xxx` | 先核对可见性和副作用。无法确认时保留原文，向用户说明风险，不把私有资料改成常驻 | 未转换 |
 | `[RENDER:BEFORE/AFTER]`、`@@render_*`、`@@iframe`、`@@message_formatting` 面板 | 按 `references/regex-display.md` 写展示正则和 HTML 面板。`@@if !is_user && !is_system` 对应 `placement: [2]`；`@@iframe 标题` 的折叠效果用 `<details><summary>标题</summary>`；面板里的 `<%- … %>` 改为变量宏，或用面板脚本 `getAllVariables()` 读取 | 等价或近似；面板脚本需要用户开启脚本权限 |
 | 渲染时的显示计算（格式化数值、按变量选择显示文本） | 展示面板脚本读取变量后计算 | 近似；只影响显示，不进入模型文本 |
 | `activateRegex(模式, 字符串)` | `extensions.regex_scripts`：选项 `generate` 对应 `promptOnly`，`message` 与 `html` 对应 `markdownOnly`，`placement` 按作用对象填写 | 等价（仅字符串替换） |
 | 模型输出 `<% setvar/incvar/decvar/delvar/insvar/patchVariables %>`，或要求模型这样输出的指令 | 删除输出要求，把每个变量何时变化、何时保持写进 `mvu_rules` 规则 | 近似：用户勾选“本轮更新变量”时，由剧情模型按规则判断数值并提交补丁 |
 | `[GENERATE:BEFORE]`、`@@generate_before` 中的普通文本 | 启用的常驻条目 | 近似：文本进入固定前缀，不执行插件代码或复现其精确位置 |
-| `[GENERATE:AFTER]`、`@@generate_after`、`@INJECT pos/target … role=` | 若保留为常驻资料，放入启用的常驻条目 | 降级：常驻条目集中在固定前缀，`position`、`depth` 仅用于区内排序，不能复现剧情插入位置。改为非常驻条目时，须说明检索与注入时机的变化 |
+| `[GENERATE:AFTER]`、`@@generate_after`、`@INJECT pos/target … role=` | 若保留为常驻资料，放入启用的常驻条目 | 降级：常驻条目集中在固定前缀，`position`、`depth` 不能复现剧情插入位置。改为非常驻条目时，须说明检索与注入时机的变化 |
 | `@INJECT regex=`、`[GENERATE:REGEX:模式]` | 普通条目，把模式改为关键词或关键词正则 | 近似：本项目关键词还要通过准入过滤；`matched_message` 等插值无法保留 |
 | `injectPrompt(键, 文本)` 与 `getPromptsInjected(键)` | 评估能否改写为独立世界书条目 | 降级。游玩按常驻设定或查找结果提供内容，原出口位置和动态绑定须单独核对 |
 
@@ -62,7 +62,7 @@
 - **宿主操作**：`execute()` 执行 STscript、`SillyTavern.getContext()`、`getchar/getpreset/getqr` 读取角色、预设与快速回复。
 - **`activateRegex` 函数式替换**作用于模型文本。
 - **“处理原始消息内容”**：永久改写楼层原文。本项目原文不变，正则只派生模型文本与展示文本。
-- **精确的消息结构操作**：把独立 `role` 消息插到第 N 条消息（`[GENERATE:{idx}:…]`）或按内容匹配的位置。只能用 `depth` 近似。
+- **精确的消息结构操作**：把独立 `role` 消息插到第 N 条消息（`[GENERATE:{idx}:…]`）或按内容匹配的位置。`depth` 无法恢复精确插入。
 - **插件内置的 token 统计变量**（`LAST_SEND_TOKENS` 等）。
 
 遇到这些用法时，先看能否换一种设计：把计算结果改为剧情模型按变量规则维护的状态（例如“好感阶段”），或者把只影响显示的逻辑移到展示面板脚本。这属于重新设计，要和用户确认后再做；不能确认时保留原文，列为未转换项。
@@ -77,7 +77,7 @@
 <%_ } _%>
 ```
 
-这是“要求模型输出状态栏”，按 `references/status-display.md` 迁移：战斗数据改为变量，规则写入 `mvu_rules`，`<fighting_info>` 面板改为读取变量的展示正则，原条目的输出要求删除。条件随之消失，不属于降级。
+这是“要求模型输出状态栏”，按 `references/status-display.md` 迁移：战斗数据改为变量，规则写入 `mvu_rules`，`<fighting_info>` 面板改为读取变量的展示正则，原条目的输出要求删除。面板依旧应只在战斗时可见。用战斗开关为真和为假的状态各验一次。若无法保留条件，标为降级，说明差异并与用户确认。
 
 原条目：
 

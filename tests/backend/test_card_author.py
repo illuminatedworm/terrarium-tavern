@@ -192,6 +192,11 @@ async def test_editor_tools_save_undo_and_recovery(tmp_path):
         assert "terrarium" not in current["document"]["extensions"]
         names = {tool.name for batch in provider.schemas for tool in (batch or [])}
         assert names == {
+            "list_documents",
+            "search_documents",
+            "read_documents",
+            "edit_document_text",
+            "transfer_document",
             "overview",
             "read_field",
             "search_entries",
@@ -208,11 +213,7 @@ async def test_editor_tools_save_undo_and_recovery(tmp_path):
             "new_context",
             "search_history",
             "read_history",
-            "list_personas",
             "read_persona_reference",
-            "read_persona",
-            "create_persona",
-            "update_persona",
             "web_search",
             "read_webpage",
             "read_text_file",
@@ -681,7 +682,7 @@ async def test_native_end_with_tools_finishes_on_prose_beside_them(tmp_path):
 
         async def chat(self, messages, **kwargs):
             async for _ in super().chat(messages, **kwargs):
-                yield "已改好描述。"
+                yield "已改好描述。" if self.native else "第二个开场不存在，无法验证。"
 
     store = Store(tmp_path)
     editor = CardAuthorService(store)
@@ -720,5 +721,20 @@ async def test_native_end_with_tools_finishes_on_prose_beside_them(tmp_path):
         assert result["status"] == "pending" and not result["response"] and bad.call_count == 1
         assert "未执行成功" in result["error"] and editor.edits.progress(workspace["id"])
         assert editor.edits.get(workspace["id"])["document"]["first_mes"] == "开场一"
+        from tests.backend.test_card_authoring import run as run_workspace
+
+        check = EndWithTools([("test_draft", {"card_ref": "C1", "index": 99})])
+        reviewed = await run_workspace(editor, workspace["id"], check, "验证开场", resume=run["id"])
+        assert check.call_count == 2 and "开场编号不存在" in json.dumps(check.call_log[1], ensure_ascii=False)
+        assert reviewed["status"] == "completed" and reviewed["response"] == "第二个开场不存在，无法验证。"
+
+        class NoFinalText(ToolLLM):
+            async def chat(self, messages, **kwargs):
+                async for _ in super().chat(messages, **kwargs):
+                    yield "我先检查。" if self.native else ""
+
+        empty = await run_workspace(editor, workspace["id"], NoFinalText([("overview", {})]), "只看概览")
+        assert empty["status"] == "error" and not empty["response"]
+        assert "模型没有返回完整说明" in empty["error"]
     finally:
         await editor.close()
