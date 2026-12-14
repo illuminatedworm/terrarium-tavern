@@ -3,12 +3,11 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { renderStoryText } from '../../lib/storyText';
 import DOMPurify from 'dompurify';
 import { textMatches } from '../../lib/dialogueSearch';
-import type { HistoryMessage } from '../../lib/storyHistory';
-import { snapshotMacros } from '../../../compat/variable-macros';
+import type { Session } from '../../lib/types';
+import { messageContents, type StoryContent } from '../../lib/storyPresentation';
 import { androidHost } from '../../lib/hostCapabilities';
 const props = defineProps<{
-  messages: HistoryMessage[];
-  persona?: string;
+  session: Pick<Session, 'messages' | 'persona' | 'card_data'>;
   scroller?: HTMLElement;
   active: boolean;
   navigate: (id: string) => Promise<void>;
@@ -39,46 +38,49 @@ function revealJumps() {
   clearTimeout(scrollIdle);
   scrollIdle = setTimeout(() => (scrolling.value = false), androidHost ? 1200 : 2000);
 }
-const cache = new Map<string, { source: string; text: string }>();
+// Index each body block separately. Its original position stays stable when graphics
+// load between blocks, and sandboxed HTML never shifts an unrelated prose match.
+type SearchBlock = { id: string; part: number; text: string };
+const cache = new Map<string, { parts: StoryContent[]; blocks: SearchBlock[] }>();
 const indexed = computed(() => {
   if (!open.value) return [];
-  const ids = new Set(props.messages.map((message) => message.id));
+  const { messages } = props.session;
+  const ids = new Set(messages.map((message) => message.id));
   for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id);
-  return props.messages.map((message) => {
-    const parts = (message.presentation?.body || [{ format: 'markdown', text: message.raw || '' }]).map(
-      (part) => ({
-        ...part,
-        text: snapshotMacros(part.text, message.snapshot?.state, message.snapshot?.scopes).replace(
-          /\{\{user\}\}/g,
-          () => props.persona || '用户',
-        ),
-      }),
-    );
-    const source = JSON.stringify(parts);
-    let entry = cache.get(message.id);
-    if (!entry || entry.source !== source) {
-      const root = document.createElement('div');
-      root.innerHTML = parts
-        .map((content) =>
-          content.format === 'html'
-            ? DOMPurify.sanitize(content.text)
-            : renderStoryText(content.text, message.role === 'user'),
-        )
-        .join('\n');
-      root.querySelectorAll('script, style, template').forEach((node) => node.remove());
-      entry = { source, text: root.textContent || '' };
-      cache.set(message.id, entry);
-    }
-    return { id: message.id, text: entry.text };
+  const root = document.createElement('template');
+  return messages.flatMap((message) => {
+    const parts = messageContents(message, props.session);
+    const cached = cache.get(message.id);
+    if (
+      cached &&
+      cached.parts.length === parts.length &&
+      parts.every((part, index) => {
+        const before = cached.parts[index];
+        return (
+          before.format === part.format &&
+          before.text === part.text &&
+          before.segmentBreak === part.segmentBreak
+        );
+      })
+    )
+      return cached.blocks;
+    const blocks: SearchBlock[] = [];
+    parts.forEach((content, part) => {
+      if (content.segmentBreak || !content.text.trim()) return;
+      root.innerHTML =
+        content.format === 'html'
+          ? DOMPurify.sanitize(content.text)
+          : renderStoryText(content.text, message.role === 'user');
+      root.content.querySelectorAll('script, style, template').forEach((node) => node.remove());
+      blocks.push({ id: message.id, part, text: root.content.textContent || '' });
+    });
+    cache.set(message.id, { parts, blocks });
+    return blocks;
   });
 });
 const results = computed(() =>
-  indexed.value.flatMap((message) =>
-    textMatches(message.text, debounced.value).map((match, occurrence) => ({
-      ...match,
-      ...message,
-      occurrence,
-    })),
+  indexed.value.flatMap((block) =>
+    textMatches(block.text, debounced.value).map((match) => ({ ...match, ...block })),
   ),
 );
 const current = computed(() => results.value[selected.value]);
@@ -109,7 +111,7 @@ function releaseSearchPosition() {
 function pointerReading(event: PointerEvent) {
   if (!(event.target instanceof Element) || !event.target.closest('.dialogue-find')) releaseSearchPosition();
 }
-function alignMatch(range: Range) {
+function alignMatch(range: Range | Element) {
   const scroller = props.scroller;
   if (!scroller) return;
   scroller.scrollTop +=
@@ -123,46 +125,53 @@ function refreshHighlights() {
     if (range && pinnedResult && !locating.value) alignMatch(range);
   });
 }
-function paint(): Range | undefined {
+function paint(): Range | Element | undefined {
   clearHighlights();
   if (!open.value || !props.active || !debounced.value || !props.scroller) return;
   const all: Range[] = [],
     active: Range[] = [];
+  let frameTarget: Element | undefined;
   for (const article of Array.from(props.scroller.querySelectorAll<HTMLElement>('[data-message-id]'))) {
-    const prose = article.querySelector('.prose');
-    if (!prose) continue;
-    if (article.dataset.messageId === current.value?.id) {
+    const selected = article.dataset.messageId === current.value?.id ? current.value : undefined;
+    if (selected) {
       const row = article.closest('.history-row') || article;
       if (observedRow !== row) {
         if (observedRow) resizeObserver?.unobserve(observedRow);
         observedRow = row;
         resizeObserver?.observe(row);
       }
+      // The host can locate a sandboxed HTML block but cannot highlight inside it.
+      frameTarget = article.querySelector(`[data-dialogue-frame="${selected.part}"]`) ?? undefined;
     }
-    const walker = document.createTreeWalker(prose, NodeFilter.SHOW_TEXT);
-    const nodes: Text[] = [];
-    while (walker.nextNode()) nodes.push(walker.currentNode as Text);
-    const text = nodes.map((node) => node.data).join('');
-    textMatches(text, debounced.value).forEach((hit, occurrence) => {
-      const range = document.createRange();
-      let offset = 0;
-      for (const node of nodes) {
-        const end = offset + node.length;
-        if (hit.start >= offset && hit.start < end) range.setStart(node, hit.start - offset);
-        if (hit.end > offset && hit.end <= end) range.setEnd(node, hit.end - offset);
-        offset = end;
+    for (const prose of Array.from(article.querySelectorAll<HTMLElement>('[data-dialogue-part]'))) {
+      const walker = document.createTreeWalker(prose, NodeFilter.SHOW_TEXT);
+      const nodes: Text[] = [];
+      while (walker.nextNode()) {
+        const node = walker.currentNode as Text;
+        if (!node.parentElement?.closest('script, style, template')) nodes.push(node);
       }
-      all.push(range);
-      if (current.value?.id === article.dataset.messageId && current.value.occurrence === occurrence)
-        active.push(range);
-    });
+      const text = nodes.map((node) => node.data).join('');
+      // Matches are ordered and disjoint. Walk the text nodes only once per block.
+      let index = 0,
+        offset = 0;
+      for (const hit of textMatches(text, debounced.value)) {
+        const range = document.createRange();
+        while (offset + nodes[index].length <= hit.start) offset += nodes[index++].length;
+        range.setStart(nodes[index], hit.start - offset);
+        while (offset + nodes[index].length < hit.end) offset += nodes[index++].length;
+        range.setEnd(nodes[index], hit.end - offset);
+        all.push(range);
+        if (selected && selected.part === Number(prose.dataset.dialoguePart) && selected.start === hit.start)
+          active.push(range);
+      }
+    }
   }
   const Highlight = (window as any).Highlight;
   if (highlights && Highlight) {
     highlights.set('dialogue-matches', new Highlight(...all));
     highlights.set('dialogue-current', new Highlight(...active));
   }
-  return active[0];
+  return active[0] ?? frameTarget;
 }
 async function locate() {
   const generation = ++version;
@@ -197,7 +206,7 @@ function move(direction: number) {
   void locate();
 }
 async function show() {
-  if (!props.active || document.querySelector('[aria-modal="true"]')) return;
+  if (!props.active || document.querySelector('[aria-modal="true"], dialog[open]')) return;
   if (!open.value) previousFocus = document.activeElement as HTMLElement;
   open.value = true;
   await nextTick();
@@ -214,7 +223,8 @@ function close(restore = true) {
   if (restore) (previousFocus?.isConnected ? previousFocus : props.scroller)?.focus({ preventScroll: true });
 }
 function keyboard(event: KeyboardEvent) {
-  if (!props.active || event.isComposing || document.querySelector('[aria-modal="true"]')) return;
+  if (!props.active || event.isComposing || document.querySelector('[aria-modal="true"], dialog[open]'))
+    return;
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
     event.preventDefault();
     void show();
@@ -347,7 +357,7 @@ onBeforeUnmount(() => {
         {{ debounced ? '未找到匹配内容，试试其他关键词' : '搜索用户和 AI 消息 · Enter 下一个 · Esc 关闭' }}
       </p>
     </section>
-    <nav v-if="messages.length" class="message-jumps" aria-label="消息阅读导航">
+    <nav v-if="session.messages.length" class="message-jumps" aria-label="消息阅读导航">
       <button
         aria-label="跳到消息开头"
         title="跳到本条开头；再次点击到上一条"

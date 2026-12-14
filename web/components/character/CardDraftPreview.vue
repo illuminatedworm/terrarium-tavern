@@ -2,12 +2,11 @@
 import { computed, ref, watch } from 'vue';
 import { cardName, isWorldbook, type EditorCard } from '../../lib/cardAuthor';
 import { previewCardData, previewLore } from '../../lib/cardPreview';
-import { cardPortraitUrl } from '../../lib/portraits';
 import CharacterPortrait from './CharacterPortrait.vue';
 import CardPreviewProse from './CardPreviewProse.vue';
 import CardWorkspaceIcon from './CardWorkspaceIcon.vue';
 
-const props = defineProps<{ card: EditorCard; conversationId: string; status: string; disabled?: boolean }>();
+const props = defineProps<{ card: EditorCard; portrait: string; status: string; disabled?: boolean }>();
 defineEmits<{ edit: [] }>();
 const book = computed(() => isWorldbook(props.card));
 const data = computed(() => previewCardData(props.card.document));
@@ -38,17 +37,6 @@ const matches = computed(() => {
       `${entry.title} ${entry.content} ${entry.keywords.join(' ')}`.toLocaleLowerCase().includes(term),
     ),
   );
-});
-// A PNG portrait may be set in the draft before it reaches the library, so the
-// conversation serves the draft's own image; CHARX icons still come from the saved card.
-const portrait = computed(() => {
-  if (book.value) return '';
-  const source = props.card.source || {};
-  if (source.container === 'png' && source.original)
-    return `/api/card-author/conversations/${encodeURIComponent(props.conversationId)}/portraits/${encodeURIComponent(source.original)}`;
-  return props.card.source_exists === false
-    ? ''
-    : cardPortraitUrl({ ...source, document: props.card.document });
 });
 watch(greetings, (value) => {
   if (opening.value >= value.length) opening.value = 0;

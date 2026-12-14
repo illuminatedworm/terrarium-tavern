@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, inject, ref, watch } from 'vue';
+import { storyEditsKey } from '../../lib/sessionController';
+import type { Session } from '../../lib/types';
 import { api } from '../../lib/api';
 import FieldHelp from '../common/FieldHelp.vue';
 import Icon from '../common/Icon.vue';
@@ -7,8 +9,8 @@ import ContextStrategyControls from './ContextStrategyControls.vue';
 import StoryPlot from './StoryPlot.vue';
 import { historyRefLabel } from '../../lib/storyHistory';
 
-const props = defineProps<{ session: any; disabled?: boolean }>();
-const emit = defineEmits<{ saved: [session: any] }>();
+const props = defineProps<{ session: Session; disabled: boolean }>();
+const edits = inject(storyEditsKey)!;
 const records = ref<any>(null);
 const loadedRevision = ref<number | null>(null);
 const switching = ref(false);
@@ -62,11 +64,10 @@ async function newWindow() {
   switching.value = true;
   error.value = '';
   try {
-    const updated = await api(`/sessions/${sid}/story/new-context`, {
-      expected_revision: props.session.revision,
+    await edits.save(sid, props.session.revision, {
+      kind: 'new-context',
       keep_recent: keepRecent.value,
     });
-    if (props.session.id === sid) emit('saved', updated);
   } catch (e: any) {
     if (props.session.id === sid) error.value = e.message;
   } finally {
@@ -145,12 +146,7 @@ const kindLabel: Record<string, string> = { fact: '有据事实', hypothesis: '�
         </div>
       </section>
     </template>
-    <StoryPlot
-      :session="session"
-      :disabled="disabled || switching"
-      :limit="records?.plot_tokens"
-      @saved="emit('saved', $event)"
-    />
+    <StoryPlot :session="session" :disabled="disabled || switching" :limit="records?.plot_tokens" />
     <section class="scene-block" aria-label="长期笔记">
       <div class="scene-block-head">
         <h3>

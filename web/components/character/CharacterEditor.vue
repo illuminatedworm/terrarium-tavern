@@ -19,7 +19,7 @@ import { appendRegexScripts } from '../../lib/regexScripts';
 import ExpandableTextarea from '../common/ExpandableTextarea.vue';
 import { positionPopover } from '../../lib/anchoredPopover';
 const clone = (value: any) => JSON.parse(JSON.stringify(value));
-const props = defineProps<{ card: any; session?: any; draftMode?: boolean }>();
+const props = defineProps<{ card: any; session?: any; draft?: { key: string; portrait: string } }>();
 const sendEvent = defineEmits<{
   saved: [card: any];
   sessionSaved: [session: any];
@@ -67,7 +67,7 @@ const tab = ref(props.session ? 'lore' : 'profile'),
   busy = ref(false),
   raw = ref('');
 const saveLabel = computed(() =>
-  props.draftMode ? '保存草稿' : props.session ? '保存对话世界书' : '保存角色卡',
+  props.draft ? '保存草稿' : props.session ? '保存对话世界书' : '保存角色卡',
 );
 const editorRoot = ref<HTMLElement>();
 const restoreButton = ref<HTMLButtonElement>();
@@ -140,7 +140,7 @@ function replaceScript(target: any, text: string) {
   Object.assign(target, updated);
   error.value = '';
 }
-const draftKey = `tavern-card-draft-${props.session?.id || card.value.id}`;
+const draftKey = props.draft?.key ?? `tavern-card-draft-${props.session?.id || card.value.id}`;
 const openingRevision = props.session?.revision ?? card.value.revision;
 function validCard(value: any) {
   return (
@@ -223,7 +223,7 @@ window.addEventListener('scroll', positionRestore, true);
 async function restoreSaved() {
   await act(async () => {
     // Fetch before clearing the draft so a failed reload preserves all edits.
-    const saved = props.session || props.draftMode ? card.value : await api(`/cards/${card.value.id}`);
+    const saved = props.session || props.draft ? card.value : await api(`/cards/${card.value.id}`);
     if (!alive) return;
     card.value = clone(saved);
     document.value = clone(saved.document);
@@ -232,7 +232,7 @@ async function restoreSaved() {
     formDraft.reset(props.session ? openingRevision : card.value.revision);
     loreEditor.value?.close();
     closeRestore();
-    notice.value = props.draftMode
+    notice.value = props.draft
       ? '已放弃表单修改，恢复打开表单时的草稿。'
       : props.session
         ? '已放弃未保存修改，恢复对话世界书。'
@@ -248,7 +248,7 @@ function applyRawDocument() {
 async function save() {
   await act(async () => {
     if (tab.value === 'raw') applyRawDocument();
-    if (props.draftMode) {
+    if (props.draft) {
       // The parent clears the local draft only after its save request succeeds.
       emit('draftSaved', clone(document.value), baseRevision.value!);
       return;
@@ -377,7 +377,7 @@ useTimedError(error);
         </button>
         <div class="character-heading">
           <CharacterPortrait
-            :src="session ? sessionPortraitUrl(session) : cardPortraitUrl(card)"
+            :src="draft?.portrait ?? (session ? sessionPortraitUrl(session) : cardPortraitUrl(card))"
             :name="data.name"
             size="card"
             fit="contain"
@@ -390,13 +390,13 @@ useTimedError(error);
       </div>
       <div class="toolbar character-editor-actions">
         <a
-          v-if="!props.session && !props.draftMode && !card._draftOnly"
+          v-if="!props.session && !props.draft && !card._draftOnly"
           class="editor-export"
           :href="`/api/cards/${card.id}/export`"
           @click="downloadLink"
           ><Icon name="import" :size="16" />导出角色卡</a
         >
-        <CardDefaults v-if="!props.session && !props.draftMode && !card._draftOnly" :card-id="card.id" />
+        <CardDefaults v-if="!props.session && !props.draft && !card._draftOnly" :card-id="card.id" />
         <button v-if="props.session" :disabled="busy" @click="mounting = true">
           <Icon name="book" :size="15" />挂载世界书
         </button>
@@ -452,9 +452,7 @@ useTimedError(error);
     >
       <strong>恢复原稿状态？</strong>
       <p>
-        {{
-          props.draftMode ? '放弃表单修改，恢复打开表单时的草稿。' : '放弃全部未保存修改，恢复已保存内容。'
-        }}
+        {{ props.draft ? '放弃表单修改，恢复打开表单时的草稿。' : '放弃全部未保存修改，恢复已保存内容。' }}
         放弃的修改不会再自动恢复。
       </p>
       <div class="toolbar">
@@ -473,7 +471,7 @@ useTimedError(error);
           { id: 'scripts', label: '脚本与兼容' },
           { id: 'raw', label: '原始 JSON' },
           { id: 'agent', label: '制卡 agent 编辑' },
-        ].filter((t) => (!props.session || t.id === 'lore') && (!props.draftMode || t.id !== 'agent'))"
+        ].filter((t) => (!props.session || t.id === 'lore') && (!props.draft || t.id !== 'agent'))"
         :disabled="busy || (conflict && t.id === 'agent')"
         :class="{ active: tab === t.id }"
         @click="changeTab(t.id)"
@@ -545,12 +543,12 @@ useTimedError(error);
             <input
               type="checkbox"
               :checked="card.permission"
-              :disabled="busy || conflict || card._draftOnly || props.draftMode"
+              :disabled="busy || conflict || card._draftOnly || !!props.draft"
               @change="permission($event.target as HTMLInputElement)"
             />允许此卡在隔离环境中执行脚本
           </label>
           <button
-            :disabled="busy || !card.permission || card._draftOnly || props.draftMode"
+            :disabled="busy || !card.permission || card._draftOnly || !!props.draft"
             @click="dependencies"
           >
             检查并缓存外部依赖

@@ -30,7 +30,7 @@ const emit = defineEmits<{ checked: [] }>();
 const busy = ref(false);
 const fetching = ref(false);
 const feedback = ref('');
-const cacheValid = ref(true);
+const cacheEditor = ref<InstanceType<typeof CacheSettingsEditor>>();
 const adapterEditor = ref<InstanceType<typeof GlobalMessageAdapter>>();
 const provider = computed(() => props.providers.find((item) => item.id === props.profile.provider_id));
 const subscription = computed(() => subscriptionProvider(provider.value));
@@ -174,7 +174,7 @@ const advanced = computed<SettingField[]>(() => [
 ]);
 async function action(check: boolean) {
   if (busy.value) return;
-  if (!cacheValid.value) {
+  if (cacheEditor.value?.invalid) {
     feedback.value = '请先修正缓存参数 JSON。';
     return;
   }
@@ -304,12 +304,12 @@ async function action(check: boolean) {
       <SettingsFields :value="profile" :fields="advanced" :error-prefix="errorPrefix" />
       <CacheSettingsEditor
         v-if="profile.cache && !subscription"
+        ref="cacheEditor"
         :cache="profile.cache"
         :model="profile.model"
         :api="profile.api_mode"
         :official-api="official && !subscription"
         :card-author="role === 'card_author'"
-        @validity="cacheValid = $event"
       />
       <p v-if="!subscription" class="muted">
         可用的采样参数留空即不发送。独立文本限额使用所选分词器，未知模型采用参考分词器；上下文只显示接口实测。显式缓存断点需要模型支持。

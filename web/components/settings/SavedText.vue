@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { nextTick, ref } from 'vue';
+import { ref } from 'vue';
+import { vModal } from '../../lib/modal';
 const props = defineProps<{
   modelValue: string;
   savedValue: string;
@@ -10,31 +11,10 @@ const props = defineProps<{
 }>();
 defineEmits<{ 'update:modelValue': [value: string]; save: [] }>();
 const expanded = ref(false);
-const trigger = ref<HTMLButtonElement>();
-const large = ref<HTMLTextAreaElement>();
-async function open() {
-  expanded.value = true;
-  await nextTick();
-  large.value?.focus();
-}
 function close() {
   props.guard(() => {
     expanded.value = false;
-    void nextTick(() => trigger.value?.focus());
   });
-}
-function trap(event: KeyboardEvent) {
-  const nodes = Array.from(
-    (event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('button:not([disabled]),textarea'),
-  );
-  if (event.shiftKey && document.activeElement === nodes[0]) {
-    event.preventDefault();
-    nodes.at(-1)?.focus();
-  }
-  if (!event.shiftKey && document.activeElement === nodes.at(-1)) {
-    event.preventDefault();
-    nodes[0]?.focus();
-  }
 }
 </script>
 <template>
@@ -63,12 +43,11 @@ function trap(event: KeyboardEvent) {
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg>
         </button>
         <button
-          ref="trigger"
           class="expand-editor"
           type="button"
           :aria-label="'放大编辑：' + label"
           title="放大编辑"
-          @click="open"
+          @click="expanded = true"
         >
           <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path
@@ -93,14 +72,14 @@ function trap(event: KeyboardEvent) {
         aria-modal="true"
         :aria-label="'编辑：' + label"
         @keydown.esc.prevent.stop="close"
-        @keydown.tab="trap"
+        v-modal
       >
         <header>
           <h2>{{ label }}</h2>
           <button aria-label="关闭放大编辑" @click="close">×</button>
         </header>
         <textarea
-          ref="large"
+          data-modal-focus
           :aria-label="'编辑内容：' + label"
           :value="modelValue"
           spellcheck="false"

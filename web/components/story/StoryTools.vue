@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, inject, ref, watch } from 'vue';
+import { storyEditsKey } from '../../lib/sessionController';
 import { api } from '../../lib/api';
 import type { Session } from '../../lib/types';
 import FieldHelp from '../common/FieldHelp.vue';
@@ -12,10 +13,11 @@ const props = defineProps<{
   allowContentEdit: boolean;
   unicodeStoryEnabled: boolean;
 }>();
-const emit = defineEmits<{ saved: [session: Session]; navigate: [page: string]; settings: [] }>();
+const emit = defineEmits<{ navigate: [page: string]; settings: [] }>();
+const edits = inject(storyEditsKey)!;
 const tools = ref<any[]>([]);
 const loading = ref(false);
-const saving = ref(false);
+const saving = edits.saving;
 const error = ref('');
 const resultLabels: Record<string, string> = {
   include_ref: '已在场条目目录',
@@ -138,89 +140,47 @@ watch(
   },
   { immediate: true },
 );
+async function saveTools(
+  change: Partial<Pick<Session, 'disabled_tools' | 'tool_result_options' | 'unicode_story'>>,
+) {
+  if (props.disabled || saving.value || loading.value) return false;
+  const { id, revision, disabled_tools } = props.session;
+  error.value = '';
+  try {
+    await edits.save(id, revision, { kind: 'tools', disabled_tools, ...change });
+    return true;
+  } catch (e: any) {
+    if (props.session.id === id) error.value = e.message;
+    return false;
+  }
+}
 async function toggle(name: string, enabled: boolean) {
   const tool = tools.value.find((item) => item.name === name);
-  if (tool?.controlled_by) return;
-  const sid = props.session.id;
-  if (tool) tool.enabled = enabled;
-  const disabled = new Set<string>(props.session.disabled_tools || []);
+  if (!tool || tool.controlled_by) return;
+  tool.enabled = enabled;
+  const disabled = new Set(props.session.disabled_tools);
   if (enabled) disabled.delete(name);
   else disabled.add(name);
-  saving.value = true;
-  error.value = '';
-  try {
-    const updated = await api(
-      `/sessions/${sid}/story/tools`,
-      {
-        expected_revision: props.session.revision,
-        disabled_tools: [...disabled],
-        tool_result_options: props.session.tool_result_options || {},
-      },
-      'PUT',
-    );
-    if (props.session.id === sid) emit('saved', updated);
-  } catch (e: any) {
-    if (props.session.id === sid) {
-      if (tool) tool.enabled = !enabled;
-      error.value = e.message;
-    }
-  } finally {
-    saving.value = false;
-  }
+  if (!(await saveTools({ disabled_tools: [...disabled] }))) tool.enabled = !enabled;
 }
 async function toggleResultOption(name: string, key: string, enabled: boolean) {
-  const sid = props.session.id;
   const tool = tools.value.find((item) => item.name === name);
-  if (tool) tool.result_options[key] = enabled;
-  const options = {
-    ...(props.session.tool_result_options || {}),
-    [name]: { ...(props.session.tool_result_options?.[name] || {}), [key]: enabled },
-  };
-  saving.value = true;
-  error.value = '';
-  try {
-    const updated = await api(
-      `/sessions/${sid}/story/tools`,
-      {
-        expected_revision: props.session.revision,
-        disabled_tools: props.session.disabled_tools,
-        tool_result_options: options,
-      },
-      'PUT',
-    );
-    if (props.session.id === sid) emit('saved', updated);
-  } catch (e: any) {
-    if (props.session.id === sid) {
-      if (tool) tool.result_options[key] = !enabled;
-      error.value = e.message;
-    }
-  } finally {
-    saving.value = false;
-  }
+  if (!tool) return;
+  tool.result_options[key] = enabled;
+  const options = props.session.tool_result_options;
+  const saved = await saveTools({
+    tool_result_options: {
+      ...options,
+      [name]: { ...options?.[name], [key]: enabled },
+    },
+  });
+  if (!saved) tool.result_options[key] = !enabled;
 }
-async function toggleUnicodeStory(event: Event) {
+function toggleUnicodeStory(event: Event) {
   const control = event.target as HTMLInputElement;
   const enabled = control.checked;
   control.checked = props.session.unicode_story;
-  const sid = props.session.id;
-  saving.value = true;
-  error.value = '';
-  try {
-    const updated = await api(
-      `/sessions/${sid}/story/tools`,
-      {
-        expected_revision: props.session.revision,
-        disabled_tools: props.session.disabled_tools,
-        unicode_story: enabled,
-      },
-      'PUT',
-    );
-    if (props.session.id === sid) emit('saved', updated);
-  } catch (e: any) {
-    if (props.session.id === sid) error.value = e.message;
-  } finally {
-    saving.value = false;
-  }
+  void saveTools({ unicode_story: enabled });
 }
 </script>
 

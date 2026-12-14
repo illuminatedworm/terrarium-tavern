@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { api, rawApi } from '../../lib/api';
+import { cardPortraitUrl } from '../../lib/portraits';
 import {
   cardName,
   draftReview,
@@ -128,11 +129,8 @@ const modal = ref(''),
   title = ref(''),
   probe = ref<any>(null);
 const composer = ref<HTMLTextAreaElement>(),
-  composerFrame = ref<HTMLElement>(),
-  dialogInput = ref<HTMLInputElement>();
-const chat = ref<HTMLElement>(),
-  shell = ref<HTMLElement>(),
-  modalOverlay = ref<HTMLElement>();
+  composerFrame = ref<HTMLElement>();
+const chat = ref<HTMLElement>();
 const inspectorToggle = ref<HTMLButtonElement>();
 const closeInspector = ref<HTMLButtonElement>();
 const followingLatest = ref(true);
@@ -150,7 +148,6 @@ const observedRuns = ref(new Set<string>());
 let alive = true;
 let refreshVersion = 0;
 let stream: EventSource | undefined;
-let modalTrigger: HTMLElement | null = null;
 let statsTimer: ReturnType<typeof setTimeout> | undefined;
 let statsVersion = 0;
 const base = `/card-author/conversations/${props.conversationId}`;
@@ -197,15 +194,23 @@ const referencePicker = reactive(
     choose: chooseReference,
   }),
 );
+// The form key is local to this workspace. Only the original shelf ID can resolve CHARX assets.
+const formDraftKey = computed(() => `tavern-card-draft-${props.conversationId}-${current.value!.ref}`);
+const draftPortrait = computed(() => {
+  const card = current.value;
+  if (!card || isWorldbook(card)) return '';
+  const { source } = card;
+  if (source.container === 'png' && source.original)
+    return `/api/card-author/conversations/${encodeURIComponent(props.conversationId)}/portraits/${encodeURIComponent(source.original)}`;
+  return card.source_exists === false ? '' : cardPortraitUrl({ ...source, document: card.document });
+});
 const formCard = computed(
   () =>
     current.value && {
       ...current.value.source,
-      id: `${props.conversationId}-${current.value.ref}`,
       name: cardName(current.value),
       document: current.value.document,
       revision: workspace.value!.revision,
-      _draftOnly: false,
     },
 );
 
@@ -247,11 +252,6 @@ watch([pendingView, () => workspace.value?.pending?.cards], () => {
   const changed = pending.find(pendingChanged);
   if (changed && (!current || !pendingChanged(current))) selected.value = changed.ref;
 });
-watch(modal, (value) => {
-  const background = shell.value?.closest<HTMLElement>('.shell');
-  if (background) background.inert = !!value;
-});
-
 async function guard(action: () => Promise<void>) {
   error.value = '';
   busy.value = true;
@@ -444,21 +444,13 @@ async function discard() {
     pendingView.value = false;
   });
 }
-async function openModal(name: string) {
+function openModal(name: string) {
   referencePicker.close();
-  if (!modal.value) modalTrigger = document.activeElement as HTMLElement | null;
   modal.value = name;
   if (name === 'rename') title.value = workspace.value?.title || '';
-  await nextTick();
-  const target =
-    dialogInput.value || modalOverlay.value?.querySelector<HTMLElement>('button:not([disabled])');
-  target?.focus({ preventScroll: true });
 }
 function closeModal() {
   modal.value = '';
-  const trigger = modalTrigger;
-  modalTrigger = null;
-  void nextTick(() => (trigger?.isConnected ? trigger : composer.value)?.focus({ preventScroll: true }));
 }
 async function addFileReferences(files: File[]) {
   if (locked.value || !workspace.value) return;
@@ -667,8 +659,7 @@ async function setPortrait(select: HTMLSelectElement | null) {
 }
 async function saveForm(document: any, revision: number) {
   const ref = current.value!.ref;
-  // Shared with the form components, which keep unsaved form edits under this key.
-  const draftKey = `tavern-card-draft-${formCard.value!.id}`;
+  const draftKey = formDraftKey.value;
   await guard(async () => {
     await refresh(
       workspaceRequest(base + `/drafts/${ref}`, { document, expected_revision: revision }, 'PUT'),
@@ -731,13 +722,11 @@ onBeforeUnmount(() => {
   clearTimeout(statsTimer);
   stream?.close();
   window.removeEventListener('resize', onResize);
-  const background = shell.value?.closest<HTMLElement>('.shell');
-  if (background) background.inert = false;
 });
 </script>
 
 <template>
-  <section ref="shell" class="card-workspace" aria-label="制卡 agent" :inert="!!modal">
+  <section class="card-workspace" aria-label="制卡 agent">
     <div class="cw-body">
       <div class="cw-dialogue" :inert="inspectorOpen && narrow">
         <header class="cw-header">
@@ -1046,7 +1035,7 @@ onBeforeUnmount(() => {
               v-if="tab === 'preview'"
               :key="current.ref"
               :card="current"
-              :conversation-id="conversationId"
+              :portrait="draftPortrait"
               :status="draftStatus"
               :disabled="locked || pendingView"
               @edit="openModal('form')"
@@ -1190,7 +1179,6 @@ onBeforeUnmount(() => {
   <Teleport to="body"
     ><div
       v-if="modal"
-      ref="modalOverlay"
       class="modal-backdrop cw-overlay"
       :inert="modal === 'form' && busy"
       @keydown.esc="closeModal"
@@ -1220,8 +1208,8 @@ onBeforeUnmount(() => {
         />
         <WorldbookDraftForm
           v-else-if="modal === 'form' && formCard && worldbook"
-          :key="formCard.id"
-          :draft-key="`tavern-card-draft-${formCard.id}`"
+          :key="formDraftKey"
+          :draft-key="formDraftKey"
           :document="current!.document"
           :revision="formCard.revision"
           @draft-saved="saveForm"
@@ -1229,16 +1217,16 @@ onBeforeUnmount(() => {
         />
         <CharacterEditor
           v-else-if="modal === 'form' && formCard"
-          :key="formCard.id"
+          :key="formDraftKey"
           :card="formCard"
-          draft-mode
+          :draft="{ key: formDraftKey, portrait: draftPortrait }"
           @draft-saved="saveForm"
           @back="closeModal"
         />
         <ConversationMessageAdapter v-else-if="modal === 'adapter'" :endpoint="base + '/message-adapter'" />
         <template v-else-if="modal === 'rename'"
           ><h2>对话名称</h2>
-          <input ref="dialogInput" v-model="title" maxlength="100" @keydown.enter="rename" /><button
+          <input data-modal-focus v-model="title" maxlength="100" @keydown.enter="rename" /><button
             :disabled="busy || !title.trim()"
             @click="rename"
           >

@@ -9,9 +9,6 @@ defineProps<{
   session: Session;
   disabled: boolean;
 }>();
-const emit = defineEmits<{
-  saved: [session: Session];
-}>();
 export type StateTab = 'variables' | 'memory' | 'content';
 const tabs: { id: StateTab; label: string }[] = [
   { id: 'variables', label: '变量' },
@@ -41,11 +38,6 @@ const tab = defineModel<StateTab>('tab', { required: true });
   <div v-if="tab === 'variables'" class="state-cards">
     <StateTree :value="session.snapshot.state.stat_data || session.snapshot.state" />
   </div>
-  <StoryNotes
-    v-else-if="tab === 'memory'"
-    :session="session"
-    :disabled="disabled"
-    @saved="emit('saved', $event)"
-  />
+  <StoryNotes v-else-if="tab === 'memory'" :session="session" :disabled="disabled" />
   <div v-else class="state-cards"><StateTree :value="session.snapshot.content" /></div>
 </template>

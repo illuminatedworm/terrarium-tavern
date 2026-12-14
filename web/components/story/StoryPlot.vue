@@ -1,31 +1,24 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, ref, watch } from 'vue';
-import type { ContextOperations } from '../../composables/useContextOperations';
+import { storyEditsKey } from '../../lib/sessionController';
+import type { Session } from '../../lib/types';
 import { api } from '../../lib/api';
 import FieldHelp from '../common/FieldHelp.vue';
 
-interface PlotSession {
-  id: string;
-  revision: number;
-  head: string | null;
-  plot_enabled?: boolean;
-  snapshot: { story?: { plot?: { text: string; revision: number } } };
-}
-const props = defineProps<{ session: PlotSession; disabled?: boolean; limit?: number }>();
-const emit = defineEmits<{ saved: [session: PlotSession] }>();
+const props = defineProps<{ session: Session; disabled: boolean; limit?: number }>();
+const edits = inject(storyEditsKey)!;
 const text = ref('');
 const savedText = ref('');
 const editRevision = ref(0);
 const expanded = ref(false);
 const saving = ref(false);
-const contextOps = inject<ContextOperations>('context-operations');
-const working = computed(() => props.disabled || saving.value || contextOps?.busy.value);
+const working = computed(() => props.disabled || saving.value);
 const error = ref('');
 const conflict = ref(false);
 const dirty = computed(() => text.value !== savedText.value);
 let sessionId = '';
 let generation = 0;
-const currentText = (session: PlotSession) => session.snapshot.story?.plot?.text || '';
+const currentText = (session: Session): string => session.snapshot.story?.plot?.text || '';
 
 watch(
   () => [props.session.id, props.session.revision],
@@ -57,13 +50,12 @@ async function save(change: { enabled?: boolean; content?: string }) {
   saving.value = true;
   error.value = '';
   try {
-    const updated: PlotSession = await api(
-      `/sessions/${sid}/story/plot`,
-      {
-        expected_revision: change.content === undefined ? props.session.revision : editRevision.value,
-        ...change,
-      },
-      'PUT',
+    // The shared writer may advance the session before this continuation runs.
+    const canAdvance = editRevision.value === props.session.revision;
+    const updated = await edits.save(
+      sid,
+      change.content === undefined ? props.session.revision : editRevision.value,
+      { kind: 'plot', ...change },
     );
     if (sid !== props.session.id || ticket !== generation) return;
     if (updated.revision < props.session.revision) {
@@ -72,13 +64,12 @@ async function save(change: { enabled?: boolean; content?: string }) {
       return;
     }
     // A toggle can coexist with a local edit; never overwrite that edit.
-    const canAdvance = editRevision.value === props.session.revision;
     if (change.content !== undefined) text.value = savedText.value = currentText(updated);
     if (canAdvance || change.content !== undefined) {
       editRevision.value = updated.revision;
       conflict.value = false;
+      error.value = '';
     }
-    emit('saved', updated);
   } catch (e: any) {
     if (sid === props.session.id && ticket === generation) {
       error.value = e.message;
@@ -96,7 +87,7 @@ async function refresh() {
   saving.value = true;
   error.value = '';
   try {
-    const updated: PlotSession = await api(`/sessions/${sid}?reader=true`);
+    const updated: Session = await api(`/sessions/${sid}?reader=true`);
     if (sid !== props.session.id || ticket !== generation) return;
     if (updated.revision < props.session.revision) {
       error.value = '会话再次更新，请重新刷新；编辑内容已保留。';
@@ -106,7 +97,7 @@ async function refresh() {
     editRevision.value = updated.revision;
     conflict.value = true;
     error.value = '已刷新，编辑内容已保留。请核对下方已保存版本，再保存你的修改。';
-    emit('saved', updated);
+    edits.apply(updated);
   } catch (e: any) {
     if (sid === props.session.id && ticket === generation) error.value = e.message;
   } finally {

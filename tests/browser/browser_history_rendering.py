@@ -41,9 +41,12 @@ async def main(all_viewports=False):
                 text = f"Message {i}.\n\n" + "A long paragraph for scrolling. " * 30
                 if i in (200, 260):
                     text = '<div>Isolated panel</div><script>document.body.dataset.ready="yes";</script>'
+                breaks = [len(text)] if i == 299 else []
+                if breaks:
+                    text += "\n\nSecond block with **{{CHAR}}**."
                 db.execute(
-                    "INSERT INTO messages(id,session,parent,role,raw,model,display,snapshot,created) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO messages(id,session,parent,role,raw,model,display,snapshot,created,story_segments) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
                     (
                         mid,
                         session["id"],
@@ -54,6 +57,7 @@ async def main(all_viewports=False):
                         text,
                         dump(snapshot),
                         i,
+                        dump({"raw": breaks, "display": breaks}),
                     ),
                 )
                 parent = mid
@@ -119,6 +123,18 @@ async def main(all_viewports=False):
                         last = page.locator('[data-message-id="fixture-299"]')
                         await expect(last).to_be_visible()
                         assert await rows.count() < 60
+                        if width == 1440:
+                            await page.keyboard.press("Control+f")
+                            search = page.get_by_role("textbox", name="搜索全部对话")
+                            await search.fill("Second block with History fixture")
+                            await page.wait_for_function(
+                                """() => {
+                                    const [hit] = CSS.highlights.get('dialogue-current') || [];
+                                    return hit?.toString() === 'Second block with History fixture';
+                                }""",
+                                timeout=5000,
+                            )
+                            await search.press("Escape")
                         rail = page.get_by_role("slider", name="对话历史导航")
                         await rail.focus()
                         await rail.press("Home")
@@ -143,6 +159,17 @@ async def main(all_viewports=False):
                         await latest_input.get_by_role("button", name="编辑", exact=True).press("Enter")
                         latest_editor = latest_input.get_by_role("textbox", name="修改用户输入")
                         await latest_editor.fill("Changed paragraph\n" * 20)
+                        if width == 1440:
+                            notes = page.get_by_role("button", name="窗口与笔记", exact=True)
+                            await notes.click()
+                            dialog = page.get_by_role("dialog", name="酒馆面板")
+                            close = dialog.get_by_role("button", name="关闭", exact=True)
+                            await expect(close).to_be_focused()
+                            await expect(dialog.get_by_role("switch", name="开启剧情规划")).to_be_disabled()
+                            assert await latest_input.evaluate("node => !!node.closest('[inert]')")
+                            await close.click()
+                            await expect(notes).to_be_focused()
+                            await expect(latest_editor).to_have_value("Changed paragraph\n" * 20)
                         await rail.focus()
                         await rail.press("Home")
                         await expect(latest_editor).to_have_count(1)

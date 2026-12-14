@@ -2,7 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { streamApi } from '../../lib/api';
 import { renderStoryText } from '../../lib/storyText';
-const props = defineProps<{ text: string; breaks?: boolean; sessionId?: string; messageId?: string }>();
+const props = defineProps<{
+  text: string;
+  breaks?: boolean;
+  sessionId?: string;
+  messageId?: string;
+  dialoguePart?: number;
+}>();
 const rendered = computed(() => renderStoryText(props.text, props.breaks));
 const prepared = ref('');
 const root = ref<HTMLElement>();
@@ -98,7 +104,7 @@ watch(
 onBeforeUnmount(() => request.abort());
 </script>
 <template>
-  <div ref="root" class="prose" v-html="prepared" />
+  <div ref="root" class="prose" :data-dialogue-part="dialoguePart" v-html="prepared" />
   <p v-if="loaded + failures.length < total" class="muted" role="status">
     正在加载图片 {{ loaded }}/{{ total }}
   </p>

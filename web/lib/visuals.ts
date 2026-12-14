@@ -20,7 +20,7 @@ export interface VisualOutput {
   order: Array<'story' | 'visual'>;
 }
 export type StoryOutputItem =
-  | { key: string; kind: 'content'; content: StoryContent }
+  | { key: string; kind: 'content'; index: number; content: StoryContent }
   | { key: string; kind: 'visual'; spec: VisualSpec };
 
 /** Accepted calls place graphics; the current, possibly unfinished prose stays intact. */
@@ -49,6 +49,7 @@ export function draftStoryContents(segments: readonly string[], activities: read
 export function orderedStoryContents(contents: readonly StoryContent[], output: VisualOutput | null) {
   const body: StoryOutputItem[] = contents.map((content, index) => ({
     key: `content-${index}`,
+    index,
     kind: 'content',
     content,
   }));

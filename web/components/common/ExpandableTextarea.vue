@@ -2,6 +2,7 @@
 import Icon from './Icon.vue';
 import { useTimedError } from '../../composables/useTimedError';
 import { nextTick, ref } from 'vue';
+import { vModal } from '../../lib/modal';
 import PromptField from './PromptField.vue';
 import { handleComposerKeydown, sendShortcutHint, type SendShortcut } from '../../lib/composerShortcut';
 const props = defineProps<{
@@ -36,15 +37,11 @@ async function openEditor() {
   await nextTick();
   const field = large.value;
   if (!field) return;
-  field.focus();
   field.setSelectionRange(start, end);
   if (props.dialogOnly) field.scrollTop = 0;
 }
-async function closeEditor() {
+function closeEditor() {
   expanded.value = false;
-  await nextTick();
-  if (props.expandOnFocus) inline.value?.focus();
-  else trigger.value?.focus();
 }
 function apply() {
   error.value = props.validate?.(draft.value) || '';
@@ -52,20 +49,6 @@ function apply() {
   emit('update:modelValue', draft.value);
   emit('change', draft.value);
   closeEditor();
-}
-function trapFocus(event: KeyboardEvent) {
-  const controls = Array.from(
-    (event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('button, textarea'),
-  );
-  const first = controls[0],
-    last = controls.at(-1);
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last?.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first?.focus();
-  }
 }
 useTimedError(error);
 defineExpose({ openEditor });
@@ -134,7 +117,7 @@ function composerKeydown(event: KeyboardEvent) {
         aria-modal="true"
         :aria-label="`编辑：${label}`"
         @keydown.esc.prevent.stop="closeEditor"
-        @keydown.tab="trapFocus"
+        v-modal="expandOnFocus ? inline : trigger"
         @keydown.ctrl.enter.prevent="apply"
       >
         <header class="expanded-editor-heading">
@@ -146,6 +129,7 @@ function composerKeydown(event: KeyboardEvent) {
         <PromptField :prefix="prefix" :label="label">
           <textarea
             ref="large"
+            data-modal-focus
             v-model="draft"
             :class="{ 'is-code': code }"
             :aria-label="`编辑内容：${label}`"

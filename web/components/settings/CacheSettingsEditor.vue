@@ -9,20 +9,17 @@ const props = defineProps<{
   officialApi?: boolean;
   cardAuthor?: boolean;
 }>();
-const emit = defineEmits<{ validity: [valid: boolean] }>();
 const valueText = ref('');
 const requestText = ref('');
 const errors = ref<Record<string, string>>({});
+const invalid = computed(() => Object.keys(errors.value).length > 0);
+defineExpose({ invalid });
 const editorId = useId();
 const localErrors = inject<Ref<Record<string, string>>>('settings-local-errors', ref({}));
-watch(
-  errors,
-  (value) => {
-    if (Object.keys(value).length) localErrors.value[editorId] = '缓存 JSON 尚未保存';
-    else delete localErrors.value[editorId];
-  },
-  { deep: true },
-);
+watch(invalid, (value) => {
+  if (value) localErrors.value[editorId] = '缓存 JSON 尚未保存';
+  else delete localErrors.value[editorId];
+});
 onBeforeUnmount(() => {
   delete localErrors.value[editorId];
 });
@@ -47,7 +44,6 @@ watch(
       errors.value = {};
       valueText.value = JSON.stringify(props.cache.value, null, 2);
       requestText.value = JSON.stringify(props.cache.request, null, 2);
-      emit('validity', true);
     }
   },
 );
@@ -75,7 +71,6 @@ watch(
     if (preset === 'auto') {
       delete errors.value.value;
       valueText.value = JSON.stringify(props.cache.value, null, 2);
-      emit('validity', Object.keys(errors.value).length === 0);
     }
   },
 );
@@ -88,7 +83,6 @@ watch(customCache, (enabled) => {
     errors.value = {};
     valueText.value = JSON.stringify(props.cache.value, null, 2);
     requestText.value = JSON.stringify(props.cache.request, null, 2);
-    emit('validity', true);
   }
 });
 function edit(kind: 'value' | 'request', event: Event) {
@@ -104,7 +98,6 @@ function edit(kind: 'value' | 'request', event: Event) {
   } catch (e) {
     errors.value[kind] = String(e);
   }
-  emit('validity', Object.keys(errors.value).length === 0);
 }
 </script>
 

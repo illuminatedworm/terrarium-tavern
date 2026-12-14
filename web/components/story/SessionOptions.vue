@@ -1,15 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, ref } from 'vue';
 import ExpandableTextarea from '../common/ExpandableTextarea.vue';
 import FieldHelp from '../common/FieldHelp.vue';
 import Icon from '../common/Icon.vue';
 import PreferencePresetPicker from '../settings/PreferencePresetPicker.vue';
 import PolicySelect from '../settings/PolicySelect.vue';
-import { clone } from '../../lib/settingsDocument';
+import { useSessionOptions, type SessionOptionsDraft } from '../../lib/sessionController';
 import type { SettingsDocument } from '../../lib/settingsDocument';
 import type { Session } from '../../lib/types';
-
-export type SessionOptionsDraft = Pick<Session, 'persona' | 'persona_data' | 'policy' | 'turn_preference'>;
 
 /** Inspector "会话设置" page. Edits stay in a local draft until saved. */
 const props = defineProps<{
@@ -22,6 +20,7 @@ const props = defineProps<{
   settings: SettingsDocument;
   exportDisabled: boolean;
   exporting: boolean;
+  saving: boolean;
 }>();
 const emit = defineEmits<{
   'message-adapter': [];
@@ -32,21 +31,8 @@ const emit = defineEmits<{
   'manage-presets': [];
 }>();
 
-const draft = ref<SessionOptionsDraft>(snapshot());
-function snapshot(): SessionOptionsDraft {
-  const { persona, persona_data, policy, turn_preference } = props.session;
-  return clone({ persona, persona_data, policy, turn_preference });
-}
-// Another story, a save or an advisor preference replaces the saved values; unsaved
-// edits are kept while unrelated story updates (revision, messages) arrive.
-watch(
-  () => JSON.stringify([props.session.id, snapshot()]),
-  () => {
-    draft.value = snapshot();
-  },
-);
-// The save bar appears only while the draft differs from the saved values.
-const dirty = computed(() => JSON.stringify(draft.value) !== JSON.stringify(snapshot()));
+const { draft, changes, discard, preferenceChanged } = useSessionOptions(() => props.session);
+const dirty = computed(() => Object.keys(changes.value).length > 0);
 const advanced = ref(false);
 </script>
 
@@ -66,7 +52,7 @@ const advanced = ref(false);
       <label class="options-field">你的身份<input v-model="draft.persona" /></label>
       <label class="options-field"
         >用户完整描述<ExpandableTextarea
-          v-model="draft.persona_data.description"
+          v-model="draft.description"
           label="用户完整描述"
           placeholder="外貌、背景、性格、能力与边界"
       /></label>
@@ -84,6 +70,26 @@ const advanced = ref(false);
           :prefix="preferencePrompt"
           placeholder="例如：多用对话推进，节奏放缓，给我留下行动空间。"
       /></label>
+      <div
+        v-if="preferenceChanged && changes.turn_preference !== undefined"
+        class="options-dirty"
+        role="status"
+      >
+        本轮偏好已有更新。保存会用上方草稿替换当前偏好。
+        <details>
+          <summary>查看已保存的偏好</summary>
+          <p>{{ session.turn_preference || '（空）' }}</p>
+        </details>
+        <button
+          class="quiet"
+          @click="
+            draft.turn_preference = session.turn_preference;
+            preferenceChanged = false;
+          "
+        >
+          使用已保存的偏好
+        </button>
+      </div>
       <PreferencePresetPicker
         :key="session.id"
         v-model="draft.turn_preference"
@@ -133,8 +139,10 @@ const advanced = ref(false);
 
     <div v-if="dirty" class="options-savebar">
       <span>有未保存修改</span>
-      <button class="quiet" @click="draft = snapshot()">放弃</button>
-      <button class="primary" @click="emit('save', clone(draft))">保存</button>
+      <button class="quiet" :disabled="saving" @click="discard">放弃</button>
+      <button class="primary" :disabled="saving" @click="emit('save', changes)">
+        {{ saving ? '请稍候…' : '保存' }}
+      </button>
     </div>
   </section>
 </template>

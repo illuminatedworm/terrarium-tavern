@@ -26,6 +26,7 @@ import {
   setLoreFlag,
 } from '../../lib/loreBook';
 import { positionPopover } from '../../lib/anchoredPopover';
+import { vModal } from '../../lib/modal';
 import { rawApi } from '../../lib/api';
 import { computed, nextTick, onBeforeUnmount, ref, useId } from 'vue';
 import type { Worldbook } from '../../lib/types';
@@ -119,6 +120,7 @@ function chooseFile() {
 }
 function chooseLibrary() {
   importMenu.value?.hidePopover();
+  importButton.value?.focus({ preventScroll: true });
   picking.value = true;
 }
 async function importLore(e: Event) {
@@ -150,7 +152,6 @@ function importLibrary(picked: Worldbook) {
   } catch (error: any) {
     emit('error', error.message);
   }
-  importButton.value?.focus({ preventScroll: true });
 }
 function addLore() {
   loreDialog.value = {
@@ -358,6 +359,7 @@ defineExpose({ close: closeLore });
   <Teleport to="body">
     <div v-if="loreDialog" class="modal-backdrop lore-modal-backdrop">
       <section
+        v-modal
         class="modal wide modal-large lore-entry-modal"
         role="dialog"
         aria-modal="true"
@@ -392,7 +394,7 @@ defineExpose({ close: closeLore });
                     ? `留空时使用 name：${loreField(loreDialog.entry, 'name')}`
                     : ''
                 "
-                autofocus
+                data-modal-focus
             /></label>
             <label
               >条目用途<select

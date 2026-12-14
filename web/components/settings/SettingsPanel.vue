@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, provide, ref } from 'vue';
+import { vModal } from '../../lib/modal';
 import { useSettingsEditor } from '../../composables/useSettingsEditor';
 import type {
   SettingsDocument,
@@ -75,8 +76,6 @@ const query = ref('');
 const promptPath = ref('system_prompt');
 const pendingAction = ref<null | (() => void)>(null);
 const discardAll = ref(false);
-const continueButton = ref<HTMLButtonElement>();
-let returnFocus: HTMLElement | null = null;
 const page = computed(() => draft.value?.pages.find((item) => item.id === pageId.value));
 const scope = computed<SettingsScope>(() => page.value?.scope || 'story');
 provide('settings-scope', scope);
@@ -138,32 +137,18 @@ function guard(action: () => void, all = false) {
     textDirty.value.length ||
     (all && error.value && pending.value)
   ) {
-    returnFocus = document.activeElement as HTMLElement;
     discardAll.value = all;
     pendingAction.value = action;
-    void nextTick(() => continueButton.value?.focus());
   } else action();
 }
 function continueEditing() {
   pendingAction.value = null;
-  void nextTick(() => returnFocus?.focus());
 }
 function discardAndContinue() {
   const action = pendingAction.value;
   editor.discard(discardAll.value ? undefined : page.value);
   pendingAction.value = null;
   action?.();
-}
-function trap(event: KeyboardEvent) {
-  const buttons = (event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('button');
-  if (event.shiftKey && document.activeElement === buttons[0]) {
-    event.preventDefault();
-    buttons[1]?.focus();
-  }
-  if (!event.shiftKey && document.activeElement === buttons[1]) {
-    event.preventDefault();
-    buttons[0]?.focus();
-  }
 }
 function navigate(id: string) {
   if (transferBusy.value) return;
@@ -285,7 +270,7 @@ onMounted(async () => {
 });
 </script>
 <template>
-  <div class="settings-shell" :inert="pendingAction !== null">
+  <div class="settings-shell">
     <header class="settings-header">
       <span class="settings-mark" aria-hidden="true"><Icon name="cog" :size="19" /></span>
       <h2>设置</h2>
@@ -602,17 +587,17 @@ onMounted(async () => {
   <Teleport to="body"
     ><div v-if="pendingAction" class="settings-confirm-backdrop">
       <section
+        v-modal
         class="settings-confirm"
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="unsaved-title"
         @keydown.esc.prevent.stop="continueEditing"
-        @keydown.tab="trap"
       >
         <h2 id="unsaved-title">有修改尚未保存</h2>
         <p>离开会放弃尚未保存的修改。</p>
         <div>
-          <button ref="continueButton" class="primary" @click="continueEditing">继续编辑</button
+          <button class="primary" @click="continueEditing">继续编辑</button
           ><button @click="discardAndContinue">放弃修改</button>
         </div>
       </section>

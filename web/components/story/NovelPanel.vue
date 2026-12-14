@@ -69,20 +69,6 @@ const excerpt = ref<{ text: string; start: number; end: number; has_more: boolea
 const viewing = ref<NovelSource | null>(null),
   history = ref(false),
   choosingFile = ref(false);
-const excerptDialog = ref<HTMLElement>();
-watch(
-  excerptDialog,
-  (dialog, _, onCleanup) => {
-    if (!dialog) return;
-    // Escape should close the file preview before it reaches the mobile drawer.
-    const trigger = document.activeElement;
-    dialog.querySelector<HTMLButtonElement>('button.close')?.focus();
-    onCleanup(() => {
-      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
-    });
-  },
-  { flush: 'post' },
-);
 const statusTone: Record<NovelJob['status'], string> = {
   running: 'live',
   waiting: 'live',
@@ -681,12 +667,7 @@ onBeforeUnmount(() => {
       <button v-if="archiveBefore" class="quiet" @click="loadOlder">加载更早的调查记录</button>
     </template>
     <Teleport to="body">
-      <div
-        v-if="viewing"
-        ref="excerptDialog"
-        class="modal-backdrop"
-        @keydown.esc.prevent.stop="viewing = null"
-      >
+      <div v-if="viewing" class="modal-backdrop" @keydown.esc.prevent.stop="viewing = null">
         <AppModal label="参考文件副本" size="large" class="novel-excerpt-modal" @close="viewing = null">
           <span class="eyebrow">参考文件副本</span>
           <h2>{{ viewing.name }}</h2>

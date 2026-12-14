@@ -7,13 +7,11 @@ import type { Session } from '../../lib/types';
 /** Inspector "场景" page: notes for the open branch. */
 const props = defineProps<{
   session: Session;
-  /** `storyLocked` of the open story. */
   locked: boolean;
   loreDisabled: boolean;
 }>();
 const emit = defineEmits<{
   'edit-lore': [];
-  saved: [session: Session];
 }>();
 const summary = computed(() => {
   const compact = props.session.context_strategy === 'openai_compact';
@@ -28,6 +26,6 @@ const summary = computed(() => {
       <button :disabled="loreDisabled" @click="emit('edit-lore')">编辑对话世界书</button>
       <p class="scene-summary">{{ summary }}</p>
     </header>
-    <StoryNotes :key="session.id" :session="session" :disabled="locked" @saved="emit('saved', $event)" />
+    <StoryNotes :key="session.id" :session="session" :disabled="locked" />
   </section>
 </template>

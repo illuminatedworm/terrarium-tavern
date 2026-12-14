@@ -68,7 +68,7 @@ import Icon from './components/common/Icon.vue';
 import { sessionPortraitUrl } from './lib/portraits';
 import MvuInspector from './components/story/MvuInspector.vue';
 import SceneInspector from './components/story/SceneInspector.vue';
-import SessionOptions, { type SessionOptionsDraft } from './components/story/SessionOptions.vue';
+import SessionOptions from './components/story/SessionOptions.vue';
 import StoryStatePanel, { type StateTab } from './components/story/StoryStatePanel.vue';
 import StoryWindowPanel from './components/story/StoryWindowPanel.vue';
 import ForkSelectPanel from './components/story/ForkSelectPanel.vue';
@@ -91,7 +91,14 @@ import {
   type TraceEvent,
   type TurnContextInput,
 } from './lib/turnStream';
-import { createSessionController, createStoryComposer, StaleView } from './lib/sessionController';
+import {
+  createSessionController,
+  createStoryComposer,
+  StaleView,
+  storyEditsKey,
+  useStoryEdits,
+  type SessionOptionsDraft,
+} from './lib/sessionController';
 import { contextKind, groupContext, summarizeBudgetSources } from './lib/contextPreview';
 import { localEstimateSources } from './lib/localEstimate';
 import type {
@@ -417,10 +424,15 @@ watch(
 );
 const viewScope = createSessionController();
 const viewApi = viewScope.request;
+const storyEdits = useStoryEdits(() => session.value, viewScope, applyFullSession, notify);
+provide(storyEditsKey, storyEdits);
+const optionsSaving = ref(false);
+const savingStorySettings = computed(() => storyEdits.saving.value || optionsSaving.value);
 const librarySelection = requestScope();
 /** Detach only the UI. The server owns the turn and may still be generating. */
 function leaveStory() {
   const token = viewScope.enter();
+  optionsSaving.value = false;
   sendAfterReview.value = false;
   librarySelection.enter();
   events?.close();
@@ -830,26 +842,15 @@ function startRightResize(event: PointerEvent) {
   window.addEventListener('pointermove', move);
   window.addEventListener('pointerup', stop);
 }
-let previousFocus: HTMLElement | null = null;
-watch(panel, async (value) => {
-  if (value) {
-    previousFocus = document.activeElement as HTMLElement;
-    await nextTick();
-    (
-      document.querySelector(
-        '.modal input, .modal select, .modal textarea, .modal button',
-      ) as HTMLElement | null
-    )?.focus();
-  } else {
-    await nextTick();
-    if (previousFocus?.isConnected) previousFocus.focus();
-  }
-});
-
 // Story-changing controls wait for the running turn, an open message edit and any review.
 const storyLocked = computed(
-  () => busy.value || !!editingMessageId.value || activeTurn.value?.status === 'awaiting_review',
+  () =>
+    busy.value ||
+    savingStorySettings.value ||
+    !!editingMessageId.value ||
+    activeTurn.value?.status === 'awaiting_review',
 );
+const notesLocked = computed(() => storyLocked.value || contextBusy.value || switchingVersion.value);
 const retryableTurn = computed(() =>
   canRetryTurn(activeTurn.value, session.value) ? activeTurn.value : null,
 );
@@ -1858,6 +1859,10 @@ async function send(
 }
 async function submitStoryTurn(request: TurnRequest, continueWithInput = false): Promise<TurnRecord | false> {
   if (!session.value || busy.value || variablePreferenceSaving.value) return false;
+  if (savingStorySettings.value) {
+    notify('请等待当前修改保存完成。');
+    return false;
+  }
   if (modelSaving.value || contextBusy.value || !session.value.channel_origin || !channelModelsReady.value) {
     notify(
       contextBusy.value
@@ -2319,17 +2324,25 @@ async function saveCacheRetention(value: string) {
   }
 }
 async function saveOptions(draft: SessionOptionsDraft) {
-  await guarded(async () => {
-    const saved = await viewApi(
-      `/sessions/${openStory().id}/options?changes_only=true`,
-      { ...draft, turn_preference: draft.turn_preference || '', expected_revision: openStory().revision },
-      'PUT',
-    );
-    Object.assign(openStory(), saved);
-    const summary = sessions.value.find((item) => item.id === openStory().id);
-    if (summary) Object.assign(summary, { revision: saved.revision, persona: saved.persona });
-    showOptionsNotice('已保存');
-  });
+  if (savingStorySettings.value) return;
+  const token = viewScope.current();
+  optionsSaving.value = true;
+  try {
+    await guarded(async () => {
+      const saved = await viewApi(
+        `/sessions/${openStory().id}/options?changes_only=true`,
+        { ...draft, expected_revision: openStory().revision },
+        'PUT',
+      );
+      if (!viewScope.owns(token) || saved.revision < openStory().revision) return;
+      Object.assign(openStory(), saved);
+      const summary = sessions.value.find((item) => item.id === openStory().id);
+      if (summary) Object.assign(summary, { revision: saved.revision, persona: openStory().persona });
+      showOptionsNotice('已保存');
+    });
+  } finally {
+    if (viewScope.owns(token)) optionsSaving.value = false;
+  }
 }
 async function frameAction(method: string, args: any, resolve: (v: any) => void, reject: (e: any) => void) {
   const token = viewScope.current();
@@ -2413,7 +2426,7 @@ useTimedError(error);
   <Teleport to="body"
     ><div v-if="notification" class="app-notification" role="alert">{{ notification }}</div></Teleport
   >
-  <div class="shell" :style="readingStyle" :inert="!!panel">
+  <div class="shell" :style="readingStyle">
     <aside
       id="primary-sidebar"
       class="sidebar"
@@ -2991,8 +3004,7 @@ useTimedError(error);
           </div>
           <DialogueTools
             :key="session.id"
-            :messages="session.messages"
-            :persona="session.persona"
+            :session="session"
             :scroller="chat"
             :active="storyView === 'dialogue' && !pageMode"
             :navigate="navigateMessage"
@@ -3146,6 +3158,7 @@ useTimedError(error);
                         busy ||
                         modelSaving ||
                         variablePreferenceSaving ||
+                        savingStorySettings ||
                         contextBusy ||
                         activeTurn?.status === 'awaiting_review'
                       "
@@ -3169,6 +3182,7 @@ useTimedError(error);
                           busy ||
                           modelSaving ||
                           variablePreferenceSaving ||
+                          savingStorySettings ||
                           contextBusy ||
                           activeTurn?.status === 'awaiting_review' ||
                           session?.disabled_tools?.includes('patch_state')
@@ -3201,6 +3215,7 @@ useTimedError(error);
                     :disabled="
                       modelSaving ||
                       variablePreferenceSaving ||
+                      savingStorySettings ||
                       contextBusy ||
                       !channelModelsReady ||
                       !session?.channel_origin ||
@@ -3410,7 +3425,6 @@ useTimedError(error);
             :update-variables="updateVariables"
             :allow-content-edit="allowEdit"
             :unicode-story-enabled="settings?.shared.unicode_story_enabled ?? false"
-            @saved="applyFullSession"
             @navigate="followToolSource"
             @settings="
               settingsInitialPage = 'shared.misc';
@@ -3429,13 +3443,14 @@ useTimedError(error);
           <SceneInspector
             v-show="inspectorTab === 'scene'"
             :session="session"
-            :locked="storyLocked"
+            :locked="notesLocked"
             :lore-disabled="busy || activeTurn?.status === 'awaiting_review'"
             @edit-lore="editSessionLore"
-            @saved="applyFullSession"
           />
           <SessionOptions
             v-show="inspectorTab === 'options'"
+            :key="session.id"
+            :saving="savingStorySettings"
             :session="session"
             :notice="optionsNotice"
             :scripts-enabled="!!sessionCard?.permission"
@@ -3564,15 +3579,13 @@ useTimedError(error);
             :session="session"
             :channel="(session.channel_origin && channelLabels[session.channel_origin]) || '渠道待确认'"
             :model="activeModel.model || '模型待配置'"
-            :disabled="busy || activeTurn?.status === 'awaiting_review'"
-            @saved="applyFullSession"
+            :disabled="notesLocked"
           />
           <StoryStatePanel
             v-else-if="panel === 'state' && session"
             v-model:tab="stateTab"
             :session="session"
-            :disabled="busy || activeTurn?.status === 'awaiting_review'"
-            @saved="applyFullSession"
+            :disabled="notesLocked"
           />
           <ForkSelectPanel
             v-else-if="panel === 'fork-select' && session"

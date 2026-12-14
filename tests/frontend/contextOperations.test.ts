@@ -1,4 +1,5 @@
-import { createRenderer, defineComponent, nextTick, reactive, ref, ssrContextKey } from 'vue';
+import { createRenderer, defineComponent, h, nextTick, provide, reactive, ref, ssrContextKey } from 'vue';
+import { createSessionController, storyEditsKey, useStoryEdits } from '../../web/lib/sessionController';
 import { describe, expect, it, vi } from 'vitest';
 import { useContextOperations } from '../../web/composables/useContextOperations';
 import StoryNotes from '../../web/components/story/StoryNotes.vue';
@@ -31,16 +32,21 @@ describe('context operation completion', () => {
       disabled: false,
     });
     let panel: any;
-    // Exercise the actual component handlers in a mounted scope without a DOM
-    // or rendering unrelated notes/plot/context controls.
-    const app = renderer.createApp(
-      defineComponent({
+    const visible = ref(true);
+    const accept = vi.fn();
+    // Mount just the handlers, with a story owner that outlives the notes panel.
+    const notesPanel = defineComponent({
         setup() {
           panel = (StoryNotes as any).setup(props, { expose() {}, emit: vi.fn() });
           return () => null;
         },
-      }),
-    );
+    });
+    const app = renderer.createApp(defineComponent({
+      setup() {
+        provide(storyEditsKey, useStoryEdits(() => props.session, createSessionController(), accept, vi.fn()));
+        return () => visible.value ? h(notesPanel) : null;
+      },
+    }));
     app.provide(ssrContextKey, {});
     app.mount({});
     const notes = (text: string) => ({ handoff: { text }, notes: [] });
@@ -57,10 +63,12 @@ describe('context operation completion', () => {
       expect(panel.records.value.handoff.text).toContain('新版本');
       expect(panel.keepRecent.value).toBe(2);
       panel.keepRecent.value = 1;
-      await panel.newWindow();
+      const write = panel.newWindow();
       const writes = request.mock.calls.filter((call) => call[0].endsWith('/new-context'));
       expect(writes).toHaveLength(1);
       expect(writes[0][1]).toEqual({ expected_revision: 2, keep_recent: 1 });
+      await write;
+      expect(accept).toHaveBeenCalledWith({ id: 'story', revision: 3 });
       props.session = { ...props.session, revision: 3 };
       await nextTick();
       const displayed = panel.records.value;
@@ -79,7 +87,16 @@ describe('context operation completion', () => {
       reads.shift()!.resolve(notes('## 当前交接\n- 已更新'));
       await retry;
       expect(panel.canSwitch.value).toBe(true);
+      let finish!: (value: unknown) => void;
+      request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const closingWrite = panel.newWindow();
+      visible.value = false;
+      await nextTick();
+      finish({ id: 'story', revision: 4 });
+      await closingWrite;
+      expect(accept).toHaveBeenLastCalledWith({ id: 'story', revision: 4 });
       props.session = { ...props.session, id: 'other', revision: 0 };
+      visible.value = true;
       await nextTick();
       expect(panel.records.value).toBeNull();
       expect(panel.canSwitch.value).toBe(false);

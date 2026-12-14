@@ -72,6 +72,7 @@ function composeVisual(text: string) {
       :enabled="enabled"
       :expand-first-level="expandFirstLevel"
       :find-in-dialogue="findInDialogue"
+      :data-dialogue-frame="findInDialogue ? item.index : undefined"
       @action="forwardAction"
     />
     <StoryProse
@@ -80,6 +81,7 @@ function composeVisual(text: string) {
       :breaks="message.role === 'user'"
       :session-id="session.id"
       :message-id="message.id"
+      :dialogue-part="findInDialogue ? item.index : undefined"
     />
   </template>
   <ExperimentalRecords v-if="!panelOnly" :parts="message.auxiliary || []" />

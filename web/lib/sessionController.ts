@@ -1,9 +1,96 @@
-import { reactive, toRefs } from 'vue';
+import { computed, reactive, ref, toRefs, watch, type InjectionKey } from 'vue';
 import type { StoryInputOption } from './advisor';
 import { api } from './api';
 import { requestScope } from './turnStream';
+import type { Session } from './types';
 
 export class StaleView extends Error {}
+
+type SessionOptions = Pick<Session, 'persona' | 'persona_data' | 'policy' | 'turn_preference'>;
+export type SessionOptionsDraft = Partial<SessionOptions>;
+
+/** Only the four editable values belong to the form. Keep the rest of persona_data live. */
+export function useSessionOptions(session: () => SessionOptions) {
+  const saved = computed(() => {
+    const { persona, persona_data, policy, turn_preference } = session();
+    return { persona, description: String(persona_data.description ?? ''), policy, turn_preference };
+  });
+  const draft = ref({ ...saved.value });
+  const preferenceChanged = ref(false);
+  watch(saved, (next, previous) => {
+    // An advisor write or an acknowledgement can arrive during another edit.
+    for (const key of ['persona', 'description', 'policy', 'turn_preference'] as const) {
+      if (draft.value[key] === previous[key]) Object.assign(draft.value, { [key]: next[key] });
+    }
+    if (next.turn_preference !== previous.turn_preference)
+      preferenceChanged.value = draft.value.turn_preference !== next.turn_preference;
+  });
+  const changes = computed(() => {
+    const result: SessionOptionsDraft = {};
+    const value = draft.value;
+    if (value.persona !== saved.value.persona) result.persona = value.persona;
+    if (value.policy !== saved.value.policy) result.policy = value.policy;
+    if (value.turn_preference !== saved.value.turn_preference) result.turn_preference = value.turn_preference;
+    if (value.description !== saved.value.description)
+      result.persona_data = { ...session().persona_data, description: value.description };
+    return result;
+  });
+  function discard() {
+    draft.value = { ...saved.value };
+    preferenceChanged.value = false;
+  }
+  return { draft, changes, discard, preferenceChanged };
+}
+
+type StoryEdit =
+  | {
+      kind: 'tools';
+      disabled_tools: string[];
+      tool_result_options?: Session['tool_result_options'];
+      unicode_story?: boolean;
+    }
+  | { kind: 'plot'; enabled?: boolean; content?: string }
+  | { kind: 'new-context'; keep_recent: number };
+
+/** The story owns the write, even if its inspector or dialog closes before the response. */
+export function useStoryEdits(
+  session: () => Pick<Session, 'id' | 'revision'> | null,
+  view: ReturnType<typeof createSessionController>,
+  apply: (value: Session) => void,
+  report: (message: string) => void,
+) {
+  const saving = ref(false);
+  watch(
+    () => session()?.id,
+    () => {
+      saving.value = false;
+    },
+    { flush: 'sync' },
+  );
+  async function save(sid: string, revision: number, { kind, ...change }: StoryEdit): Promise<Session> {
+    if (session()?.id !== sid) throw new StaleView('已切换对话。');
+    if (saving.value) throw new Error('请等待当前修改保存完成。');
+    const token = view.current();
+    saving.value = true;
+    try {
+      const updated: Session = await view.request(
+        `/sessions/${sid}/story/${kind}`,
+        { expected_revision: revision, ...change },
+        kind === 'new-context' ? 'POST' : 'PUT',
+      );
+      if (view.owns(token)) apply(updated);
+      return updated;
+    } catch (error) {
+      // A closed panel can no longer show the inline error.
+      if (view.owns(token)) report(error instanceof Error ? error.message : String(error));
+      throw error;
+    } finally {
+      if (view.owns(token)) saving.value = false;
+    }
+  }
+  return { saving, save, apply };
+}
+export const storyEditsKey: InjectionKey<ReturnType<typeof useStoryEdits>> = Symbol('story-edits');
 
 function appendLine(draft: string, text: string) {
   const existing = draft.trimEnd();

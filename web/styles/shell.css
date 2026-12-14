@@ -834,6 +834,12 @@ main {
 .options-dirty {
   color: var(--warning);
 }
+.options-dirty details p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12em;
+  overflow: auto;
+}
 .options-saved {
   color: var(--success);
 }
