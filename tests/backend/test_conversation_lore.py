@@ -50,6 +50,24 @@ def test_short_latin_codes_require_author_opt_in_and_word_boundaries():
     assert matches("AI", "AI 扮演", {})
 
 
+def test_variable_width_lookbehind_preserves_worldbook_keyword_conditions():
+    key = "/(?<!旧|废弃的)灯塔(?!街)/u"
+    secondary = "/(?<=在|抵达了)PORT/i"
+    doc = document(keys=[key], secondary_keys=[secondary], content="灯塔位于港口")
+    settings = Settings(retrieval={"channels": ["keyword"]})
+
+    def recall(text):
+        return lexical_recall(doc, [], text, {}, settings, {"id": "fixture"}, "seed")
+
+    result = recall("抵达了port，看见灯塔")
+    assert result["rankings"]["keyword"] == ["e"]
+    (hit,) = result["evidence"]["e"]["keyword_hits"]
+    assert hit["key"] == key and hit["source"] == "input"
+    assert recall("在PORT，看见旧灯塔、废弃的灯塔和灯塔街")["rankings"]["keyword"] == []
+    assert recall("路过port，看见灯塔")["rankings"]["keyword"] == []
+    assert not matches("/(?<=在|抵达了)PORT/", "在port", {})
+
+
 def test_exported_lore_flags_preserve_matching_recursion_and_source():
     from tavern.character.cards import export_card, lore_entries, parse_card
     from tavern.search.lore_admission import recursive_candidates

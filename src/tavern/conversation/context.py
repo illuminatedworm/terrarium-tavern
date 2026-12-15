@@ -3,6 +3,9 @@
 import hashlib
 import json
 import re
+from functools import lru_cache
+
+import regex
 
 from tavern.character.cards import is_initvar, lore_entries, lore_title
 from tavern.core.model_view import state_for_model
@@ -84,23 +87,39 @@ def character_content(card):
     )
 
 
-def matches(key, text, entry):
+@lru_cache(maxsize=512)
+def _keyword_pattern(pattern: str, ignore_case: bool) -> re.Pattern[str] | regex.Pattern:
+    # 检索、准入和递归会反复扫描同一关键词。缓存编译结果，避免每次都触发标准库的定长检查异常。
+    try:
+        return re.compile(pattern, re.I if ignore_case else 0)
+    except re.PatternError as exc:
+        if exc.msg != "look-behind requires fixed-width pattern":
+            raise
+    return regex.compile(pattern, regex.VERSION0 | (regex.I if ignore_case else 0))
+
+
+def matches(key: str, text: str, entry: dict) -> bool:
     key = str(key)
     # Bare Latin ability codes require explicit word matching or a /regex/ pattern.
     short_ascii = bool(re.fullmatch(r"[a-zA-Z0-9]{1,2}", key))
     if re.fullmatch(r"[a-zA-Z]", key) and not entry.get("matchWholeWords", False):
         return False
     if (entry.get("use_regex") and not short_ascii) or (key.startswith("/") and key.rfind("/") > 0):
-        # Python fallback for simple worldbook patterns. Complex JS patterns are diagnosed.
         if len(key) > 512 or re.search(r"\([^)]*[+*][^)]*\)[+*]", key):
             raise ValueError("世界书正则复杂度超限")
         pattern = key
-        flags = 0 if entry.get("caseSensitive") else re.I
+        ignore_case = not entry.get("caseSensitive")
         if key.startswith("/"):
             end = key.rfind("/")
             pattern = key[1:end]
-            flags = re.I if "i" in key[end + 1 :] else 0
-        return bool(re.search(pattern, text, flags))
+            ignore_case = "i" in key[end + 1 :]
+        compiled = _keyword_pattern(pattern, ignore_case)
+        if isinstance(compiled, re.Pattern):
+            return bool(compiled.search(text))
+        try:
+            return bool(compiled.search(text, timeout=0.1))
+        except TimeoutError as exc:
+            raise ValueError("世界书关键词正则匹配超时，请简化变长后顾表达式") from exc
     if not entry.get("caseSensitive", entry.get("case_sensitive", False)):
         key, text = key.lower(), text.lower()
     if entry.get("matchWholeWords", False) or re.fullmatch(r"[a-zA-Z0-9]{1,2}", key):
