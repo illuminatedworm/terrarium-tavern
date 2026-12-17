@@ -608,6 +608,7 @@ class Store(MessageAdapters):
                     "media_config": StoryMediaSettings().model_dump_json(),
                     "card_data": dump({**card, "session_id": sid, "dependencies": dependencies}),
                     "channel_origin": channel,
+                    "context_strategy": "openai_compact" if channel == "chatgpt" else "new_context",
                     "kemini": int(options.kemini),
                     "opening_locked": 0,
                 },

@@ -159,6 +159,15 @@ async def test_channel_boundary_is_enforced_in_settings_creation_and_origin_assi
                 )
             ).json()
             assert created["channel_origin"] == "standard"
+            assert created["context_strategy"] == "new_context"
+            official = (
+                await client.post(
+                    "/api/sessions",
+                    json={"card_id": card["id"], "channel_origin": "chatgpt"},
+                )
+            ).json()
+            assert official["context_strategy"] == "openai_compact"
+            assert store.session_settings(official["id"]).context_strategy == "openai_compact"
             rejected = await client.put(
                 f"/api/sessions/{created['id']}/channel-origin",
                 json={"channel_origin": "chatgpt", "expected_revision": created["revision"]},

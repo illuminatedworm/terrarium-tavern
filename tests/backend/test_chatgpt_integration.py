@@ -53,10 +53,14 @@ def connected_store(root):
 
 
 def story(store):
+    """Seed an existing official story in local mode for handoff and mode-switch tests."""
     card = store.import_card(
         json.dumps({"name": "旅人", "first_mes": "你站在门前。", "description": "完整的人物设定"}).encode(),
     )
-    return card, store.new_session(SessionCreate(card_id=card["id"]))
+    session = store.new_session(SessionCreate(card_id=card["id"]))
+    with store.connection() as db:
+        db.execute("UPDATE sessions SET context_strategy='new_context' WHERE id=?", (session["id"],))
+    return card, store.session(session["id"])
 
 
 async def test_story_uses_subscription_and_commits_only_completed_rounds(tmp_path):

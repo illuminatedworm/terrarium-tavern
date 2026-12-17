@@ -123,7 +123,7 @@ function add(officialApi = false) {
   <p class="channel-provider-note muted">
     {{
       channel === 'chatgpt'
-        ? '官方渠道的剧情对话默认使用本地换窗，可在会话中改用云端 compact。参谋 agent 的整理方式单独设置。'
+        ? '官方渠道新建的剧情对话默认使用云端 compact，可在会话中改用本地换窗。参谋 agent 的整理方式单独设置。'
         : '普通渠道的剧情对话使用本地换窗。此处创建的连接保持普通渠道归属。'
     }}
   </p>
