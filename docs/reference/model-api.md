@@ -121,6 +121,17 @@ Google GenAI 原生模式不显示自定义断点字段、JSON 值与附加缓�
 
 本地控制的协议标记、Gemini 对象生命周期及降级行为见[缓存设计](../design/cache-control.md)。跟进间隔属于会话，时效属于当前模式的正文模型；两者的保存范围不同。
 
+## 剧情工具的参数约束
+
+[正文交付](story-tools.md#正文与收尾)采用无参数工具 `begin_story`。正文另用一次响应直接输出，之后回到工具阶段。任何渠道在写作响应中返回工具调用时，均拒收整段，不执行这些调用。
+
+- **OpenAI 官方渠道。** 官方 API Key 和 SIWC 对 `begin_story` 显式声明 [`strict:true`](https://developers.openai.com/api/docs/guides/function-calling#strict-mode)，其他函数保留可省略参数和默认值。工具目录变化后按[工具变更规则](../design/story.md#官方云端-compact)重新校验检查点。
+- **写作时的工具选择。** 仅直连 `https://api.openai.com/v1` 的官方 API Key、Responses、`gpt-6.3-astra`、云端提示缓存（`cache.mode=cloud`）同时满足时，写作请求设 `tool_choice=none`。保留全部工具定义，收尾恢复 `auto`。这与是否启用云端上下文整理无关。该组合的合成请求在切换前后仍复用了长前缀，符合 [OpenAI 提示缓存建议](https://developers.openai.com/api/docs/guides/prompt-caching)。订阅、本地断点、自定义地址和其他组合保持原选择方式。强制换窗仍优先指定 `new_context`。
+- **Google GenAI · Gemini 原生协议。** 含 `begin_story` 且允许自主选择工具的剧情请求使用 [`VALIDATED`](https://aistudio.google.com/docs/function-calling?generate-content=true#function_calling_modes)。约束适用于整次请求的函数声明，模型仍可用普通消息自然结束。显式缓存对象使用相同的选择模式。指定单个工具仍用 `ANY` 加允许名单，禁用工具仍用 `NONE`。不含正文工具的自动选择保持 `AUTO`。
+- 普通渠道的 Chat Completions、Responses 和 Anthropic Messages 保持原有声明。使用中转时需确认所选协议的支持范围。服务端拒绝参数会报告错误，不会自动降低约束重发。
+
+Chat Completions 回放纯文字回复时省略空的 `tool_calls` 数组，避免接入要求该字段至少有一项时拒绝收尾请求。实际调用与配对结果完整保留。Anthropic Messages 的正文回执、完成标记和纠正提示遵循[剧情消息适配默认值](../guides/message-adapter.md#角色和标签)。
+
 ## 原生回复与用量
 
 传输层保留 Anthropic `content` 和 Responses `output` 的块顺序、工具 ID、思考签名及加密推理，用于兼容来源的续答。编辑、脚本改写或切换模型来源后是否回放，由对应上下文记录层判定；通用剧情历史始终保留。

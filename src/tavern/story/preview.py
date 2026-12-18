@@ -12,24 +12,24 @@ class TurnPreview:
     def begin_segment(self):
         self.segment_started = False
         self.base_length = text_length(self.text)
-        self.base_breaks = self.breaks.copy()
+        self.leading = ""
 
-    def append_segment(self, text, *, breaks=()):
+    def append_segment(self, text: str) -> None:
         if not text:
             return
         if not self.segment_started:
+            if not text.strip():
+                self.leading += text
+                return
+            text = self.leading + text
             self.segment_started = True
             if self.base_length:
+                self.breaks.append(self.base_length)
                 text = SEPARATOR + text
-        offset = self.base_length + len(SEPARATOR) if self.base_length else 0
-        boundaries = [
-            *self.base_breaks,
-            *([self.base_length] if self.base_length else []),
-            *(offset + boundary for boundary in breaks),
-        ]
-        self.store.write_turn_draft(self.tid, text, breaks=boundaries if boundaries != self.breaks else None)
-        self.text += text
-        self.breaks = boundaries
+                self.store.write_turn_draft(self.tid, text, breaks=self.breaks.copy())
+                self.text += text
+                return
+        self.append(text)
 
     def append(self, text: str) -> None:
         if text:

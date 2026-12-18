@@ -221,7 +221,7 @@ async def test_other_agent_cannot_enable_search_through_request_flag(tmp_path):
 
 def test_provider_switch_preserves_portable_source_urls():
     from tavern.scripting.native_response import portable, prepare_messages
-    from tavern.story.delivery import committed_records
+    from tavern.story.delivery import committed_records, story_history
 
     message = {
         "role": "assistant",
@@ -242,7 +242,9 @@ def test_provider_switch_preserves_portable_source_urls():
             for cid in ("one", "two")
         ],
     }
-    projected = committed_records([delivery], "整篇处理后的正文", 2)
+    historical, _ = story_history([delivery])
+    projected = committed_records(historical, "整篇处理后的正文", 2)
+    assert projected[-1]["content"] == "整篇处理后的正文"
     assert projected[0]["content"].count("https://example.org/source") == 1
     assert len(delivery["tool_calls"]) == 2 and delivery["web_sources"] == message["web_sources"]
     assert message["content"] == "已查证"

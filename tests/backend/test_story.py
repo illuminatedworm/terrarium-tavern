@@ -93,16 +93,16 @@ class Model:
         if isinstance(response, Exception):
             raise response
         self.last_tool_calls = []
+        # A scripted paragraph stands for one open + write exchange. Explicit
+        # commentary and exact tool batches are never promoted to prose.
+        if "_story_text" in kwargs:
+            if kwargs["_story_text"]:
+                if not self.responses:
+                    self.responses.append("")
+            elif isinstance(response, str) and response:
+                self.responses.insert(0, response)
+                response = ("begin_story", {})
         if isinstance(response, dict):
-            response = copy.deepcopy(response)
-            if (
-                kwargs.get("_submit_story")
-                and response.get("content")
-                and not response.pop("commentary", False)
-            ):
-                response.setdefault("calls", []).insert(
-                    0, ("submit_story", {"content": response.pop("content")})
-                )
             self.last_tool_calls = [
                 SimpleNamespace(id=f"call{len(self.requests)}-{i}", name=name, arguments=json.dumps(args))
                 for i, (name, args) in enumerate(response.get("calls", []))
@@ -119,17 +119,7 @@ class Model:
             self.last_completion = ResponseCompletion("tools", "tool_calls")
             return SimpleNamespace(content="", usage={}, finish_reason="tool_calls")
         self.last_completion = ResponseCompletion("end", "stop")
-        if response and kwargs.get("_submit_story"):
-            self.last_tool_calls = [
-                SimpleNamespace(
-                    id=f"story{len(self.requests)}",
-                    name="submit_story",
-                    arguments=json.dumps({"content": response}),
-                )
-            ]
-        return SimpleNamespace(
-            content="" if self.last_tool_calls else response, usage={}, finish_reason="stop"
-        )
+        return SimpleNamespace(content=response, usage={}, finish_reason="stop")
 
     async def close(self):
         self.closed = True
@@ -202,29 +192,33 @@ def native_reply(api, calls=(), text="", marker=""):
     return {"id": "resp_fixture", "model": "fixture", "output": output, "status": "completed", "usage": {}}
 
 
-def story_reply(api, text="正文", *, calls=()):
-    reply = native_reply(api, [("story", "submit_story", {"content": text}), *calls])
-    if api == "chat_completions":
-        reply["choices"][0]["finish_reason"] = "stop"
-    elif api == "anthropic":
-        reply["stop_reason"] = "end_turn"
-    return reply
+def story_reply(api, step, text="正文"):
+    """One wire response in a standalone open, write, end exchange."""
+    if step == 0:
+        return native_reply(api, [("story", "begin_story", {})])
+    if step == 1:
+        return native_reply(api, text=text)
+    assert step == 2
+    return native_reply(api)
 
 
 def tool_exchanges(trace):
-    # The opt-in experimental text transport is not a business operation.
-    protocol_ids = {
-        call["id"]
-        for item in trace
-        for call in item["message"].get("tool_calls", [])
-        if call["function"]["name"] in ("kemini_emit_story", "submit_story")
-    }
-    return [
-        item
-        for item in trace
-        if any(call["id"] not in protocol_ids for call in item["message"].get("tool_calls", []))
-        or (item["message"]["role"] == "tool" and item["message"].get("tool_call_id") not in protocol_ids)
-    ]
+    # IDs may be reused by the next model after a resume. Match results to
+    # their own assistant batch, just as the runtime does.
+    result, business = [], set()
+    for item in trace:
+        message = item["message"]
+        if message["role"] == "assistant":
+            business = {
+                c["id"]
+                for c in message.get("tool_calls", [])
+                if c["function"]["name"] not in ("kemini_emit_story", "submit_story", "begin_story")
+            }
+            if business:
+                result.append(item)
+        elif message["role"] == "tool" and message["tool_call_id"] in business:
+            result.append(item)
+    return result
 
 
 def test_tool_result_field_options(story):
@@ -454,7 +448,7 @@ async def test_visuals_are_opt_in_and_follow_atomic_reply_versions(story):
         result, current = await turn(
             service,
             unchanged,
-            Model({"content": "图形随正文保存。" * 20, "commentary": True}),
+            Model("图形随正文保存。" * 20),
             resume_turn_id=failed["id"],
             operation_id="visual-resume",
         )
@@ -551,7 +545,7 @@ async def test_tools_handoff_rollover_and_recovery(story):
                 db.execute(
                     "SELECT count(*) FROM story_trace WHERE json_extract(payload,'$.role')='tool'"
                 ).fetchone()[0]
-                == 5  # Four maintenance results and one accepted story delivery.
+                == 5  # Four maintenance results and one opening receipt.
             )
         follow = Model("第二天如约而至。")
         result2, _ = await turn(service, current, follow)
@@ -640,13 +634,14 @@ async def test_mvu_tool_schema_stays_stable_and_runtime_rejects_unrequested_call
         )
 
         required = Model(
-            {"content": "先交付的正文", "calls": [("read_state", {})]},
+            "先交付的正文",
+            ("read_state", {}),
             ("patch_state", {"operations": operations, "comment": "能量变化"}),
             "",
         )
         result, current = await turn(service, current, required, update_variables=True)
         assert result["status"] == "committed", result["error"]
-        assert len(required.requests) == 3
+        assert len(required.requests) == 5
         assert {tool["function"]["name"] for tool in required.requests[0]["extra_body"]["tools"]} == names
         messages = required.requests[0]["messages"]
         input_index = max(
@@ -666,7 +661,7 @@ async def test_mvu_tool_schema_stays_stable_and_runtime_rejects_unrequested_call
         result, _ = await turn(service, current, repeated, update_variables=True)
         assert result["status"] == "committed", result["error"]
         returns = [
-            json.loads(m["content"]) for m in repeated.requests[-1]["messages"] if m["role"] == "tool"
+            json.loads(m["content"]) for m in repeated.requests[-3]["messages"] if m["role"] == "tool"
         ][-2:]
         assert returns[0]["data"]["saved_to_draft"] is True
         assert returns[1]["data"]["saved_to_draft"] is True
@@ -716,7 +711,7 @@ async def test_failed_model_request_resumes_complete_tool_exchanges_after_reopen
         )
         await service.story.tasks[resumed["id"]]
         assert reopened.turn(resumed["id"])["status"] == "committed"
-        assert len(model.requests) == 1
+        assert len(model.requests) == 3
         sent = model.requests[0]["messages"]
         exchanges = [m for m in sent if m["role"] == "tool" or m.get("tool_calls")]
         assert [m["role"] for m in exchanges] == ["assistant", "tool", "assistant", "tool"]
@@ -733,7 +728,7 @@ async def test_failed_model_request_resumes_complete_tool_exchanges_after_reopen
             item["name"]
             for item in turn_items(reopened, session["id"], resumed["id"])
             if item["kind"] == "tool"
-        ] == ["read_history", "write_note", "submit_story"]
+        ] == ["read_history", "write_note", "begin_story"]
     finally:
         await service.close()
 
@@ -751,7 +746,7 @@ async def test_failed_request_after_rollover_resumes_new_window_without_replayin
             service,
             session,
             Model(
-                ("submit_story", {"content": "她答应明天在钟楼见。"}),
+                "她答应明天在钟楼见。",
                 ("write_handoff", {"current": [current_point]}),
                 ("new_context", {"handoff": proposal, "keep_recent": 0}),
                 RuntimeError("model disconnected"),
@@ -972,10 +967,8 @@ async def test_native_wire_and_atomic_handoff_on_invalid_arguments(story, monkey
                         "status": "completed",
                     }
                 ]
-            elif len(calls) == 2:
-                output = story_reply("responses")["output"]
             else:
-                output = native_reply("responses")["output"]
+                output = story_reply("responses", len(calls) - 2)["output"]
             return sdk_httpx.Response(
                 200,
                 json={
@@ -1005,7 +998,8 @@ async def test_native_wire_and_atomic_handoff_on_invalid_arguments(story, monkey
             }
             finish = "tool_calls"
         else:
-            message, finish = story_reply("chat_completions")["choices"][0]["message"], "stop"
+            part = story_reply("chat_completions", len(calls) - 2)["choices"][0]
+            message, finish = part["message"], part["finish_reason"]
         return sdk_httpx.Response(
             200,
             json={
@@ -1348,7 +1342,7 @@ async def test_real_index_tool_lore_shares_presence_and_cooldown_without_duplica
         # The next automatic query must reuse the tool body still in history.
         model = Model(("recall_lore", {"query": "旧港"}), "船只仍在旧港。")
         current = await follow("我走进旧港。", model)
-        messages = model.requests[-1]["messages"]
+        messages = model.requests[-3]["messages"]
         assert not any(
             "旧港的船只明晨出发。" in m.get("content", "") for m in messages if m["role"] == "system"
         )
@@ -1378,7 +1372,7 @@ async def test_real_index_tool_lore_shares_presence_and_cooldown_without_duplica
         current = await follow("我在旧港等候。", model)
         assert current["snapshot"]["lore"]["port"] == {"present": False, "removed_at": 3}
         assert current["snapshot"]["lore_injections"] == []
-        outputs = [json.loads(m["content"]) for m in model.requests[-1]["messages"] if m["role"] == "tool"]
+        outputs = [json.loads(m["content"]) for m in model.requests[-3]["messages"] if m["role"] == "tool"]
         assert outputs[-1]["data"]["matches"] == []
 
         model = Model("新一轮的旧港钟声响起。")
@@ -1491,7 +1485,8 @@ async def test_real_mvu_state_survives_failed_request_resume(tmp_path):
             service,
             session,
             Model(
-                {"content": "洛伊带你来到观测窗。", "calls": [("read_history", {"ref": "H3"})]},
+                "洛伊带你来到观测窗。",
+                ("read_history", {"ref": "H3"}),
                 ("read_state", {}),
                 (
                     "patch_state",
@@ -1684,7 +1679,7 @@ async def test_long_history_is_complete_and_fact_sources_need_only_be_valid(stor
         assert owner.state["notes"]["事实"] == note
 
 
-async def test_submit_story_appends_across_resume_and_rollover_with_one_history_reference(story):
+async def test_begin_story_appends_across_resume_and_rollover_with_one_history_reference(story):
     from tavern.core.story_segments import join_segments, validate_segments
     from tavern.storage.transfer import ExportSelection, export_package, read_package
     from tavern.story.activity import message_items
@@ -1718,12 +1713,12 @@ async def test_submit_story_appends_across_resume_and_rollover_with_one_history_
         ("read_state", {}),
         {
             "content": "先核对资料。",
-            "commentary": True,
-            "calls": [("submit_story", {"content": "第一段🙂。"})],
+            "calls": [("begin_story", {})],
         },
+        "第一段🙂。",
         ("read_history", {"ref": "H3"}),
         ("write_note", {"key": "事实", "content": "第一段的事实", "kind": "fact", "sources": ["H3"]}),
-        ("submit_story", {"content": "第二段。"}),
+        "第二段。",
         RuntimeError("connection lost after story receipt"),
     )
     try:
@@ -1731,25 +1726,14 @@ async def test_submit_story_appends_across_resume_and_rollover_with_one_history_
         assert failed["status"] == "error" and unchanged["head"] == session["head"]
         assert failed["draft"] == "第一段🙂。\n\n第二段。"
         assert failed["draft_breaks"] == [6]
-        receipt = next(
-            json.loads(m["content"])
-            for m in first.requests[2]["messages"]
-            if m["role"] == "tool" and json.loads(m["content"]).get("data", {}).get("saved_to_draft")
-        )
-        assert receipt["ok"] is True
-        assert receipt["data"]["saved_to_draft"] is True
-        assert receipt["data"]["ref"] == "H3"
-        assert any('"text":"第一段🙂。"' in m.get("content", "") for m in first.requests[3]["messages"])
+        assert any("本轮正文 H3 已接收 1/3 段" in m["content"] for m in first.requests[3]["messages"])
+        assert any('"text":"第一段🙂。"' in m.get("content", "") for m in first.requests[4]["messages"])
         resumed_model = Model(
             ("new_context", {"handoff": handoff("开场前情"), "keep_recent": 0}),
-            {
-                "calls": [
-                    ("submit_story", {"content": "第三段。"}),
-                    ("read_history", {"ref": "H3"}),
-                    ("submit_story", {"content": "第四段不接收。"}),
-                ]
-            },
-            {"content": "本轮正文已输出完毕，我现在直接结束回复。", "commentary": True},
+            "第三段。",
+            ("read_history", {"ref": "H3"}),
+            ("begin_story", {}),
+            {"content": "本轮正文已输出完毕，我现在直接结束回复。"},
         )
         resumed, current = await turn(
             service, session, resumed_model, operation_id="submit-resume", resume_turn_id=failed["id"]
@@ -1771,7 +1755,7 @@ async def test_submit_story_appends_across_resume_and_rollover_with_one_history_
             resumed_model.requests[1]["messages"], ensure_ascii=False
         ).replace("\\n", "\n")
         errors = [
-            json.loads(m["content"]) for m in resumed_model.requests[2]["messages"] if m["role"] == "tool"
+            json.loads(m["content"]) for m in resumed_model.requests[-1]["messages"] if m["role"] == "tool"
         ]
         assert errors[-1]["error"]["code"] == "STORY_LIMIT_REACHED"
         assert errors[-2]["data"]["text"] == raw
@@ -1786,13 +1770,8 @@ async def test_submit_story_appends_across_resume_and_rollover_with_one_history_
             [],
             trace=load_trace(store, session["id"], current["messages"]),
         )
-        delivered = [
-            json.loads(c["function"]["arguments"])["content"]
-            for m in compiled["messages"]
-            for c in m.get("tool_calls", [])
-            if c["function"]["name"] == "submit_story"
-        ]
-        assert delivered == [output["model"], "第四段不接收。"]
+        assert [m.get("content") for m in compiled["messages"]].count(output["model"]) == 1
+        assert "submit_story" not in str(compiled["messages"])
         fork = store.fork_session(current["id"], current["head"], current["revision"])
         assert fork["messages"][-1]["story_segments"] == output["story_segments"]
         assert note_view(fork["snapshot"]["story"]["notes"]["事实"], fork["messages"])["sources"] == ["H3"]
@@ -1804,82 +1783,65 @@ async def test_submit_story_appends_across_resume_and_rollover_with_one_history_
         with pytest.raises(ValueError, match="分段边界"):
             validate_segments({"raw": [1], "display": [1]}, "🙂\n\n后文", "🙂\n\n后文")
         items = message_items(store, current["id"], [current["head"]])[current["head"]]
-        notes = [i for i in items if i["kind"] == "assistant"]
+        assert [i["details"]["content"] for i in items if i.get("is_story")] == [
+            "第一段🙂。",
+            "第二段。",
+            "第三段。",
+        ]
+        notes = [i for i in items if i["kind"] == "assistant" and not i["is_story"]]
         assert [i["details"]["content"] for i in notes] == [
             "先核对资料。",
             "本轮正文已输出完毕，我现在直接结束回复。",
         ]
         assert all(not i["is_story"] for i in notes)
         # A normal textual ending cannot silently become the next story.
-        missing, after_missing = await turn(
-            service, current, Model({"content": "只有备注。", "commentary": True})
-        )
-        assert missing["status"] == "error" and "submit_story" in missing["error"]
+        missing, after_missing = await turn(service, current, Model({"content": "只有备注。"}))
+        assert missing["status"] == "error" and "begin_story" in missing["error"]
         assert after_missing["head"] == current["head"] and missing["draft"] == ""
     finally:
         await service.close()
 
 
-async def test_plain_story_fallback_survives_required_work_and_follows_the_committed_branch(story):
-    from tavern.story.state import rollover
-
-    warning = (
-        "Runtime 已接收刚才以普通文本输出的正文。这是对错误执行的兜底处理，"
-        "后续正文必须用 submit_story 提交，已接收的内容无需重发。"
-    )
+async def test_unopened_text_is_only_a_note_and_mixed_writing_never_executes_on_resume(story):
     store, session = story
     service = runtime(store)
-    prose = "雾" * 99 + "\n🌙"
-    first = Model({"content": prose, "commentary": True})
     try:
-        short = Model({"content": "只有备注。 " * 19 + "只是备注", "commentary": True})
-        missing, unchanged = await turn(service, session, short, operation_id="plain-story-short")
-        assert missing["status"] == "error" and "submit_story" in missing["error"]
+        note = "我先解释一下接下来要核对哪些资料。" * 20
+        missing, unchanged = await turn(service, session, Model({"content": note}))
+        assert missing["status"] == "error" and "begin_story" in missing["error"]
         assert missing["draft"] == "" and unchanged["head"] == session["head"]
-
-        failed, unchanged = await turn(service, session, first, update_variables=True)
-        assert failed["status"] == "error" and "patch_state" in failed["error"]
-        assert len(first.requests) == 1 and unchanged["head"] == session["head"]
-        assert failed["draft"] == prose and failed["resumable"]
-
-        resumed = Model(
-            ("new_context", {"keep_recent": 2}),
-            ("patch_state", {"operations": [], "comment": "变量无变化"}),
-            "灯灭了。",
+        patch = ("patch_state", {"operations": [], "comment": "must not run"})
+        model = Model(
+            {"calls": [patch, ("begin_story", {})]},
+            ("begin_story", {}),
+            {"content": "这段不能进草稿", "calls": [patch, patch], "finish_reason": "stop"},
         )
+        failed, unchanged = await turn(service, session, model, update_variables=True, operation_id="mixed")
+        assert failed["status"] == "error" and "夹带" in failed["error"]
+        assert len(model.requests) == 3 and "MIXED_STORY_CALLS" in str(model.requests[1])
+        progress = store.story_progress(failed["id"])
+        assert progress["awaiting_story"] and not progress["story"] and not progress["patch_state_done"]
+        assert failed["draft"] == ""
+        assert "这段不能进草稿" not in str(progress["new_trace"])
+        resumed = Model("短。", ("patch_state", {"operations": [], "comment": "合法收尾"}), "")
         result, current = await turn(
             service,
             unchanged,
             resumed,
             update_variables=True,
             resume_turn_id=failed["id"],
-            operation_id="plain-story-resume",
+            operation_id="mixed-retry",
         )
         assert result["status"] == "committed", result["error"]
-        assert current["messages"][-1]["raw"] == prose + "\n\n灯灭了。"
-        for request in resumed.requests:
-            contents = [m.get("content") for m in request["messages"]]
-            assert contents.count(warning) == 1 and sum(content.count(prose) for content in contents) == 1
-
-        before = store.fork_session(current["id"], session["head"], current["revision"])
-        after = store.fork_session(current["id"], current["head"], current["revision"])
-        for branch, expected in ((before, 0), (after, 1)):
-            history, snapshot = branch["messages"], branch["snapshot"]
-            rollover(snapshot["story"], history, None, 0)
-            settings = store.settings()
-            for strategy in ("new_context", "openai_compact"):
-                settings.context_strategy = strategy
-                compiled = compile_window(
-                    store.session_card(branch["id"])["document"],
-                    branch,
-                    history,
-                    snapshot,
-                    "继续",
-                    settings,
-                    [],
-                    trace=load_trace(store, branch["id"], history),
-                )
-                assert [m.get("content") for m in compiled["messages"]].count(warning) == expected
+        assert current["messages"][-1]["raw"] == "短。"
+        assert len(resumed.requests) == 3 and resumed.requests[0]["_story_text"]
+        assert "must not run" not in str(resumed.requests)
+        assert "兜底处理" not in str(resumed.requests)
+        assert [
+            e["payload"]["name"]
+            for e in store.events(result["id"])
+            if e["kind"] == "story_tool" and "duration_s" in e["payload"]
+        ] == ["patch_state"]
     finally:
         await service.close()
 
@@ -1931,7 +1893,7 @@ async def test_empty_note_and_history_search_results_are_minimal(story):
     try:
         result, _ = await turn(service, session, model)
         assert result["status"] == "committed", result["error"]
-        results = [json.loads(m["content"]) for m in model.requests[-1]["messages"] if m["role"] == "tool"]
+        results = [json.loads(m["content"]) for m in model.requests[-3]["messages"] if m["role"] == "tool"]
         assert results == [{"ok": True, "data": {"matches": []}}] * 2
     finally:
         await service.close()
@@ -2346,7 +2308,7 @@ async def test_forced_rollover_vetoes_reply_and_mutations_then_resumes(story, mo
         "换窗后继续回应玩家。",
     )
     try:
-        premature = Model("这条正文必须被否决")
+        premature = Model({"content": "这条正文必须被否决"})
         failed, _ = await turn(service, session, premature)
         assert failed["status"] == "error" and len(premature.requests) == 1
         assert store.story_progress(failed["id"])["story"] is None

@@ -14,7 +14,7 @@ from tavern.storage.store import Store
 from tavern.story.activity import turn_items
 from tavern.story.context import load_trace
 from tavern.story.recovery import PROGRESS_VERSION
-from tavern.story.tools import AgentTools, Story
+from tavern.story.tools import AgentTools
 from tests.backend.test_story import (
     Model,
     current_text,
@@ -57,10 +57,8 @@ async def test_retry_filters_mixed_failures_from_native_wire_activity_and_commit
             )
         elif len(requests) == 2:
             payload = native_reply(api, [("read", "read_state", {})], marker="DEPENDENT_NATIVE")
-        elif len(requests) in (4, 6 if api in ("responses", "gemini") else 5):
-            payload = story_reply(api, "完成正文")
         else:
-            payload = native_reply(api, text="收尾完成。")
+            payload = story_reply(api, (len(requests) - 4) % 3, "完成正文")
         return httpx.Response(200, json=payload, headers={"x-codex-turn-state": "source-route"})
 
     async def factory(settings, capture=None, *, request_context=None):
@@ -115,7 +113,7 @@ async def test_retry_filters_mixed_failures_from_native_wire_activity_and_commit
         await service.story.tasks[resumed["id"]]
         result = store.turn(resumed["id"])
         assert result["status"] == "committed", result["error"]
-        assert len(requests) == (5 if api in ("responses", "gemini") else 4)
+        assert len(requests) == 6
         body = requests[3].content.decode()
         assert "BAD_ARGUMENT" not in body and '"bad"' not in body
         assert "MIXED_NATIVE" not in body and "DEPENDENT_NATIVE" not in body
@@ -128,7 +126,7 @@ async def test_retry_filters_mixed_failures_from_native_wire_activity_and_commit
         assert [(i["name"], i["status"]) for i in items] == [
             ("write_handoff", "returned"),
             ("read_state", "returned"),
-            ("submit_story", "returned"),
+            ("begin_story", "returned"),
         ]
         current = store.session(session["id"])
         memory = current["snapshot"]["story"]
@@ -142,7 +140,7 @@ async def test_retry_filters_mixed_failures_from_native_wire_activity_and_commit
         )
         await service.story.tasks[following["id"]]
         assert store.turn(following["id"])["status"] == "committed"
-        assert "BAD_ARGUMENT" not in requests[5 if api in ("responses", "gemini") else 4].content.decode()
+        assert "BAD_ARGUMENT" not in requests[6].content.decode()
     finally:
         await service.close()
 
@@ -154,10 +152,8 @@ async def test_retry_drops_failed_maintenance_and_survives_another_failure(tmp_p
             service,
             session,
             Model(
-                {
-                    "content": "应保留的唯一正文",
-                    "calls": [("write_handoff", {"content": "FAILED_PROPOSAL", "reason": "extra"})],
-                },
+                "应保留的唯一正文",
+                ("write_handoff", {"content": "FAILED_PROPOSAL", "reason": "extra"}),
                 ("read_history", {"reason": "missing ref"}),
                 RuntimeError("disconnected"),
             ),
@@ -182,15 +178,9 @@ async def test_retry_drops_failed_maintenance_and_survives_another_failure(tmp_p
             for m in retry_model.requests[0]["messages"]
             for c in m.get("tool_calls", [])
         ]
-        assert retained_calls == ["submit_story"]
+        assert retained_calls == ["begin_story"]
         assert "FAILED_PROPOSAL" not in json.dumps(retry_model.requests)
-        stories = [
-            json.loads(c["function"]["arguments"])["content"]
-            for m in retry_model.requests[0]["messages"]
-            for c in m.get("tool_calls", [])
-            if c["function"]["name"] == "submit_story"
-        ]
-        assert stories == ["应保留的唯一正文"]
+        assert [m.get("content") for m in retry_model.requests[0]["messages"]].count("应保留的唯一正文") == 1
         assert store.story_progress(failed["id"]) == saved
         final_model = Model("")
         service.story.provider_factory = lambda: final_model
@@ -210,7 +200,7 @@ async def test_retry_drops_failed_maintenance_and_survives_another_failure(tmp_p
             c["function"]["name"]
             for m in final_model.requests[0]["messages"]
             for c in m.get("tool_calls", [])
-        ] == ["submit_story"]
+        ] == ["begin_story"]
     finally:
         await service.close()
 
@@ -223,27 +213,23 @@ async def test_retry_keeps_unfinished_call_but_drops_its_failed_batch_sibling(tm
             from tavern.scripting.native_response import ResponseCompletion
 
             self.requests.append(copy.deepcopy(messages))
-            calls = (
-                [
-                    ("story", "submit_story", {"content": "续接正文"}),
-                    ("reused", "read_history", {"ref": "H2"}),
-                ]
-                if len(self.requests) == 1
-                else [
+            step = len(self.requests)
+            calls = {
+                1: [("story", "begin_story", {})],
+                2: [],
+                3: [("reused", "read_history", {"ref": "H2"})],
+                4: [
                     ("bad", "read_history", {"reason": "missing ref"}),
                     ("accepted", "write_handoff", handoff("MEMORY_A", through=None)),
-                    # A result in the previous response cannot complete this
-                    # unfinished call merely because its provider ID is reused.
+                    # A reused ID must not match the result from the previous response.
                     ("reused", "write_handoff", handoff("MEMORY_B", through=None)),
-                ]
-            )
+                ],
+            }[step]
             self.last_tool_calls = [
                 SimpleNamespace(id=cid, name=name, arguments=json.dumps(args)) for cid, name, args in calls
             ]
-            self.last_completion = ResponseCompletion(
-                "tools" if len(self.requests) == 1 else "end", "fixture"
-            )
-            return SimpleNamespace(content="", usage={}, finish_reason="stop")
+            self.last_completion = ResponseCompletion("tools" if step in (1, 3) else "end", "fixture")
+            return SimpleNamespace(content="续接正文" if step == 2 else "", usage={}, finish_reason="stop")
 
     original = AgentTools.execute
     interrupted, executed = False, []
@@ -281,7 +267,7 @@ async def test_retry_keeps_unfinished_call_but_drops_its_failed_batch_sibling(tm
         assert len(model.requests) == 1
         sent = model.requests[0]["messages"]
         assert [(c["id"], c["function"]["name"]) for m in sent for c in m.get("tool_calls", [])] == [
-            ("story", "submit_story"),
+            ("story", "begin_story"),
             ("reused", "read_history"),
             ("accepted", "write_handoff"),
             ("reused", "write_handoff"),
@@ -316,26 +302,8 @@ async def test_unicode_story_resume_decodes_unfinished_call_with_saved_format(
         )
     else:
         encoded_first, encoded_last = "前段⟦1F642⟧", "再接⟦4E00 6BB5⟧。"
-    original = AgentTools.execute
-    interrupted = False
-
-    async def execute(tools, name, arguments):
-        nonlocal interrupted
-        if isinstance(arguments, Story) and arguments.content == last and not interrupted:
-            interrupted = True
-            raise RuntimeError("interrupted before receipt")
-        return await original(tools, name, arguments)
-
-    monkeypatch.setattr(AgentTools, "execute", execute)
     try:
-        initial = Model(
-            {
-                "calls": [
-                    ("submit_story", {"content": encoded_first}),
-                    ("submit_story", {"content": encoded_last}),
-                ]
-            }
-        )
+        initial = Model(encoded_first, ("begin_story", {}), RuntimeError("interrupted before receipt"))
         with monkeypatch.context() as settings_override:
             if old_checkpoint:
                 settings_override.setattr("tavern.story.runtime.new_story_format", lambda *_: "unicode_full")
@@ -344,11 +312,40 @@ async def test_unicode_story_resume_decodes_unfinished_call_with_saved_format(
         progress = store.story_progress(failed["id"])
         assert progress["story"]["content"] == first and progress["version"] == PROGRESS_VERSION
         assert progress["story_format"] == ("unicode_full" if old_checkpoint else "unicode_partial")
-        assert next(item["message"] for item in progress["new_trace"] if item["message"].get("tool_calls"))[
-            "tool_calls"
-        ][1]["function"]["arguments"] == json.dumps({"content": encoded_last})
+        assert progress["awaiting_story"]
         if old_checkpoint:
+            # A v6 batch was interrupted after decoding its first call. Preserve
+            # the raw second call so the compatibility executor must decode it.
+            receipt = next(m["_story_received"] for m in progress["continuation"] if "_story_received" in m)
+            old_batch = [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "_story_call_id": "a",
+                    "_story_received": receipt,
+                    "_story_segments": {"a": 1},
+                    "_unicode_story_arguments": {"a": json.dumps({"content": first})},
+                    "tool_calls": [
+                        {
+                            "id": key,
+                            "type": "function",
+                            "function": {"name": "submit_story", "arguments": json.dumps({"content": value})},
+                        }
+                        for key, value in (("a", encoded_first), ("b", encoded_last))
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "a",
+                    "content": '{"ok":true,"data":{"saved_to_draft":true}}',
+                },
+            ]
+            progress["continuation"] = old_batch
+            progress["new_trace"] = [
+                {"window_id": progress["snapshot"]["story"]["window"]["id"], "message": m} for m in old_batch
+            ]
             progress["version"] = 6
+            del progress["awaiting_story"], progress["replay_submission"]
             progress["unicode_story"] = True
             del progress["story_format"]
             store.save_story_progress(failed["id"], progress)
@@ -367,7 +364,7 @@ async def test_unicode_story_resume_decodes_unfinished_call_with_saved_format(
     settings.shared.unicode_story_enabled = False
     store.save_settings(settings)
     service = runtime(store)
-    model = Model("")
+    model = Model("") if old_checkpoint else Model(encoded_last, "")
     service.story.provider_factory = lambda: model
     try:
         resumed = service.story.submit(
@@ -384,12 +381,14 @@ async def test_unicode_story_resume_decodes_unfinished_call_with_saved_format(
         assert result["status"] == "committed", result["error"]
         sent = model.requests[0]
         assert sent["extra_body"]["tools"] == initial.requests[0]["extra_body"]["tools"]
-        assert [
-            json.loads(c["function"]["arguments"])["content"]
-            for m in sent["messages"]
-            for c in m.get("tool_calls", [])
-            if c["function"]["name"] == "submit_story"
-        ] == [first, last]
+        assert sent["_story_text"] is (not old_checkpoint)
+        replay = model.requests[-1]["messages"]
+        assert [m["content"] for m in replay if m["role"] == "assistant" and m.get("content")] == [
+            session["messages"][0]["raw"],
+            first,
+            last,
+        ]
+        assert "submit_story" not in str(replay) and encoded_last not in str(replay)
         current = store.session(session["id"])
         assert current["messages"][-1]["raw"] == first + "\n\n" + last
         assert current["unicode_story"]

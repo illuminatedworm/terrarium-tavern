@@ -336,7 +336,7 @@ async def test_story_requests_keep_old_breakpoints_across_committed_turns(tmp_pa
     def route(request):
         body = json.loads(request.content)
         seen.append(body)
-        payload = story_reply(api, "OK") if api != "responses" or len(seen) % 2 == 1 else reply(api)
+        payload = story_reply(api, (len(seen) - 1) % 3, "OK")
         if not body.get("stream"):
             return httpx.Response(200, json=payload)
         if api == "responses":
@@ -379,7 +379,7 @@ async def test_story_requests_keep_old_breakpoints_across_committed_turns(tmp_pa
             result = store.turn(turn["id"])
             assert result["status"] == "committed", result["error"]
             session = store.session(session["id"])
-        story_requests = seen[::2] if api == "responses" else seen
+        story_requests = seen[::3]
         assert [len(marked(body, api)) for body in story_requests] == [1, 2, 3]
         assert marked(seen[0], api)[0] == marked(seen[-1], api)[0]
     finally:

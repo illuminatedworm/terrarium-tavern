@@ -269,58 +269,34 @@ def events(api):
 
 
 def story_tools(cfg):
-    delivery = next(t for t in tool_definitions({}, settings=cfg) if t["function"]["name"] == "submit_story")
+    delivery = next(t for t in tool_definitions({}, settings=cfg) if t["function"]["name"] == "begin_story")
     return [*TOOLS, delivery]
 
 
-def submission_reply(api):
+def writing_reply(api):
     payload = reply(api)
     content = "<thinking>创作安排</thinking>OK<disclaimer>声明</disclaimer>"
-    arguments = json.dumps({"content": content}, ensure_ascii=False)
     if api == "chat_completions":
-        call = {
-            "index": 0,
-            "id": "call1",
-            "type": "function",
-            "function": {"name": "submit_story", "arguments": arguments},
-        }
-        payload["choices"] = [
-            {"message": {"content": "", "tool_calls": [call]}, "finish_reason": "tool_calls"}
-        ]
-        stream = [
-            {"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]},
-            {"usage": payload["usage"]},
-        ]
+        payload["choices"][0]["message"]["content"] = content
+        stream = events(api)
+        stream[0]["choices"][0]["delta"]["content"] = content
     elif api == "responses":
-        item = {
-            "type": "function_call",
-            "id": "fc1",
-            "call_id": "call1",
-            "name": "submit_story",
-            "arguments": arguments,
-        }
-        payload["output"] = [item]
+        item = payload["output"][0]
+        item["phase"] = "final_answer"
+        item["content"][0]["text"] = content
         stream = [
-            {"type": "response.output_item.added", "output_index": 0, "item": {**item, "arguments": ""}},
-            {"type": "response.function_call_arguments.delta", "item_id": "fc1", "delta": arguments},
+            {"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
+            {"type": "response.output_text.delta", "output_index": 0, "delta": content},
             {"type": "response.completed", "response": payload},
         ]
     elif api == "anthropic":
-        item = {"type": "tool_use", "id": "call1", "name": "submit_story", "input": {"content": content}}
-        payload.update(content=[item], stop_reason="tool_use")
-        stream = [
-            {"type": "message_start", "message": {**payload, "content": []}},
-            {"type": "content_block_start", "index": 0, "content_block": {**item, "input": {}}},
-            {"type": "content_block_delta", "index": 0, "delta": {"partial_json": arguments}},
-            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
-            {"type": "message_stop"},
-        ]
+        payload["content"][0]["text"] = content
+        stream = events(api)
+        stream[1]["content_block"]["text"] = content
     else:
-        payload["candidates"][0]["content"]["parts"] = [
-            {"functionCall": {"name": "submit_story", "args": {"content": content}}}
-        ]
+        payload["candidates"][0]["content"]["parts"] = [{"text": content}]
         stream = [payload]
-    return payload, stream
+    return payload, stream, content
 
 
 @pytest.mark.parametrize("api", APIS)
@@ -336,7 +312,7 @@ def submission_reply(api):
 async def test_mode_controls_wire_and_preserves_content_tools_and_usage(api, mode, entry, streamed):
     cfg = config(api, model_request_mode=mode)
     cfg.kemini = KeminiConfig(enabled=True, normal_disclaimer_enabled=True)
-    payload, stream = submission_reply(api)
+    payload, stream, content = writing_reply(api)
     sent = []
 
     def route(request):
@@ -344,7 +320,7 @@ async def test_mode_controls_wire_and_preserves_content_tools_and_usage(api, mod
         sent.append(body)
         assert "完整原文，包含末尾" in str(body)
         declared = str(body["tools"])
-        assert "lookup" in declared and "submit_story" in declared and TOOL_NAME not in declared
+        assert "lookup" in declared and "begin_story" in declared and TOOL_NAME not in declared
         if api == "gemini":
             assert (":streamGenerateContent" in request.url.path) is streamed
             assert (request.url.params.get("alt") == "sse") is streamed
@@ -358,18 +334,15 @@ async def test_mode_controls_wire_and_preserves_content_tools_and_usage(api, mod
         chunks = []
         if entry == "complete":
             response = await p.chat_complete_with_preview(
-                MESSAGES, chunks.append, tools=tools, _submit_story=True
+                MESSAGES, chunks.append, tools=tools, _story_text=True
             )
-            assert not response.content
+            assert response.content == content
         else:
-            chunks = [chunk async for chunk in p.chat(MESSAGES, tools=tools, _submit_story=True)]
-        # Streaming previews show prose only. The agent still needs the complete
-        # submission, including the auxiliary sections, for final validation.
-        assert "".join(chunks) == ("OK" if streamed else "")
-        assert p.last_completion.action == "tools"
-        (call,) = p.last_tool_calls
-        assert call.name == "submit_story"
-        text, parts, error = split_auxiliary(json.loads(call.arguments)["content"], cfg.kemini)
+            chunks = [chunk async for chunk in p.chat(MESSAGES, tools=tools, _story_text=True)]
+        # Plain deltas are filtered only in a live preview. Non-stream chat returns the whole result.
+        assert "".join(chunks) == ("OK" if streamed else content if entry == "chat" else "")
+        assert p.last_completion.action == "end" and not p.last_tool_calls
+        text, parts, error = split_auxiliary(content, cfg.kemini)
         assert text == "OK" and error is None
         assert parts == [{"kind": "thinking", "text": "创作安排"}, {"kind": "disclaimer", "text": "声明"}]
         assert (p.last_native_response is not None) == (api in ("responses", "anthropic"))
@@ -574,30 +547,30 @@ async def test_complete_preview_keeps_full_response_and_usage(api):
     else:
         cfg.kemini.enabled = True
 
-        def function_chunk(call):
-            candidate = {"content": {"role": "model", "parts": [{"functionCall": call}]}}
-            return {"candidates": [candidate]}
-
         wire_events = [
             {"candidates": [{"finishReason": "STOP"}]},
-            function_chunk({"name": "submit_story", "args": {"content": "OK"}}),
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [{"text": "private", "thought": True}, {"text": "OK"}],
+                        }
+                    }
+                ]
+            },
             {"usageMetadata": reply(api)["usageMetadata"]},
         ]
     chunks = []
     async with provider(cfg, lambda _: sse(events=wire_events)) as p:
         p.operation_purpose = "narrative"
-        submission = api == "gemini"
         response = await p.chat_complete_with_preview(
-            MESSAGES, chunks.append, tools=story_tools(cfg) if submission else TOOLS, _submit_story=submission
+            MESSAGES, chunks.append, tools=story_tools(cfg), _story_text=True
         )
-        assert "".join(chunks) == "OK"
+        # An unphased Responses stream cannot safely publish speculative text.
+        assert "".join(chunks) == ("" if api == "responses" else "OK")
         assert response.finish_reason == "stop"
-        if submission:
-            (call,) = p.last_tool_calls
-            assert call.name == "submit_story" and json.loads(call.arguments) == {"content": "OK"}
-            assert not response.content
-        else:
-            assert response.content == "OK"
+        assert response.content == "OK" and not p.last_tool_calls
         assert response.usage["cached_tokens"] == 8
         assert len(p.usage_history) == 1
 

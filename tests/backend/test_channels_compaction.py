@@ -236,11 +236,9 @@ async def test_compact_round_trip_preserves_notes_replays_old_tools_and_never_ex
                 return sse(compact_response(number=len(wire)))
             story_requests += 1
             if story_requests > 1:
-                return sse(completed(""))
+                return sse(completed("The next scene." if story_requests == 2 else ""))
             response = compact_response("", len(wire))
-            response["output"].extend(
-                completed("", [("submit_story", {"content": "The next scene."})])["output"]
-            )
+            response["output"].extend(completed("", [("begin_story", {})])["output"])
             return sse(response)
 
         store.chatgpt.http_transport = httpx.MockTransport(route)
@@ -739,8 +737,8 @@ async def test_short_mode_switches_use_complete_sources_without_maintenance_requ
         model = Model("Only the requested story response.")
         saved, session = await turn(service, session, model)
         assert saved["status"] == "committed", saved.get("error")
-        assert len(model.requests) == 1
-        assert "_maintenance_instructions" not in model.requests[0]
+        assert len(model.requests) == 3
+        assert all("_maintenance_instructions" not in req for req in model.requests)
     finally:
         await service.close()
 
@@ -839,6 +837,84 @@ async def test_replay_preserves_oversized_whole_exchanges_and_resumes(strategy):
         assert not any(item.get("_native_response") for request in resumed.requests for item in request)
 
 
+async def test_compact_story_replays_native_tool_reasoning_only_in_the_uncovered_tail():
+    from tavern.chatgpt.provider import ChatGPTProvider
+    from tavern.conversation.cache_breakpoint import model_messages
+    from tavern.conversation.compaction import hashes
+    from tavern.core.models import Settings
+    from tavern.scripting.protocols import response_input
+    from tavern.scripting.request_context import response_origin
+    from tavern.story.context import compile_window
+    from tavern.story.tools import tool_definitions
+    from tests.backend.test_story_alignment import assistant
+
+    settings = Settings(
+        model="fixture",
+        auth_mode="openai_api_key",
+        api_key="fixture-key",
+        api_mode="responses",
+        api_path="v1",
+        context_strategy="openai_compact",
+        cache={"mode": "cloud"},
+    )
+    session = {"persona": "玩家", "context_strategy": "openai_compact"}
+    tools = tool_definitions(session, settings=settings)
+    snapshot, continuation, wire = {"state": {}}, [], []
+    history = [{"id": "opening", "role": "assistant", "raw": "开场"}]
+    output = completed("", [("read_history", {"ref": "H1"})])
+    output["output"][0].pop("namespace")
+    reasoning = {"type": "reasoning", "id": "rs_test", "summary": [], "encrypted_content": "opaque"}
+    output["output"].insert(0, reasoning)
+
+    def compile_current():
+        return compile_window(
+            {}, session, history, snapshot, "继续", settings, tools, input_id="u", continuation=continuation
+        )
+
+    def route(request):
+        wire.append(json.loads(request.content))
+        return sse(output if len(wire) == 1 else completed(""))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(route))
+    provider = ChatGPTProvider(settings, settings.api_key, http_client=client)
+    try:
+        first = compile_current()
+        response = await provider.chat_complete(model_messages(first), tools=tools)
+        message = assistant(provider, response)
+        message["_native_epoch"] = first["context_ledger"]["native_epoch"]
+        continuation.extend(first["context_additions"])
+        continuation.extend([message, {"role": "tool", "tool_call_id": "call-0", "content": "完整结果"}])
+        second = compile_current()
+        await provider.chat_complete(model_messages(second), tools=tools)
+    finally:
+        await provider.close()
+
+    assert [f["name"] for f in wire[1]["tools"] if f["strict"]] == ["begin_story"]
+    result = {"type": "function_call_output", "call_id": "call-0", "output": "完整结果"}
+    assert wire[1]["input"] == [*wire[0]["input"], *output["output"], result]
+    assert "encrypted_content" not in json.dumps(second["_compact_body"])
+
+    # A checkpoint owns just the covered prefix. Uncovered items keep their exact order.
+    checkpoint = {"type": "compaction", "encrypted_content": "checkpoint"}
+    snapshot["story"]["compaction"] = {
+        "version": 1,
+        "origin": response_origin(settings),
+        "signature": second["_compact_signature"],
+        "covered": hashes(second["_compact_body"][: second["_replay_complete"]]),
+        "items": [checkpoint],
+    }
+    projected = response_input(model_messages(compile_current()))
+    assert projected.count(checkpoint) == projected.count(reasoning) == 1
+    # The new checkpoint can append a refreshed notes directory after the result.
+    start = projected.index(reasoning)
+    assert projected.index(checkpoint) < start
+    assert projected[start : start + 3] == [*output["output"], result]
+    settings.api_key = "different-key"
+    changed = response_input(model_messages(compile_current()))
+    assert checkpoint not in changed and reasoning not in changed
+    assert changed[changed.index(result) - 1]["call_id"] == result["call_id"]
+
+
 def test_compact_observation_and_auto_setting_decide_rebuild():
     from tavern.conversation.compaction import project_compact
     from tavern.core.models import Settings
@@ -910,11 +986,11 @@ async def test_user_turn_compacts_before_story_only_when_enabled_and_never_durin
         assert text in json.dumps(body["input"], ensure_ascii=False)
         if stages.count("story") == 1:
             return sse(completed("", [("read_history", {"ref": "H2"})]))
-        if stages.count("story") == 3:
-            return sse(completed(""))
+        if stages.count("story") == 2:
+            return sse(completed("", [("begin_story", {})]))
         return sse(
             completed(
-                "", [("submit_story", {"content": "The final reply follows the complete current input."})]
+                "The final reply follows the complete current input." if stages.count("story") == 3 else ""
             )
         )
 
@@ -931,13 +1007,13 @@ async def test_user_turn_compacts_before_story_only_when_enabled_and_never_durin
         await service.story.tasks[started["id"]]
         saved = store.turn(started["id"])
         assert saved["status"] == "committed", saved.get("error")
-        assert stages == (["maintenance"] if automatic else []) + ["story", "story", "story"]
+        assert stages == (["maintenance"] if automatic else []) + ["story"] * 4
         updated = store.session(session["id"])
         assert updated["messages"][-2]["raw"] == text
         usage, _ = store.story_cache.read(
             updated["id"], store.session_settings(updated).for_role("story"), updated["snapshot"]
         )
-        assert usage == {"prompt_tokens": 60, "cached_tokens": 36}
+        assert usage == {"prompt_tokens": 80, "cached_tokens": 48}
     finally:
         await service.close()
 
@@ -1029,12 +1105,12 @@ async def test_fixed_source_edit_rebuilds_before_tool_continuation_without_repla
                     ],
                 )
             )
-        if stages.count("story") == 3:
-            return sse(completed(""))
+        if stages.count("story") >= 3:
+            return sse(completed("修改设定后的完整正文。" if stages.count("story") == 3 else ""))
         assert stages == ["maintenance", "story", "maintenance", "story"]
         assert "新的固定设定" in json.dumps(body["input"], ensure_ascii=False)
         assert sum(item.get("type") == "function_call" for item in body["input"]) == 1
-        return sse(completed("", [("submit_story", {"content": "修改设定后的完整正文。"})]))
+        return sse(completed("", [("begin_story", {})]))
 
     store.chatgpt.http_transport = httpx.MockTransport(route)
     try:
@@ -1052,7 +1128,7 @@ async def test_fixed_source_edit_rebuilds_before_tool_continuation_without_repla
         await service.story.tasks[started["id"]]
         saved = store.turn(started["id"])
         assert saved["status"] == "committed", saved.get("error")
-        assert stages == ["maintenance", "story", "maintenance", "story", "story"]
+        assert stages == ["maintenance", "story", "maintenance", "story", "story", "story"]
         current = store.session(session["id"])
         assert current["messages"][-1]["raw"] == "修改设定后的完整正文。"
         assert normalize(current["snapshot"]["content"]["document"])["description"] == "新的固定设定"
@@ -1078,7 +1154,9 @@ async def test_novel_authorization_refreshes_before_compact_story_requests(tmp_p
     def seed(request):
         calls.append(request)
         if len(calls) == 1:
-            return sse(completed("", [("submit_story", {"content": "钟楼下的灯亮了。"})]))
+            return sse(completed("", [("begin_story", {})]))
+        if len(calls) == 2:
+            return sse(completed("钟楼下的灯亮了。"))
         return sse(compact_response(""))
 
     try:
@@ -1136,20 +1214,115 @@ async def test_novel_authorization_refreshes_before_compact_story_requests(tmp_p
                 await research.cancel_paused(research.data.configure(sid, 4, web_enabled=False))
                 return sse(completed("", [("list_novel_research", {})]))
             if len(web_states) == 2:
-                return sse(completed("", [("submit_story", {"content": "钟声响起。"})]))
+                return sse(completed("", [("begin_story", {})]))
+            if len(web_states) == 3:
+                return sse(completed("钟声响起。"))
             return sse(completed(""))
 
         store.chatgpt.http_transport = httpx.MockTransport(route)
         result, _ = await turn(service, session, None)
         assert result["status"] == "committed", result["error"]
-        assert stages == ["maintenance", "story", "story", "story"]
-        assert web_states == [True, False, False]
+        assert stages == ["maintenance", "story", "story", "story", "story"]
+        assert web_states == [True, False, False, False]
         assert research.data.inbox(sid) == []
     finally:
         await service.close()
 
 
-def test_plain_story_warning_keeps_checkpoints_and_tool_results_paired():
+async def test_astra_cloud_writing_disables_calls_then_resumes_tools_after_budget(tmp_path):
+    from tavern.chatgpt.provider import ChatGPTProvider
+    from tavern.core.message_adapter import bind_adapter
+    from tavern.core.models import SessionCreate
+    from tavern.search.retrieval_config import Provider
+    from tavern.story.context import compile_window, load_trace
+    from tavern.story.tools import tool_definitions
+
+    store = Store(tmp_path)
+    doc = store.settings_document()
+    doc.shared.providers.append(Provider(id="official", auth_mode="openai_api_key", api_key="fixture"))
+    doc.story.default_channel = "chatgpt"
+    doc.story.official_model = doc.story.model.model_copy(deep=True)
+    doc.story.official_model.provider_id = "official"
+    doc.story.official_model.api_mode = "responses"
+    doc.story.official_model.api_path = "v1"
+    doc.story.official_model.model = "gpt-6.3-astra"
+    doc.story.official_model.cache.mode = "cloud"
+    doc.story.official_model.context_tokens = 8192
+    doc.story.official_model.reply_tokens = 1024
+    doc.story.tools.auto_retrieval = False
+    doc.story.tools.max_steps = 2
+    store.save_settings(doc)
+    card = store.import_card(b'{"name":"fixture","first_mes":"Opening"}')
+    session = store.new_session(SessionCreate(card_id=card["id"]))
+    service = runtime(store)
+    wire = []
+    start = completed("", [("begin_story", {})])
+    start["output"][0].pop("namespace")
+    start["output"].insert(
+        0, {"type": "reasoning", "id": "rs_pre", "encrypted_content": "pre", "summary": []}
+    )
+    body = completed("短。")
+    body["output"].insert(
+        0, {"type": "reasoning", "id": "rs_post", "encrypted_content": "post", "summary": []}
+    )
+    finish = completed("完成")
+    finish["usage"].update(input_tokens=8400, total_tokens=8405)
+    responses = iter([start, body, finish])
+
+    def provider():
+        def route(request):
+            wire.append(json.loads(request.content))
+            return sse(next(responses))
+
+        settings = store.session_settings(session).for_role("story")
+        return ChatGPTProvider(
+            settings, settings.api_key, http_client=httpx.AsyncClient(transport=httpx.MockTransport(route))
+        )
+
+    try:
+        failed, unchanged = await turn(service, session, provider())
+        assert failed["status"] == "error" and "上限" in failed["error"] and failed["draft"] == "短。"
+        progress = store.story_progress(failed["id"])
+        assert not progress["awaiting_story"] and not progress["model_completed"]
+        saved, current = await turn(
+            service, unchanged, provider(), operation_id="resume", resume_turn_id=failed["id"]
+        )
+        assert saved["status"] == "committed", saved["error"]
+        assert current["messages"][-1]["raw"] == "短。"
+        assert [b["tool_choice"] for b in wire] == ["auto", "none", "auto"]
+        assert wire[0]["tools"] == wire[1]["tools"] == wire[2]["tools"]
+        assert len({b["prompt_cache_key"] for b in wire}) == 1
+        assert [m["encrypted_content"] for m in wire[-1]["input"] if m.get("type") == "reasoning"] == [
+            "pre",
+            "post",
+        ]
+        assert all(not m.get("name") == "submit_story" for m in wire[0]["tools"])
+        assert wire[1]["input"][-1]["type"] == "function_call_output"
+        assert wire[1]["input"][-1]["call_id"] == start["output"][-1]["call_id"]
+        assert wire[2]["input"][:-1] == [*wire[1]["input"], *body["output"]]
+
+        # A normal commit only appends to the measured request, including
+        # the encrypted reasoning and receipt. The next turn can use its pressure.
+        settings = bind_adapter(
+            store.session_settings(current).for_role("story"), store, "story", current["id"]
+        )
+        next_turn = compile_window(
+            current["card_data"]["document"],
+            current,
+            current["messages"],
+            current["snapshot"],
+            "下一轮",
+            settings,
+            tool_definitions(current, settings.story_config, settings=settings),
+            trace=load_trace(store, current["id"], current["messages"]),
+        )
+        assert next_turn["context_usage"]["coverage"] == "appended"
+        assert next_turn["context_usage"]["tokens"] == 8400 and next_turn["compact_requires_rebuild"]
+    finally:
+        await service.close()
+
+
+def test_compact_retires_old_delivery_warning_and_keeps_tool_results_paired():
     from tavern.conversation.compaction import hashes
     from tavern.core.models import Settings
     from tavern.scripting.request_context import response_origin
@@ -1181,7 +1354,7 @@ def test_plain_story_warning_keeps_checkpoints_and_tool_results_paired():
     )
     after = compile_current()
     assert after["compaction_opaque"] and not after["_compact_stale"]
-    assert [m["content"] for m in after["messages"]].count(PLAIN_STORY_WARNING) == 1
+    assert PLAIN_STORY_WARNING not in str(after["messages"])
 
     call = {
         "id": "read",
@@ -1203,8 +1376,8 @@ def test_plain_story_warning_keeps_checkpoints_and_tool_results_paired():
     assert projected["compaction_opaque"] and not projected["_compact_stale"]
     at = next(i for i, row in enumerate(projected["trace"]) if row.get("opaque"))
     messages = projected["messages"]
-    assert messages[at + 1]["tool_call_id"] == "read" and messages[at + 2]["content"] == PLAIN_STORY_WARNING
-    assert sum(m["content"] == PLAIN_STORY_WARNING for m in messages) == 1
+    assert messages[at + 1]["tool_call_id"] == "read"
+    assert PLAIN_STORY_WARNING not in str(messages)
 
 
 async def test_pre_turn_recompaction_keeps_the_pending_exchange_outside_the_checkpoint():

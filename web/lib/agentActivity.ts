@@ -131,6 +131,7 @@ export const toolLabels: Record<string, string> = {
   read_state: '读取状态',
   patch_state: '修改状态',
   roleplay: '交付正文',
+  begin_story: '开写正文',
   submit_story: '正文交付',
   present_ui: '展示交互图形',
   finish_turn: '申请收尾',

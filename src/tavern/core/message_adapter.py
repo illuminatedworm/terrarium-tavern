@@ -264,7 +264,11 @@ def default_rule(name, api, lane="story"):
     # Keep actual user and assistant messages outside provider instructions.
     explicit_role = definition.role in ("user", "assistant") and not name.startswith("compat:")
     if definition.configurable and not explicit_role:
-        role = "user" if api == "gemini" else "system"
+        # Anthropic disallows a content-bearing system message after assistant
+        # prose or immediately before the next user input. Keep the choice in
+        # the public defaults so explicit conversation mappings still win.
+        after_reply = lane == "story" and name in {"roleplay_draft", "turn_commit", "reply_correction"}
+        role = "user" if api == "gemini" or (api == "anthropic" and after_reply) else "system"
     elif role == "developer" and api in ("anthropic", "gemini"):
         role = "system"
     base = name.split(":")[1] if name.startswith("compat:") else name

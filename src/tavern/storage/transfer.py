@@ -22,7 +22,7 @@ from tavern.core.message_adapter import MessageAdapterConfig
 from tavern.core.models import PersonaEdit, WorldbookEdit
 from tavern.core.ooc import story_of, with_ooc
 from tavern.core.settings import SettingsDocument, migrate_settings
-from tavern.core.story_segments import validate_segments
+from tavern.core.story_segments import MAX_SEGMENTS, validate_segments
 from tavern.search.retrieval_config import ModelProfile
 from tavern.storage.legacy_lore import upgrade_card_record, upgrade_snapshot
 from tavern.storage.legacy_story import OLD_SESSION_FIELDS, supported_package_story, upgrade_package_story
@@ -35,7 +35,7 @@ MAX_UNPACKED = 512 * 1024 * 1024
 MAX_DATASET = 64 * 1024 * 1024
 MAX_FILES = 20000
 FORMAT = "terrarium-tavern-personal-data"
-PACKAGE_VERSION = 27
+PACKAGE_VERSION = 28
 JSON_FIELDS = {
     "worldbooks": {"book"},
     "cards": {"resources", "document", "report"},
@@ -417,7 +417,21 @@ def validate_story_sources(messages, traces=(), admissions=()):
             raise ValueError("对话上下文输入引用无效")
         for key in ("_story_received", "_roleplay_received"):
             if payload.get(key):
-                position(payload[key]["input_id"], trace["message_id"], "正文输入")
+                receipt = payload[key]
+                if not isinstance(receipt, dict) or not isinstance(receipt.get("input_id"), str):
+                    raise ValueError("正文接收记录格式无效")
+                # An intact split must locate each clean Kemini segment, even
+                # for old submissions batched into one response. Whole-message
+                # callbacks can remove all boundaries while retaining the audit.
+                breaks = messages[trace["message_id"]]["story_segments"]["raw"]
+                limit = len(breaks) + 1 if breaks else MAX_SEGMENTS
+                segments = payload.get("_story_segments", {})
+                if not isinstance(segments, dict) or any(
+                    type(n) is not int or not 1 <= n <= limit
+                    for n in (receipt.get("segment", 1), *segments.values())
+                ):
+                    raise ValueError("正文接收记录的段号无效")
+                position(receipt["input_id"], trace["message_id"], "正文输入")
         if "_lore_anchors" in payload:
             anchors, ids = payload["_lore_anchors"], payload.get("lore_ids")
             if not (
@@ -652,8 +666,8 @@ def validate_package(store, package, blobs):
                     if ooc != ooc.strip() or model != with_ooc(story_of(model, ooc), ooc):
                         raise ValueError("数据包的场外发言与模型消息不一致")
                 validate_segments(message["story_segments"], message["raw"], message["display"])
-                if message["story_segments"]["raw"] and (kemini or message["role"] != "assistant"):
-                    raise ValueError("只有普通对话回复可以包含多段正文")
+                if message["story_segments"]["raw"] and message["role"] != "assistant":
+                    raise ValueError("只有剧情回复可以包含多段正文")
                 if not isinstance(message["auxiliary"], list):
                     raise ValueError("实验辅助记录必须是列表")
                 message["auxiliary"] = [

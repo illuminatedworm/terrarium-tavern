@@ -3,8 +3,8 @@
 import copy
 
 from tavern.core.cache_policy import fingerprint
-from tavern.core.context_usage import apply_usage, context_overflow, context_usage, exceeds
-from tavern.scripting.native_response import attachment, portable
+from tavern.core.context_usage import apply_usage, context_overflow, exceeds
+from tavern.scripting.native_response import attachment
 from tavern.scripting.request_context import response_origin
 
 REPLAY_VERSION = 3
@@ -88,22 +88,21 @@ def _without_legacy_tail(items, messages):
     return items[:-length] if length else items
 
 
-def project_compact(
-    result, state, settings, tools, fixed_count, *, keep_visible: int | None = None, stats_only=False
-):
-    complete = [canonical(portable(message)) for message in result["messages"]]
-    header, body = complete[:fixed_count], complete[fixed_count:]
+def project_compact(result, state, settings, tools, fixed_count, *, stats_only=False):
+    # The ledger has checked origin, epoch and message integrity. Preserve those
+    # native items in the actual input and its measurement. Only checkpoint
+    # identity and reconstruction use the provider-independent source columns.
+    complete = result["messages"]
+    checkpoint = state.get("compaction")
+    if stats_only and not checkpoint and "context_usage" in result:
+        return result
+    header = [canonical(message) for message in complete[:fixed_count]]
+    body = [canonical(message) for message in complete[fixed_count:]]
     signature_parts = {"header": header, "tools": tools}
     if "_compact_policy" in result:
         signature_parts["policy"] = result["_compact_policy"]
     signature = fingerprint(signature_parts)
-    checkpoint = state.get("compaction")
     usable = valid(checkpoint, body, settings, signature)
-    needs_rebuild = not usable and (
-        bool(checkpoint)
-        or settings.compact_auto
-        and exceeds(context_usage(complete, settings, tools), compact_limit(settings))
-    )
     # An invalidated server compaction proves this history was already judged
     # worth compacting; its replacement needs no new token observation.
     stale = not usable and bool(checkpoint and checkpoint.get("items"))
@@ -128,30 +127,33 @@ def project_compact(
                 "opaque": True,
             }
         ]
-        if keep_visible is not None and fixed_count <= keep_visible < tail_start:
-            # The opaque item can end in calls. Keep their return batch adjacent before reasserting the notice.
-            while tail_start < len(complete) and complete[tail_start]["role"] == "tool":
-                middle.append(complete[tail_start])
-                middle_rows.append(rows[tail_start])
-                tail_start += 1
-            middle.append(complete[keep_visible])
-            middle_rows.append(rows[keep_visible])
         messages = header + middle + complete[tail_start:]
         result["trace"] = rows[:fixed_count] + middle_rows + rows[tail_start:]
         for index, row in enumerate(result["trace"]):
             row["position"] = index
-    if stats_only:
+    # project_context already measured the exact, uncompressed input. Do not
+    # hash every encrypted block again unless we replaced the covered prefix.
+    if items or "context_usage" not in result:
         result["messages"] = messages
-        return apply_usage(result, settings, tools)
+        apply_usage(result, settings, tools)
+    if stats_only:
+        return result
+    needs_rebuild = not usable and (
+        bool(checkpoint)
+        or settings.compact_auto
+        and exceeds(result["context_usage"], compact_limit(settings))
+    )
     result.update(
         messages=messages,
-        runtime_messages=copy.deepcopy(messages),
+        runtime_messages=messages,
         context_strategy="openai_compact",
         compact_requires_rebuild=needs_rebuild,
         _compact_stale=stale,
         compaction_opaque=bool(items),
         _compact_header=header,
         _compact_body=body,
+        _replay_header=header,
+        _replay_body=body,
         _compact_signature=signature,
         _compact_covered=covered,
     )
@@ -164,7 +166,7 @@ def project_compact(
                 "reason": "当前云端上下文需要重建；预览保留完整历史来源且不发整理请求。自动压缩开启时，已失效的压缩状态在下次实际请求前重建；也可手动 compact。"
             }
         )
-    return apply_usage(result, settings, tools)
+    return result
 
 
 def completed_context(compiled):

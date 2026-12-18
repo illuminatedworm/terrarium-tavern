@@ -59,6 +59,10 @@ def openai_messages(messages, marker=None):
     result = []
     for message in messages:
         item = clean_message(message)
+        # A text-only response has no calls. Some Chat Completions endpoints
+        # require a nonempty array whenever the optional field is present.
+        if item.get("tool_calls") == []:
+            del item["tool_calls"]
         # Provider-specific metadata is only round-tripped to its originating API.
         details = item.get("reasoning_details")
         if isinstance(details, list) and any(x.get("provider") in ("anthropic", "gemini") for x in details):
@@ -325,3 +329,23 @@ def native_tools(tools, api):
         if functions
         else []
     )
+
+
+def gemini_tool_fields(tools: list, choice: str | dict, *, api: str) -> dict:
+    """Use the same declarations and selection in generateContent and cachedContents."""
+    groups = native_tools(tools, "gemini")
+    if isinstance(choice, dict):
+        selection = {"mode": "ANY", "allowedFunctionNames": [choice.get("function", choice)["name"]]}
+    elif choice == "none":
+        selection = {"mode": "NONE"}
+    elif (
+        api == "gemini"
+        and choice == "auto"
+        and any(fn["name"] == "begin_story" for group in groups for fn in group["functionDeclarations"])
+    ):
+        # VALIDATED applies to the entire request. Unlike ANY it still allows
+        # a natural end after delivery. Leave Chat-compatible cache objects alone.
+        selection = {"mode": "VALIDATED"}
+    else:
+        selection = {"mode": "AUTO"}
+    return {"tools": groups, "toolConfig": {"functionCallingConfig": selection}}

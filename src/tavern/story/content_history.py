@@ -5,6 +5,7 @@ import json
 
 from tavern.scripting.native_response import portable
 from tavern.story.content import CHARACTER_FIELDS
+from tavern.story.context_ledger import STORY_TEXT_VERSION
 
 CONTENT_TOOLS_VERSION = 1
 CONTENT_ACTIONS = {"set_character", "add_lore", "update_lore", "remove_lore"}
@@ -46,7 +47,12 @@ def content_history(messages, *, portable_all=False):
     for index, message in enumerate(messages):
         if index in results:
             continue
-        # Compact replays every row as portable. Copy that large history once.
+        if message.get("_context_baseline", {}).get("version") == STORY_TEXT_VERSION:
+            # New responses already saw the filtered history, including in
+            # branches containing both retired reads and old story submissions.
+            changed = False
+        # Conversions use portable originals. For live turns only a removed
+        # call makes the subsequent native history unsafe to reuse.
         item = portable(message) if portable_all or changed or index in calls else copy.deepcopy(message)
         if index in calls:
             changed = True

@@ -34,50 +34,16 @@ def terminal(reason="stop"):
     return {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
 
 
-def body_start(text):
-    return {
-        "choices": [
-            {
-                "delta": {
-                    "tool_calls": [
-                        {
-                            "index": 0,
-                            "id": "story-1",
-                            "function": {
-                                "name": "submit_story",
-                                "arguments": '{"content":"' + json.dumps(text, ensure_ascii=False)[1:-1],
-                            },
-                        }
-                    ]
-                }
-            }
-        ]
-    }
-
-
-def body_delta(text):
-    return {
-        "choices": [
-            {
-                "delta": {
-                    "tool_calls": [
-                        {"index": 0, "function": {"arguments": json.dumps(text, ensure_ascii=False)[1:-1]}}
-                    ]
-                }
-            }
-        ]
-    }
-
-
-def body_end():
-    return [
-        {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"}'}}]}}]},
-        terminal(),
-    ]
-
-
 def story_events(text):
-    return [body_start(text), *body_end()]
+    return [delta(text), terminal()]
+
+
+def opening():
+    return WireStream(*tool_events("begin_story", {}))
+
+
+def story_turn(text):
+    return opening(), WireStream(*story_events(text)), WireStream(terminal())
 
 
 def tool_events(name="write_handoff", arguments=None):
@@ -172,6 +138,8 @@ def replay(store, tid):
 
 
 async def test_kemini_keeps_business_tool_progress_and_commits_only_clean_story(tmp_path):
+    from tavern.storage.transfer import ExportSelection, export_package, import_package, read_package
+
     store, service, session = game(tmp_path, "chat_completions", kemini=True)
     settings = store.settings_document()
     settings.shared.kemini.normal_disclaimer_enabled = True
@@ -179,22 +147,21 @@ async def test_kemini_keeps_business_tool_progress_and_commits_only_clean_story(
     store.save_settings(settings)
     first = WireStream(delta("过程备注"), *tool_events())
     first_story = WireStream(
-        body_start("<think"),
-        body_delta("ing>创作安排</thinking>第一段正文🙂<disclaimer>声明</disclaimer>"),
-        *body_end()[:-1],
-        terminal("tool_calls"),
-    )
-    more_story = WireStream(
-        *story_events("<Interleaving><thinking>续写安排</thinking>第二段正文</Interleaving>")[:-1],
-        *tool_events("submit_story", {"content": "第三段正文"}),
+        delta("<think"),
+        delta("ing>创作安排</thinking>第一段正文🙂<disclaimer>声明</disclaimer>"),
+        terminal(),
     )
     provider, sent = connect(
         store,
         service,
         first,
+        opening(),
         first_story,
-        more_story,
-        WireStream(*tool_events("submit_story", {"content": "第四段不接收"})),
+        opening(),
+        WireStream(*story_events("<Interleaving><thinking>续写安排</thinking>第二段正文</Interleaving>")),
+        opening(),
+        WireStream(*story_events("第三段正文")),
+        opening(),
         WireStream(terminal()),
     )
     provider.settings.kemini.enabled = True  # Production providers take the Kemini conversation's settings.
@@ -219,11 +186,11 @@ async def test_kemini_keeps_business_tool_progress_and_commits_only_clean_story(
         ]
         assert current_text(current["snapshot"]["story"]) == "已确认的工具进度"
         assert any(m["role"] == "tool" for m in sent[1]["messages"])
-        assert any("已接收 1/3 段" in m.get("content", "") for m in sent[2]["messages"])
-        continuation = json.dumps(sent[2]["messages"], ensure_ascii=False)
+        assert any("已接收 1/3 段" in m.get("content", "") for m in sent[3]["messages"])
+        continuation = json.dumps(sent[3]["messages"], ensure_ascii=False)
         assert continuation.count("第一段正文🙂") == 1 and "创作安排" not in continuation
-        assert any("已接收 3/3 段" in m.get("content", "") for m in sent[3]["messages"])
-        assert any(m["role"] == "tool" and "STORY_LIMIT_REACHED" in m["content"] for m in sent[4]["messages"])
+        assert any("已接收 3/3 段" in m.get("content", "") for m in sent[7]["messages"])
+        assert any(m["role"] == "tool" and "STORY_LIMIT_REACHED" in m["content"] for m in sent[8]["messages"])
         assert all(
             not any(
                 text in e["payload"]["text"]
@@ -240,10 +207,10 @@ async def test_kemini_keeps_business_tool_progress_and_commits_only_clean_story(
         assert sent[0]["messages"][:4] == sent[1]["messages"][:4] == prefix
         declarations = {t["function"]["name"]: t["function"] for t in sent[0]["tools"]}
         assert "kemini_emit_story" not in declarations
-        assert "At most 3 successful submissions per turn" in declarations["submit_story"]["description"]
-        assert all("每轮最多成功调用 3 次" in request["messages"][-1]["content"] for request in sent)
-        quota_line = "## 本轮正文交付与结束\n\n本轮已成功调用 3 次，剩余 0 次。\n\n"
-        assert [request["messages"][-1]["content"].count(quota_line) for request in sent] == [0, 0, 0, 1, 1]
+        assert "At most 3 accepted segments per turn" in declarations["begin_story"]["description"]
+        assert all("每轮最多接收 3 段" in request["messages"][-1]["content"] for request in sent)
+        quota_line = "## 本轮正文交付与结束\n\n本轮已接收 3 段，剩余 0 段。\n\n"
+        assert [request["messages"][-1]["content"].count(quota_line) for request in sent] == [0] * 7 + [1, 1]
         assert all(request["tools"] == sent[0]["tools"] for request in sent[1:])
         assert all(m["role"] != "system" for m in sent[0]["messages"])
         assert any(
@@ -253,7 +220,7 @@ async def test_kemini_keeps_business_tool_progress_and_commits_only_clean_story(
             for e in store.events(tid)
         )
         preview = store.turn(tid)["preview"]
-        assert "submit_story" in str(preview["tools"]) and "kemini_emit_story" not in str(preview["tools"])
+        assert "begin_story" in str(preview["tools"]) and "kemini_emit_story" not in str(preview["tools"])
         assert all(
             row["cache_static"]
             for row in preview["trace"]
@@ -272,14 +239,24 @@ async def test_kemini_keeps_business_tool_progress_and_commits_only_clean_story(
             for e in store.events(tid)
         )
         assert Store(tmp_path).session(session["id"])["messages"][-1]["auxiliary"] == message["auxiliary"]
+        archive = export_package(store, ExportSelection(settings=False, sessions=[session["id"]]))
+        package, blobs = read_package(archive, store)
+        restored = store.session(import_package(store, package, blobs)["sessions"][0])
+        assert restored["kemini"]
+        for key in ("raw", "display", "story_segments", "auxiliary"):
+            assert restored["messages"][-1][key] == message[key]
+        # A two-part split cannot locate a retained third-segment receipt.
+        package["sessions"][0]["messages"][-1]["story_segments"] = {"raw": [7], "display": [7]}
+        with pytest.raises(ValueError, match="段号无效"):
+            import_package(store, package, blobs)
 
-        next_provider, next_sent = connect(store, service, WireStream(*story_events("下一轮正文")))
+        next_provider, next_sent = connect(store, service, *story_turn("下一轮正文"))
         next_provider.settings.kemini.enabled = True
         next_tid = submit(service, current, operation_id="next-turn")
         await service.story.tasks[next_tid]
         assert store.turn(next_tid)["status"] == "committed", store.turn(next_tid)["error"]
-        assert "本轮已成功调用" not in json.dumps(next_sent[0]["messages"], ensure_ascii=False)
-        for request in (sent[3], next_sent[0]):
+        assert quota_line not in json.dumps(next_sent[0]["messages"], ensure_ascii=False)
+        for request in (sent[7], next_sent[0]):
             history = json.dumps(request["messages"], ensure_ascii=False)
             assert all(history.count(part) == 1 for part in ("第一段正文🙂", "第二段正文", "第三段正文"))
             assert "创作安排" not in history and "续写安排" not in history
@@ -313,7 +290,6 @@ async def test_unicode_story_publishes_accepted_segments_and_replays_plaintext(t
         assert response.status_code == 200, response.text
         session = response.json()
         first, last = "**夜雨。**\n月光🌙和⟦标记⟧。", "窗关上了。"
-        wrapped = f"<Interleaving><thinking>创作安排</thinking>{first}</Interleaving>"
         opening = "<Interleaving><thinking>创作安排</thinking>**夜雨。**⟦000A 6708 "
         tail = "5149 1F319⟧和⟦27E6⟧标记⟦27E7⟧。</Interleaving>"
         encoded_first = opening + tail
@@ -322,11 +298,10 @@ async def test_unicode_story_publishes_accepted_segments_and_replays_plaintext(t
         _, sent = connect(
             store,
             service,
-            WireStream(
-                body_start(opening), initial_gate, body_delta(tail), *body_end()[:-1], terminal("tool_calls")
-            ),
-            WireStream(second_gate, *tool_events("submit_story", {"content": broken})),
-            WireStream(*story_events(last)),
+            WireStream(*tool_events("begin_story", {})),
+            WireStream(delta(opening), initial_gate, delta(tail), terminal()),
+            WireStream(*tool_events("begin_story", {})),
+            WireStream(second_gate, *story_events(broken)),
         )
         try:
             tid = submit(service, session)
@@ -336,6 +311,18 @@ async def test_unicode_story_publishes_accepted_segments_and_replays_plaintext(t
             await asyncio.wait_for(second_gate.reached.wait(), 5)
             assert replay(store, tid) == first
             second_gate.release.set()
+            await service.story.tasks[tid]
+            failed = store.turn(tid)
+            assert failed["status"] == "error" and "第 2 个码点片段内第 2 个码点" in failed["error"]
+            assert failed["draft"] == first and store.story_progress(tid)["awaiting_story"]
+            assert len(sent) == 4
+            assert [
+                e["payload"]["content"]
+                for e in store.events(tid)
+                if e["kind"] == "story_response" and e["payload"]["content"]
+            ] == [encoded_first, broken]
+            _, retry = connect(store, service, WireStream(*story_events(last)), WireStream(terminal()))
+            tid = submit(service, session, operation_id="continue-encoded", resume_turn_id=tid)
             await service.story.tasks[tid]
             result, current = store.turn(tid), store.session(session["id"])
             assert result["status"] == "committed", result["error"]
@@ -349,41 +336,24 @@ async def test_unicode_story_publishes_accepted_segments_and_replays_plaintext(t
             )
             assert reply["auxiliary"] == [{"kind": "thinking", "text": "创作安排"}]
             assert "⟦" in json.dumps(sent[0]["tools"], ensure_ascii=False)
-            for request in sent[1:]:
+            assert len(retry) == 2
+            for request in [*sent[2:], *retry]:
                 messages = request["messages"]
                 history = json.dumps(messages, ensure_ascii=False)
-                contents = [
-                    json.loads(call["function"]["arguments"])["content"]
-                    for message in messages
-                    for call in message.get("tool_calls", [])
-                    if call["function"]["name"] == "submit_story"
-                ]
-                assert contents == [first]
+                assert [m["content"] for m in messages].count(first) == 1
                 assert encoded_first not in history and broken not in history
-            assert any("第 2 个码点片段内第 2 个码点" in m.get("content", "") for m in sent[-1]["messages"])
-            raw_submissions = [
-                json.loads(e["payload"]["arguments"])["content"]
-                for e in store.events(tid)
-                if e["kind"] == "story_tool_started" and e["payload"]["name"] == "submit_story"
-            ]
-            assert raw_submissions == [encoded_first, broken, last]
+            assert any("第 2 个码点片段内第 2 个码点" in m.get("content", "") for m in retry[0]["messages"])
             for items in (
                 turn_items(store, session["id"], tid),
                 message_items(store, current["id"], [reply["id"]])[reply["id"]],
             ):
-                deliveries = [item for item in items if item.get("name") == "submit_story"]
-                assert [item["status"] for item in deliveries] == ["returned", "error", "returned"]
-                assert [json.loads(item["details"]["arguments"])["content"] for item in deliveries] == [
-                    wrapped,
-                    broken,
-                    last,
-                ]
+                assert [i["details"]["content"] for i in items if i.get("is_story")] == [first, last]
 
             doc = store.settings_document()
             doc.shared.unicode_story_enabled = False
             store.save_settings(doc)
             assert store.session(session["id"])["unicode_story"]
-            _, sent = connect(store, service, WireStream(*story_events("下一轮明文")))
+            _, sent = connect(store, service, *story_turn("下一轮明文"))
             following = submit(service, current, operation_id="after-encoding")
             await service.story.tasks[following]
             result = store.turn(following)
@@ -403,25 +373,24 @@ async def test_prefix_debug_observes_tool_continuation_and_survives_provider_rec
     settings.debug_story_prefix = True
     store.save_settings(settings)
     first = WireStream(*tool_events())
-    second = WireStream(*story_events("本轮正文"))
-    connect(store, service, first, second)
+    connect(store, service, first, *story_turn("本轮正文"))
     try:
         tid = submit(service, session)
         await service.story.tasks[tid]
         assert store.turn(tid)["status"] == "committed", store.turn(tid)["error"]
         reports = [event["payload"] for event in store.events(tid) if event["kind"] == "story_prefix_debug"]
-        assert len(reports) == 2 and reports[0]["parameters"] == []
+        assert len(reports) == 4 and reports[0]["parameters"] == []
         parameters = {item["parameter"]: item for item in reports[1]["parameters"]}
         assert parameters["tools"]["status"] == "identical"
         assert parameters["messages"]["common_prefix_bytes"] > 100
         assert len(service.story.prefix_debug.requests) == 2
         session = store.session(session["id"])
-        connect(store, service, WireStream(*story_events("下一轮正文")))
+        connect(store, service, *story_turn("下一轮正文"))
         next_tid = submit(service, session, operation_id="next-prefix-request")
         await service.story.tasks[next_tid]
         assert store.turn(next_tid)["status"] == "committed", store.turn(next_tid)["error"]
         report = next(e["payload"] for e in store.events(next_tid) if e["kind"] == "story_prefix_debug")
-        assert report["parameters"] and "#2 → #3" in report["message"]
+        assert report["parameters"] and "#4 → #5" in report["message"]
         assert len(service.story.prefix_debug.requests) == 2
         settings = store.settings()
         settings.debug_story_prefix = False
@@ -429,7 +398,7 @@ async def test_prefix_debug_observes_tool_continuation_and_survives_provider_rec
         session = store.session(session["id"])
         # Report delivery may still observe dispatches with prefix debugging off.
         monkeypatch.setattr(service.story.prefix_debug, "record", lambda _: pytest.fail("debug disabled"))
-        connect(store, service, WireStream(*story_events("关闭后正文")))
+        connect(store, service, *story_turn("关闭后正文"))
         disabled = submit(service, session, operation_id="disabled-prefix-request")
         await service.story.tasks[disabled]
         assert store.turn(disabled)["status"] == "committed", store.turn(disabled)["error"]
@@ -444,10 +413,8 @@ async def test_preview_is_visible_before_completion_and_commit_is_atomic(tmp_pat
     store, service, session = game(tmp_path, "chat_completions")
     gate = Gate()
     usage = {"usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}}
-    stream = WireStream(
-        body_start("尚未完成的"), terminal(), gate, body_delta("正文。"), *body_end()[:-1], usage
-    )
-    provider, bodies = connect(store, service, stream)
+    stream = WireStream(delta("尚未完成的"), terminal(), gate, delta("正文。"), usage)
+    provider, bodies = connect(store, service, opening(), stream, WireStream(terminal()))
     try:
         tid = submit(service, session)
         await asyncio.wait_for(gate.reached.wait(), 5)
@@ -455,7 +422,7 @@ async def test_preview_is_visible_before_completion_and_commit_is_atomic(tmp_pat
         assert store.turn(tid)["draft"] == replay(store, tid) == "尚未完成的"
         assert store.session(session["id"])["head"] == session["head"]
         assert not any(
-            item["message"]["role"] == "assistant" for item in store.story_progress(tid)["new_trace"]
+            item["message"].get("_story_received") for item in store.story_progress(tid)["new_trace"]
         )
         gate.release.set()
         await service.story.tasks[tid]
@@ -464,8 +431,11 @@ async def test_preview_is_visible_before_completion_and_commit_is_atomic(tmp_pat
         assert result["draft"] == replay(store, tid) == "尚未完成的正文。"
         assert current["messages"][-1]["raw"] == result["draft"]
         assert len(current["messages"]) == len(session["messages"]) + 2
-        assert len(bodies) == len(provider.usage_history) == 1
-        assert provider.usage_history[0]["total_tokens"] == 16
+        assert len(bodies) == len(provider.usage_history) == 3
+        assistants = [m for m in bodies[-1]["messages"] if m["role"] == "assistant"]
+        assert assistants[-2]["tool_calls"][0]["function"]["name"] == "begin_story"
+        assert assistants[-1]["content"] == result["draft"] and "tool_calls" not in assistants[-1]
+        assert provider.usage_history[1]["total_tokens"] == 16
         assert stream.closed and provider.http.is_closed
         with pytest.raises(Conflict):
             store.write_turn_draft(tid, "过期回调")
@@ -487,18 +457,20 @@ async def test_preview_is_visible_before_completion_and_commit_is_atomic(tmp_pat
 )
 async def test_interface_failure_never_commits_partial_text_or_tools(tmp_path, tail):
     store, service, session = game(tmp_path, "chat_completions")
-    stream = WireStream(body_start("未完成片段"), *tail)
-    provider, bodies = connect(store, service, stream)
+    stream = WireStream(delta("未完成片段"), *tail)
+    provider, bodies = connect(store, service, opening(), stream)
     try:
         tid = submit(service, session)
         await service.story.tasks[tid]
         result, current = store.turn(tid), store.session(session["id"])
         assert result["status"] == "error", result
         assert result["pending"] is None
-        assert result["draft"] == replay(store, tid) == "未完成片段"
+        assert result["draft"] == replay(store, tid) == ""
         assert current["head"] == session["head"] and current["snapshot"] == session["snapshot"]
-        assert len(bodies) == 1  # No silent retry of a paid, partially received request.
-        assert not any(e["kind"] == "story_tool_started" for e in store.events(tid))
+        assert len(bodies) == 2  # No silent retry of a paid, partially received request.
+        assert [e["payload"]["name"] for e in store.events(tid) if e["kind"] == "story_tool_started"] == [
+            "begin_story"
+        ]
         assert stream.closed and provider.http.is_closed
     finally:
         await service.close()
@@ -507,28 +479,30 @@ async def test_interface_failure_never_commits_partial_text_or_tools(tmp_path, t
 async def test_cancelled_preview_and_resume_after_restart_do_not_replay_partial_output(tmp_path):
     store, service, session = game(tmp_path, "chat_completions")
     gate = Gate()
-    stream = WireStream(body_start("取消前的残片"), gate)
-    provider, _ = connect(store, service, stream)
+    stream = WireStream(delta("取消前的残片"), gate)
+    provider, _ = connect(store, service, opening(), stream)
     tid = submit(service, session)
     try:
         await asyncio.wait_for(gate.reached.wait(), 5)
         await service.story.cancel(tid)
         assert store.turn(tid)["status"] == "cancelled"
-        assert store.turn(tid)["draft"] == "取消前的残片"
+        assert store.turn(tid)["draft"] == "" and store.story_progress(tid)["awaiting_story"]
         assert stream.closed and provider.http.is_closed
-        assert not any(e["kind"] == "story_tool_started" for e in store.events(tid))
+        assert [e["payload"]["name"] for e in store.events(tid) if e["kind"] == "story_tool_started"] == [
+            "begin_story"
+        ]
     finally:
         await service.close()
     reopened = Store(tmp_path)
     resumed_service = runtime(reopened)
     complete = WireStream(*story_events("重新生成的完整正文"))
-    _, sent = connect(reopened, resumed_service, complete)
+    _, sent = connect(reopened, resumed_service, complete, WireStream(terminal()))
     try:
         resumed = submit(resumed_service, session, operation_id="resumed", resume_turn_id=tid)
         await resumed_service.story.tasks[resumed]
         assert reopened.turn(resumed)["status"] == "committed"
         assert "取消前的残片" not in json.dumps(sent, ensure_ascii=False)
-        assert not any(m.get("tool_calls") for m in sent[0]["messages"])
+        assert len(sent) == 2 and "已开写第 1 段" in str(sent[0]["messages"])
         assert reopened.session(session["id"])["messages"][-1]["raw"] == "重新生成的完整正文"
         assert replay(reopened, resumed) == "重新生成的完整正文"
     finally:
@@ -539,7 +513,6 @@ async def test_story_and_tools_keep_running_until_native_end(tmp_path):
     store, service, session = game(tmp_path, "chat_completions")
     tool_gate, next_gate, final_gate = Gate(), Gate(), Gate()
     first = WireStream(
-        *story_events("唯一正文")[:-1],
         *tool_events()[:1],
         tool_gate,
         *tool_events()[1:],
@@ -548,7 +521,15 @@ async def test_story_and_tools_keep_running_until_native_end(tmp_path):
     second = WireStream(
         next_gate, *tool_events("read_history", {"ref": "H3"}), {"usage": {"prompt_tokens": 152}}
     )
-    _, sent = connect(store, service, first, second, WireStream(final_gate, terminal()))
+    _, sent = connect(
+        store,
+        service,
+        opening(),
+        WireStream(*story_events("唯一正文")),
+        first,
+        second,
+        WireStream(final_gate, terminal()),
+    )
 
     def context_events(tid, after=0):
         return [e for e in store.events(tid, after, reader=True) if "context_input" in e["payload"]]
@@ -557,14 +538,14 @@ async def test_story_and_tools_keep_running_until_native_end(tmp_path):
         tid = submit(service, session)
         await asyncio.wait_for(tool_gate.reached.wait(), 5)
         assert store.turn(tid)["draft"] == "唯一正文"
-        assert not any(e["kind"] == "story_tool_started" for e in store.events(tid))
-        assert not context_events(tid)
+        assert len(context_events(tid)) == 2
+        assert store.story_progress(tid)["story"]["content"] == "唯一正文"
         tool_gate.release.set()
         await asyncio.wait_for(next_gate.reached.wait(), 5)
-        [first_sample] = context_events(tid)
+        [first_sample] = context_events(tid)[2:]
         assert first_sample["payload"] == {
             "context_input": {
-                "request_number": 1,
+                "request_number": 3,
                 "tokens": 120,
                 "context_limit": store.settings().context_tokens,
                 "input_scope": "request",
@@ -573,8 +554,7 @@ async def test_story_and_tools_keep_running_until_native_end(tmp_path):
         }
         assert store.turn(tid)["draft"] == replay(store, tid) == "唯一正文"
         assert any(
-            e["kind"] == "story_tool" and e["payload"].get("name") == "submit_story"
-            for e in store.events(tid)
+            e["kind"] == "story_tool" and e["payload"].get("name") == "begin_story" for e in store.events(tid)
         )
         assert store.session(session["id"])["snapshot"] == session["snapshot"]
         assert current_text(store.story_progress(tid)["snapshot"]["story"]) == "已确认的工具进度"
@@ -583,7 +563,7 @@ async def test_story_and_tools_keep_running_until_native_end(tmp_path):
         [second_sample] = context_events(tid, first_sample["seq"])
         assert second_sample["payload"]["context_input"] == {
             **first_sample["payload"]["context_input"],
-            "request_number": 2,
+            "request_number": 4,
             "tokens": 152,
             "delta": 32,
         }
@@ -593,21 +573,23 @@ async def test_story_and_tools_keep_running_until_native_end(tmp_path):
         assert store.turn(tid)["draft"] == replay(store, tid) == "唯一正文"
         assert store.session(session["id"])["messages"][-1]["raw"] == "唯一正文"
         assert any(m["role"] == "tool" for m in sent[1]["messages"])
-        assert len(sent) == 3
+        assert len(sent) == 5
         [final_sample] = context_events(tid, second_sample["seq"])
         assert final_sample["payload"]["context_input"] == {
             **first_sample["payload"]["context_input"],
-            "request_number": 3,
+            "request_number": 5,
             "tokens": None,
         }
         work = store.work_events(session["id"], tid)["items"]
         assert [row["description"] for row in work if row["kind"] == "usage"] == [
-            "第 1 次请求 · 实测输入 120 tokens",
-            "第 2 次请求 · 实测输入 152 tokens（较上次 +32）",
-            "第 3 次请求 · 暂无实测",
+            "第 1 次请求 · 暂无实测",
+            "第 2 次请求 · 暂无实测",
+            "第 3 次请求 · 实测输入 120 tokens",
+            "第 4 次请求 · 实测输入 152 tokens（较上次 +32）",
+            "第 5 次请求 · 暂无实测",
         ]
         assert [e["payload"]["name"] for e in store.events(tid) if e["kind"] == "story_tool"] == [
-            "submit_story",
+            "begin_story",
             "write_handoff",
             "read_history",
         ]
@@ -667,9 +649,13 @@ async def test_preview_matches_the_effort_used_to_send_the_story(tmp_path, monke
     card = store.import_card(b'{"name":"fixture","first_mes":"Opening"}')
     session = store.new_session(SessionCreate(card_id=card["id"]))
 
+    steps = iter(range(3))
+
     def reply(request):
         assert json.loads(request.content)["reasoning_effort"] == "low"
-        return httpx.Response(200, json={**story_reply("chat_completions"), "usage": {"prompt_tokens": 100}})
+        return httpx.Response(
+            200, json={**story_reply("chat_completions", next(steps)), "usage": {"prompt_tokens": 100}}
+        )
 
     async def provider(settings, capture, *, request_context):
         return ModelTransport(
@@ -700,13 +686,13 @@ async def test_missing_work_stops_and_explicit_resume_keeps_story(tmp_path):
     _, sent = connect(
         store,
         service,
-        WireStream(*story_events("尚未更新变量的正文")),
+        *story_turn("尚未更新变量的正文"),
     )
     try:
         tid = submit(service, session, update_variables=True)
         await service.story.tasks[tid]
         assert store.turn(tid)["draft"] == replay(store, tid) == "尚未更新变量的正文"
-        assert len(sent) == 1
+        assert len(sent) == 3
         assert store.turn(tid)["status"] == "error"
         assert "patch_state" in store.turn(tid)["error"]
         assert store.session(session["id"])["head"] == session["head"]
@@ -723,30 +709,29 @@ async def test_missing_work_stops_and_explicit_resume_keeps_story(tmp_path):
         await service.close()
 
 
-async def test_responses_terminal_story_arguments_replace_preview_without_duplication(tmp_path):
+async def test_responses_only_preview_final_prose_and_replace_with_authoritative_text(tmp_path):
     store, service, session = game(tmp_path, "responses")
+    response = native_reply("responses", text="完整权威正文")
+    final = response["output"][0]
+    final["phase"] = "final_answer"
+    note = {
+        **final,
+        "id": "note",
+        "phase": "commentary",
+        "content": [{"type": "output_text", "text": "过程备注"}],
+    }
+    response["output"].insert(0, note)
     stream = WireStream(
-        {
-            "type": "response.output_item.added",
-            "output_index": 0,
-            "item": {
-                "type": "function_call",
-                "id": "fc_story",
-                "call_id": "story",
-                "name": "submit_story",
-                "arguments": "",
-            },
-        },
-        {
-            "type": "response.function_call_arguments.delta",
-            "item_id": "fc_story",
-            "delta": '{"content":"临时显示',
-        },
-        {"type": "response.completed", "response": story_reply("responses", "完整权威正文")},
+        {"type": "response.output_item.added", "output_index": 0, "item": note},
+        {"type": "response.output_text.delta", "output_index": 0, "delta": "过程备注"},
+        {"type": "response.output_item.added", "output_index": 1, "item": {**final, "content": []}},
+        {"type": "response.output_text.delta", "output_index": 1, "delta": "临时显示"},
+        {"type": "response.completed", "response": response},
     )
     connect(
         store,
         service,
+        WireStream({"type": "response.completed", "response": story_reply("responses", 0)}),
         stream,
         WireStream({"type": "response.completed", "response": native_reply("responses", text="收尾完成。")}),
         api="responses",
@@ -755,6 +740,8 @@ async def test_responses_terminal_story_arguments_replace_preview_without_duplic
         tid = submit(service, session)
         await service.story.tasks[tid]
         assert store.turn(tid)["status"] == "committed", store.turn(tid)["error"]
+        drafts = [e["payload"]["text"] for e in store.events(tid) if e["kind"] in ("text", "text_reset")]
+        assert "临时显示" in drafts and all("过程备注" not in part for part in drafts)
         assert store.turn(tid)["draft"] == replay(store, tid) == "完整权威正文"
     finally:
         await service.close()
@@ -778,19 +765,18 @@ async def test_final_script_processing_and_review_still_gate_persistence(tmp_pat
             return ProcessingScript(history, snapshot)
 
     service.story.runtime = ProcessingHost()
-    # An explicit native stop can accompany tools. Drain them before callbacks,
-    # without paying for an extra response to confirm completion.
-    first = WireStream(
-        *story_events("模型原始正文第一段")[:-1],
-        *tool_events("submit_story", {"content": "模型原始正文第二段"})[:-1],
-        terminal(),
+    _, requests = connect(
+        store,
+        service,
+        opening(),
+        WireStream(*story_events("模型原始正文第一段")),
+        *story_turn("模型原始正文第二段"),
     )
-    _, requests = connect(store, service, first)
     try:
         tid = submit(service, session)
         await service.story.tasks[tid]
         assert store.turn(tid)["status"] == "awaiting_review", store.turn(tid)["error"]
-        assert len(requests) == 1
+        assert len(requests) == 5
         assert store.turn(tid)["draft"] == replay(store, tid) == "脚本处理后的正文"
         assert store.turn(tid)["draft_breaks"] == []
         assert store.session(session["id"])["snapshot"] == session["snapshot"]
@@ -812,9 +798,9 @@ async def test_final_script_processing_and_review_still_gate_persistence(tmp_pat
 async def test_failed_preview_restore_closes_model_without_masking_error(tmp_path, monkeypatch):
     store, service, session = game(tmp_path, "chat_completions")
     accepted = "已接收的正文"
-    first = WireStream(*story_events(accepted)[:-1], terminal("tool_calls"))
-    second = WireStream(body_start("后续残片"), RuntimeError("fixture model disconnected"))
-    provider, _ = connect(store, service, first, second)
+    first = WireStream(*story_events(accepted))
+    second = WireStream(delta("后续残片"), RuntimeError("fixture model disconnected"))
+    provider, _ = connect(store, service, opening(), first, opening(), second)
     write_draft = store.write_turn_draft
 
     def fail_restore(tid, text, *, replace=False, breaks=None):
@@ -874,7 +860,9 @@ async def test_script_failure_after_complete_stream_does_not_save_story(tmp_path
         store,
         service,
         WireStream(*tool_events("read_history", {"ref": "H999"})),
-        WireStream(*story_events("模型完整正文")[:-1], *tool_events("write_note", note)[:-1], terminal()),
+        opening(),
+        WireStream(*story_events("模型完整正文")),
+        WireStream(*tool_events("write_note", note)[:-1], terminal()),
     )
     try:
         tid = submit(service, session)
@@ -906,7 +894,7 @@ async def test_script_failure_after_complete_stream_does_not_save_story(tmp_path
         assert current["messages"][-1]["raw"] == "模型完整正文"
         assert current["messages"][-1]["id"] == output_id
         assert current["snapshot"]["story"]["notes"][note["key"]]["sources"] == [{"message_id": output_id}]
-        assert len(requests) == 2
+        assert len(requests) == 4
     finally:
         await service.close()
 
@@ -937,7 +925,7 @@ async def test_empty_successful_stream_is_not_a_story_reply(tmp_path):
         tid = submit(service, session)
         await service.story.tasks[tid]
         result = store.turn(tid)
-        assert result["status"] == "error" and "尚未提交" in result["error"]
+        assert result["status"] == "error" and "begin_story" in result["error"]
         assert len(requests) == 1
         assert result["draft"] == ""
         assert store.session(session["id"])["head"] == session["head"]
@@ -949,7 +937,7 @@ async def test_total_deadline_stops_a_stream_that_keeps_running_after_stop_reaso
     store, service, session = game(tmp_path, "chat_completions")
     gate = Gate()
     stream = WireStream(*story_events("尚未完整接收的正文"), gate)
-    provider, requests = connect(store, service, stream)
+    provider, requests = connect(store, service, opening(), stream)
     timeouts, original = [], asyncio.timeout
 
     def capture_timeout(seconds):
@@ -967,10 +955,12 @@ async def test_total_deadline_stops_a_stream_that_keeps_running_after_stop_reaso
         await service.story.tasks[tid]
         result = store.turn(tid)
         assert result["status"] == "error" and result["resumable"]
-        assert len(requests) == 1 and stream.closed and provider.http.is_closed
+        assert len(requests) == 2 and stream.closed and provider.http.is_closed
         assert any(e["payload"].get("error_code") == "TIME_BUDGET_EXHAUSTED" for e in store.events(tid))
         assert store.story_progress(tid)["story"] is None
         assert store.session(session["id"])["head"] == session["head"]
-        assert not any(e["kind"] == "story_tool_started" for e in store.events(tid))
+        assert [e["payload"]["name"] for e in store.events(tid) if e["kind"] == "story_tool_started"] == [
+            "begin_story"
+        ]
     finally:
         await service.close()

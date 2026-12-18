@@ -88,10 +88,8 @@ async def test_batch_policy_over_real_wire_and_complete_result_roundtrip(story, 
             result = native_reply(
                 api_mode, [(f"call_{i}", name, args) for i, (name, args) in enumerate(actions)]
             )
-        elif len(requests) == 2:
-            result = story_reply(api_mode, "Narrative")
         else:
-            result = native_reply(api_mode, [])
+            result = story_reply(api_mode, len(requests) - 2, "Narrative")
         if api_mode == "gemini" and first:
             result["candidates"][0]["content"]["parts"][0]["thoughtSignature"] = "Zml4dHVyZS1zaWduYXR1cmU="
         return httpx.Response(200, json=result)
@@ -104,7 +102,7 @@ async def test_batch_policy_over_real_wire_and_complete_result_roundtrip(story, 
     try:
         result, current = await turn(service, session, provider)
         assert result["status"] == "committed", result["error"]
-        assert len(requests) == (3 if api_mode in ("responses", "gemini") else 2)
+        assert len(requests) == 4
         if api_mode in ("chat_completions", "responses"):
             assert requests[0]["parallel_tool_calls"] is enabled
             if api_mode == "chat_completions":
@@ -128,7 +126,10 @@ async def test_batch_policy_over_real_wire_and_complete_result_roundtrip(story, 
             envelopes = [json.loads(p["content"]) for p in results[0]["content"]]
         else:
             # GenerateContent has no parallel toggle: never send invented fields.
-            assert requests[0]["toolConfig"]["functionCallingConfig"] == {"mode": "AUTO"}
+            assert all(
+                request["toolConfig"]["functionCallingConfig"] == {"mode": "VALIDATED"}
+                for request in requests
+            )
             result_messages = [
                 m for m in requests[1]["contents"] if any("functionResponse" in p for p in m["parts"])
             ]

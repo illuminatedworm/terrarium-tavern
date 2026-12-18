@@ -40,12 +40,11 @@ EXAMPLES = {
         {"ref": "I1"},
         {"ref": "I1", "name": "人物参考", "message": "原图将在本批工具结果后提供"},
     ),
-    "submit_story": (
-        {"content": "她在港口的灯塔下等你。"},
+    "begin_story": (
+        {},
         {
-            "saved_to_draft": True,
-            "ref": "H3",
-            "message": "已接收第 1/3 段。可按需追加。正文和本轮必做事项完成后结束回复。",
+            "segment": 1,
+            "message": "已开写第 1 段。下一次回复只写本段新增正文，不调用工具。接收后可继续使用工具。",
         },
     ),
     "present_ui": (

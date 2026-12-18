@@ -200,7 +200,7 @@ async def test_retrieval_clues_are_committed_without_echo_in_tool_response(story
     try:
         result, current = await turn(service, session, model)
         assert result["status"] == "committed", result["error"]
-        outputs = [json.loads(m["content"]) for m in model.requests[-1]["messages"] if m["role"] == "tool"]
+        outputs = [json.loads(m["content"]) for m in model.requests[-3]["messages"] if m["role"] == "tool"]
         assert outputs == [{"ok": True, "data": {"saved_to_draft": True}}]
         assert current["messages"][-1]["retrieval_query"] == query
     finally:
@@ -382,7 +382,7 @@ async def test_rejected_review_cannot_resume_and_keeps_audit(story, cancel_endpo
 async def test_call_limits_stay_out_of_context_with_custom_prompt_and_rollover(story):
     store, session = story
     settings = store.settings()
-    settings.story_config.max_steps = 4
+    settings.story_config.max_steps = 5
     settings.story_system_prompt = "Custom narration rules."
     store.save_settings(settings)
     service = runtime(store)

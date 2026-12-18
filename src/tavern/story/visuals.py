@@ -314,7 +314,7 @@ def message_visuals(store, sid, message_ids):
     return groups
 
 
-DESCRIPTION = """Show an interactive map or diagram when useful. Call present_ui and submit_story in reading order, even in one batch. Up to 3 successful specs per turn. Graphics are frozen. To revise one, send a complete spec in a later turn. Exclude HTML, SVG, scripts and URLs.
+DESCRIPTION = """Show an interactive map or diagram when useful. Place graphics before, between or after story segments in reading order. Always call begin_story separately. Up to 3 successful specs per turn. Graphics are frozen. To revise one, send a complete spec in a later turn. Exclude HTML, SVG, scripts and URLs.
 {"root":"map","elements":{"map":{"type":"Scene","props":{"title":"Map","height":300,"selection":{"$state":"/selection"},"items":[{"kind":"label","x":50,"y":50,"text":"Gate","anchor":"middle"}]},"children":[]}},"state":{"selection":"","detail":""}}
 Build one tree of 1-40 elements with 1-3 Scenes. Keys match [A-Za-z][A-Za-z0-9_-]{0,30}. All elements need type, props and children. Only Stack may list child keys. state has exactly selection (max 40 chars) and detail (max 4000).
 Stack takes direction vertical|horizontal. Text takes text (string or {$state:'/detail'}). Button takes label (1-60 chars).

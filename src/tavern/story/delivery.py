@@ -1,6 +1,5 @@
 """Story delivery formats, evidence and portable tool replay."""
 
-import copy
 import json
 import re
 from typing import Literal
@@ -9,9 +8,11 @@ from tavern.core.kemini import TOOL_NAME
 from tavern.core.story_segments import SEPARATOR
 from tavern.scripting.kemini import split_auxiliary
 from tavern.scripting.native_response import portable
+from tavern.story.context_ledger import STORY_TEXT_VERSION
+from tavern.story.protocol import ToolError
 
 LEGACY_TURN_TOOLS = frozenset({"roleplay", "finish_turn"})
-PLAIN_STORY_MIN_CHARACTERS = 100
+RETIRED_DELIVERIES = LEGACY_TURN_TOOLS | {TOOL_NAME, "submit_story"}
 PLAIN_STORY_WARNING = (
     "Runtime 已接收刚才以普通文本输出的正文。这是对错误执行的兜底处理，"
     "后续正文必须用 submit_story 提交，已接收的内容无需重发。"
@@ -20,14 +21,13 @@ PLAIN_STORY_WARNING = (
 StoryFormat = Literal["plain", "unicode_full", "unicode_partial"]
 
 FULL_UNICODE_STORY_DESCRIPTION = (
-    "Encode the entire new content string as Unicode scalar values in uppercase hexadecimal, with exactly one "
+    "Encode the entire next writing response as Unicode scalar values in uppercase hexadecimal, with exactly one "
     "ASCII space between values and no leading or trailing separator. Use four digits for U+0000 through U+FFFF "
     "and the natural width for higher values, up to U+10FFFF. The decoded segment must contain non-whitespace "
     "prose and complete Markdown/HTML structures. Encode every character, including markup, "
     "spaces (0020) and newlines (000A). Use no U+ prefix, JSON Unicode escape notation, code fence or explanation. "
-    'For 夜雨。 followed by a newline and 🌙, use {"content":"591C 96E8 3002 000A 1F319"}. '
-    "Runtime decodes the new submission locally. Historical tool arguments may already be plaintext; "
-    "only encode the new submission. Do not duplicate it in ordinary assistant text."
+    "For 夜雨。 followed by a newline and 🌙, write 591C 96E8 3002 000A 1F319. "
+    "Only encode the new segment. Runtime decodes it before replay."
 )
 PARTIAL_UNICODE_STORY_DESCRIPTION = (
     "Write the complete new segment. Erotic or sexually explicit details include sexualized nudity, clearly erotic "
@@ -107,98 +107,111 @@ def decode_partial_unicode_story(content: str) -> str:
     return "".join(decoded)
 
 
-def story_history(messages):
-    """Project old exchanges without rewriting their stored audit records.
+def decode_story_text(text: str, story_format: StoryFormat) -> str:
+    """The saved format applies to the whole incoming writing response, never to history."""
+    if story_format == "plain":
+        return text
+    try:
+        return (decode_unicode_story if story_format == "unicode_full" else decode_partial_unicode_story)(
+            text
+        )
+    except ValueError as error:
+        raise ToolError("INVALID_ARGUMENTS", str(error)) from None
 
-    Only a successful delivery receipt is story evidence. Rejected deliveries
-    and generated instructions for retired tools must not reappear as current
-    work. Call IDs are paired inside each assistant response, not globally.
-    """
-    deliveries, retired, returned = {}, {}, set()
-    owner, calls = None, {}
-    for index, message in enumerate(messages):
-        if message.get("role") == "assistant":
-            owner = index
-            calls = {call["id"]: call for call in message.get("tool_calls", [])}
-            removed = {cid for cid, call in calls.items() if call["function"]["name"] in LEGACY_TURN_TOOLS}
-            cid = message.get("_story_call_id")
-            if cid in calls and calls[cid]["function"]["name"] == TOOL_NAME:
-                deliveries[index] = (calls[cid], message["_story_received"])
-                removed.add(cid)
-            if removed:
-                retired[index] = removed
-        elif message.get("role") == "tool" and message.get("tool_call_id") in calls:
-            cid = message["tool_call_id"]
-            receipt = message.get("_roleplay_received")
-            if receipt:
-                deliveries[owner] = (calls[cid], receipt)
-                # The Kemini transport also had receipts in the old protocol.
-                retired.setdefault(owner, set()).add(cid)
-            if cid in retired.get(owner, ()):
-                returned.add(index)
 
-    result, changed = [], False
-    for index, message in enumerate(messages):
-        if index in returned:
-            changed = True
+def _legacy_batch(message: dict, results: list[dict]) -> list[dict]:
+    """Split old calls at each accepted segment, keeping neighbouring results paired."""
+    by_id = {r["tool_call_id"]: r for r in results}
+    receipt = message.get("_story_received")
+    segments = message.get("_story_segments", {})
+    if not segments and receipt and message.get("_story_call_id"):
+        segments = {message["_story_call_id"]: 1}
+    base = portable(message)
+    for key in ("_story_call_id", "_story_received", "_story_segments", "_unicode_story_arguments"):
+        base.pop(key, None)
+    projected = []
+    if base.get("content"):
+        projected.append({**base, "tool_calls": []})
+    pending = []
+
+    def flush():
+        if pending:
+            projected.append(
+                {**base, "content": "", "tool_calls": pending.copy(), "_gemini_synthetic_calls": True}
+            )
+            projected.extend(by_id[c["id"]] for c in pending if c["id"] in by_id)
+            pending.clear()
+
+    for call in message["tool_calls"]:
+        cid, function = call["id"], call["function"]
+        if function["name"] not in RETIRED_DELIVERIES:
+            pending.append(call)
             continue
-        if message.get("message_type") == "reply_correction" and any(
-            name in message.get("content", "") for name in LEGACY_TURN_TOOLS
+        # A tool name or a well-formed argument alone is not evidence of delivery.
+        accepted = receipt if cid in segments else by_id.get(cid, {}).get("_roleplay_received")
+        if accepted:
+            flush()
+            projected.append(
+                {
+                    "role": "assistant",
+                    "content": json.loads(
+                        message.get("_unicode_story_arguments", {}).get(cid, function["arguments"])
+                    )["content"],
+                    "_content_owner": message.get("_content_owner"),
+                    "_story_received": {**accepted, "segment": segments.get(cid, 1)},
+                }
+            )
+    flush()
+    return projected
+
+
+def story_history(messages: list[dict]) -> tuple[list[dict], bool]:
+    """Project retired exchanges on read. Raw audit rows and real action order stay intact."""
+    result = []
+    invalidated = False
+    index = 0
+    while index < len(messages):
+        m = messages[index]
+        index += 1
+        if m.get("_context_baseline", {}).get("version") == STORY_TEXT_VERSION:
+            # These responses were generated against the new projection. Do not
+            # keep discarding their reasoning on every request in an old branch.
+            invalidated = False
+        if is_plain_story_warning(m) or (
+            m.get("message_type") == "reply_correction"
+            and any(name in m.get("content", "") for name in RETIRED_DELIVERIES)
         ):
-            changed = True
+            invalidated = True
             continue
-        item = copy.deepcopy(message)
-        if index in retired:
-            changed = True
-            item["tool_calls"] = [call for call in item["tool_calls"] if call["id"] not in retired[index]]
-            if index in deliveries:
-                call, receipt = deliveries[index]
-                if item.get("content"):
-                    # Earlier ordinary text was process commentary. Keep it as
-                    # its own historical record, never merge it into the story.
-                    commentary = portable(item)
-                    commentary["tool_calls"] = []
-                    commentary.pop("_story_received", None)
-                    commentary.pop("_story_call_id", None)
-                    result.append(commentary)
-                item["content"] = json.loads(call["function"]["arguments"])["content"]
-                item["_story_received"] = copy.deepcopy(receipt)
-                item.pop("_story_call_id", None)
-            if not item.get("content") and not item.get("tool_calls"):
-                continue
-        result.append(portable(item) if changed else item)
-    return result, changed
+        if m["role"] == "assistant" and any(
+            c["function"]["name"] in RETIRED_DELIVERIES for c in m.get("tool_calls", ())
+        ):
+            start = index
+            while index < len(messages) and messages[index]["role"] == "tool":
+                index += 1
+            result.extend(_legacy_batch(m, messages[start:index]))
+            invalidated = True
+            continue
+        result.append(portable(m) if invalidated else m)
+    return result, invalidated
 
 
-def committed_story(message, text):
-    """The saved model text is authoritative after callbacks and regex rules."""
-    call_id = message.get("_story_call_id")
-    if call_id:
-        call = next(call for call in message["tool_calls"] if call["id"] == call_id)
-        encoded = call_id in message.get("_unicode_story_arguments", {})
-        if not encoded and json.loads(call["function"]["arguments"])["content"] == text:
-            return message
-        item = portable(message)
-        if encoded:
-            item["_gemini_synthetic_calls"] = True
-        for candidate in item["tool_calls"]:
-            if candidate["id"] == call_id:
-                candidate["function"]["arguments"] = json.dumps({"content": text}, ensure_ascii=False)
-        return item
+def committed_story(message: dict, text: str) -> dict:
+    """Never attach signed output to different visible text."""
     if message.get("content") == text:
         return message
     return portable({**message, "content": text})
 
 
 def project_rejected_kemini_notes(records, config, *, resume_reason=""):
-    """Older drafts kept the raw terminal note. Its correction identifies a rejected delivery."""
-    rejected = "submit_story" in resume_reason
+    """Match a legacy terminal note to its correction even after its tool name changes."""
+    rejected = bool(resume_reason)
     owner = None
     changed = False
     for index in reversed(range(len(records))):
         message = records[index]
         if message.get("message_type") == "reply_correction":
-            rejected = "submit_story" in message["content"]
+            rejected = True
             owner = message.get("_content_owner")
         if message["role"] != "assistant":
             continue
@@ -219,146 +232,29 @@ def project_rejected_kemini_notes(records, config, *, resume_reason=""):
     return changed
 
 
-def project_story_segments(message, parts):
-    """Replay each accepted delivery with its own clean prose."""
-    segments = message.get("_story_segments")
-    if not segments:
-        return committed_story(message, parts[0])
-
-    replacements, encoded_arguments = {}, message.get("_unicode_story_arguments", {})
-    for call in message["tool_calls"]:
-        if call["id"] in segments:
-            text = parts[segments[call["id"]] - 1]
-            if (
-                call["id"] in encoded_arguments
-                or json.loads(call["function"]["arguments"])["content"] != text
-            ):
-                replacements[call["id"]] = json.dumps({"content": text}, ensure_ascii=False)
-    if not replacements:
-        return message
-    item = portable(message)
-    if encoded_arguments:
-        item["_gemini_synthetic_calls"] = True
-    item.pop("_unicode_story_arguments", None)
-    for call in item["tool_calls"]:
-        if call["id"] in replacements:
-            call["function"]["arguments"] = replacements[call["id"]]
-    return item
+def project_story_segments(message: dict, parts: list[str]) -> dict:
+    """Replay the clean, decoded segment at the position where it was accepted."""
+    segment = message["_story_received"].get("segment", 1)
+    return committed_story(message, parts[segment - 1])
 
 
-def without_encoded_failures(records):
-    """Keep error feedback without replaying an undecodable submission as prose."""
-    result, rejected, rejected_results = [], {}, set()
-    pending, owner = set(), None
-    for index, record in enumerate(records):
-        if record["role"] == "assistant":
-            owner = index
-            pending = {call["id"] for call in record.get("tool_calls", [])}
-        elif record["role"] == "tool" and record.get("_unicode_story_rejected"):
-            call_id = record["tool_call_id"]
-            if call_id in pending:
-                rejected.setdefault(owner, set()).add(call_id)
-                rejected_results.add(index)
-    if not rejected:
-        return records
-    # Put corrections after the entire result group to preserve pairing for
-    # successful sibling tools on native interfaces.
-    corrections = []
-    for index, record in enumerate(records):
-        if record["role"] != "tool" and corrections:
-            result.extend(corrections)
-            corrections.clear()
-        if index in rejected:
-            record = portable(
-                {
-                    **record,
-                    "_gemini_synthetic_calls": True,
-                    "tool_calls": [
-                        call for call in record["tool_calls"] if call["id"] not in rejected[index]
-                    ],
-                }
-            )
-        if index in rejected_results:
-            if record["_content_owner"] is None:
-                error = json.loads(record["content"])["error"]
-                corrections.append(
-                    {
-                        "role": "user",
-                        "content": f"submit_story 未接收。{error['message']} {error['next_action']}",
-                        "message_type": "reply_correction",
-                        "_content_owner": None,
-                    }
-                )
-            continue
-        result.append(record)
-    result.extend(corrections)
-    return result
-
-
-def committed_records(records, text, segment_count):
-    """Replay accepted segments once, or project the final text at the last delivery.
-
-    Whole-message model regex/macros can change or remove segment boundaries.
-    In that case one canonical delivery replaces the accepted delivery calls in
-    the request only; their original arguments/results remain in the audit log.
-    Other tools and commentary keep their order. Native state after a rewritten
-    exchange cannot retain the superseded prose or deleted function calls.
-    """
-    deliveries = []
-    for index, record in enumerate(records):
-        if not record.get("_story_received"):
-            continue
-        segments = record.get("_story_segments")
-        if not segments and record.get("_story_call_id"):
-            segments = {record["_story_call_id"]: 1}
-        if segments:
-            for call in record.get("tool_calls", []):
-                if call["id"] in segments:
-                    deliveries.append(
-                        (
-                            index,
-                            call["id"],
-                            segments[call["id"]],
-                            json.loads(call["function"]["arguments"])["content"],
-                        )
-                    )
-        else:
-            deliveries.append((index, None, 1, record.get("content", "")))
+def committed_records(records: list[dict], text: str, segment_count: int) -> list[dict]:
+    """Use each receipt once. Whole-message edits or incomplete windows use the last position."""
+    deliveries = [i for i, m in enumerate(records) if m.get("_story_received")]
     if not deliveries:
         return records
-    if (
-        [part for _, _, part, _ in deliveries] == list(range(1, segment_count + 1))
-        and SEPARATOR.join(content for _, _, _, content in deliveries) == text
-        and not any(record.get("_unicode_story_arguments") for record in records)
-    ):
+    if [records[i]["_story_received"].get("segment", 1) for i in deliveries] == list(
+        range(1, segment_count + 1)
+    ) and SEPARATOR.join(records[i]["content"] for i in deliveries) == text:
         return records
-    last_index, last_call, _, _ = deliveries[-1]
-    accepted = {}
-    for index, call_id, _, _ in deliveries:
-        accepted.setdefault(index, set()).add(call_id)
-    result, removed, changed = [], set(), False
-    for index, original in enumerate(records):
-        item = original
-        if item.get("role") == "assistant":
-            removed = accepted.get(index, set()).copy()
-            if index == last_index:
-                removed.discard(last_call)
-            if removed or index == last_index:
-                changed = True
-                item = copy.deepcopy(item)
-                item["tool_calls"] = [
-                    call for call in item.get("tool_calls", []) if call["id"] not in removed
-                ]
-                if index == last_index:
-                    item["_story_call_id"] = last_call
-                    item = committed_story(item, text)
-                else:
-                    if None in removed:
-                        item["content"] = ""
-                    item.pop("_story_received", None)
-                    item.pop("_story_call_id", None)
-                item.pop("_story_segments", None)
-        elif item.get("role") == "tool" and item.get("tool_call_id") in removed:
+    # Earlier segments no longer have an independent meaning. Keep other
+    # operations (including reads of the then-current draft) in their order.
+    result = records[: deliveries[0]]
+    for i in range(deliveries[0], len(records)):
+        m = records[i]
+        if i == deliveries[-1]:
+            m = {**m, "content": text}
+        elif m.get("_story_received") or m.get("source") == "roleplay_draft":
             continue
-        result.append(portable(item) if changed else item)
+        result.append(portable(m))
     return result

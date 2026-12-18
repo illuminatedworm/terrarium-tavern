@@ -98,7 +98,7 @@ def register_story_routes(app, store, context_operations=None):
                         t["function"]["name"] in defined_tools
                         if t["function"]["name"] in MEDIA_SPECS
                         else True
-                        if t["function"]["name"] in {"submit_story", "read_lore_full"}
+                        if t["function"]["name"] in {"begin_story", "read_lore_full"}
                         else session["plot_enabled"]
                         if t["function"]["name"] == "write_plot"
                         else session["novel_enabled"]
@@ -110,9 +110,7 @@ def register_story_routes(app, store, context_operations=None):
                     **(
                         {"controlled_by": "lore_preview"} if t["function"]["name"] == "read_lore_full" else {}
                     ),
-                    **(
-                        {"controlled_by": "story_protocol"} if t["function"]["name"] == "submit_story" else {}
-                    ),
+                    **({"controlled_by": "story_protocol"} if t["function"]["name"] == "begin_story" else {}),
                     **({"controlled_by": "novel_enabled"} if t["function"]["name"] in MAIN_SPECS else {}),
                     "available": t["function"]["name"] in defined_tools
                     and turn_permissions.get(t["function"]["name"], True),
@@ -137,8 +135,8 @@ def register_story_routes(app, store, context_operations=None):
             raise ValueError("未知的剧情工具")
         if "write_plot" in edit.disabled_tools:
             raise ValueError("write_plot 由剧情规划开关统一控制，请在记忆面板调整")
-        if "submit_story" in edit.disabled_tools:
-            raise ValueError("submit_story 是本轮正文交付工具，不能关闭")
+        if "begin_story" in edit.disabled_tools:
+            raise ValueError("begin_story 是本轮开写工具，不能关闭")
         if "read_lore_full" in edit.disabled_tools:
             raise ValueError("read_lore_full 用于展开世界书预览，始终启用")
         if set(edit.disabled_tools) & MAIN_SPECS.keys():

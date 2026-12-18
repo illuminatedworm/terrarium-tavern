@@ -19,7 +19,7 @@ from playwright.async_api import async_playwright
 from tavern.desktop_browser import system_browser
 from tavern.scripting.network_guard import NETWORK_GUARD
 from tests.backend.test_story import story_reply
-from tests.backend.test_story_streaming import story_events
+from tests.backend.test_story_streaming import story_events, terminal, tool_events
 
 BASE = "http://127.0.0.1:8015"
 OUTPUT = Path(".cache/release-validation")
@@ -33,12 +33,26 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["content-length"])))
         content = "旅人停在灯塔前，海风吹过长廊。\n\n" * 24
+        # Select the next phase from the latest input, independently of
+        # other sessions and requests made by the release checks.
+        step = 0
+        for m in reversed(payload.get("messages", [])):
+            if m.get("role") == "user":
+                break
+            text = str(m.get("content", ""))
+            if "已回到工具阶段" in text:
+                step = 2
+                break
+            if "已开写第" in text:
+                step = 1
+                break
         if payload.get("stream"):
-            events = "".join(f"data: {json.dumps(event)}\n\n" for event in story_events(content))
+            parts = [tool_events("begin_story", {}), story_events(content), [terminal()]][step]
+            events = "".join(f"data: {json.dumps(event)}\n\n" for event in parts)
             body = (events + "data: [DONE]\n\n").encode()
             mime = "text/event-stream"
         else:
-            reply = story_reply("chat_completions", content)
+            reply = story_reply("chat_completions", step, content)
             reply["usage"] = {"prompt_tokens": 111, "completion_tokens": 20, "total_tokens": 131}
             body = json.dumps(reply).encode()
             mime = "application/json"

@@ -120,6 +120,8 @@ def counting_payload(message, settings=None):
     elif api == "responses":
         keys.append("reasoning")
     result = {key: message[key] for key in keys if key in message}
+    if api == "chat_completions" and result.get("tool_calls") == []:
+        del result["tool_calls"]
     if refs := message.get(IMAGE_REFS) or message.get("_media_image_refs"):
         # materialize_images appends the original images to the user text;
         # wrapping may add text parts on either side. Count their complete text

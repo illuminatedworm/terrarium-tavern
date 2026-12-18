@@ -21,9 +21,7 @@ from tavern.scripting.model_transport import ModelTransport
 from tavern.storage.store import uid
 from tests.backend.test_story import visual_spec
 from tests.backend.test_story_streaming import (
-    body_delta,
-    body_end,
-    body_start,
+    delta,
     story_events,
     terminal,
     tool_events,
@@ -104,25 +102,28 @@ async def main(single_viewport=False, report_activity_only=False):
         research.data.save(job, mail={"kind": "report", "content": "钟声来自旧港。", "operation": "report"})
         store.update_session(session["id"], 0, title="流式正文测试")
         store.update_session(other["id"], 0, title="另一个故事")
-        second_segment = tool_events("submit_story", {"content": "第二轮续写的第二段。"})
-        for piece in second_segment:
-            for call in piece["choices"][0]["delta"].get("tool_calls", []):
-                call["index"] = 2
-                if "id" in call:
-                    call["id"] = "story-2"
+
+        def opening():
+            return BrowserStream(*tool_events("begin_story", {}))
+
+        resumed = BrowserStream(gates[4], *story_events("续接后写完第三段。"))
         streams = [
             BrowserStream(gates[0], *tool_events()),
-            BrowserStream(
-                gates[1], body_start("第一段正在生成。"), gates[2], body_delta("这是第二段。"), *body_end()
-            ),
-            BrowserStream(
-                *story_events("第二轮已接收的第一段。\n\n---")[:-1],
-                *tool_events("present_ui", {"spec": visual_spec()})[:-1],
-                *second_segment,
-            ),
-            BrowserStream(gates[3], body_start("第三段的残片"), RuntimeError("第三段连接中断")),
-            BrowserStream(gates[4], terminal()),
+            opening(),
+            BrowserStream(gates[1], delta("第一段正在生成。"), gates[2], delta("这是第二段。"), terminal()),
+            BrowserStream(terminal()),
+            opening(),
+            BrowserStream(*story_events("第二轮已接收的第一段。\n\n---")),
+            BrowserStream(*tool_events("present_ui", {"spec": visual_spec()})),
+            opening(),
+            BrowserStream(*story_events("第二轮续写的第二段。")),
+            opening(),
+            BrowserStream(gates[3], delta("第三段的残片"), RuntimeError("第三段连接中断")),
+            resumed,
+            BrowserStream(terminal()),
+            opening(),
             BrowserStream(*story_events("第三轮的新回复")),
+            BrowserStream(terminal()),
         ]
         bodies = []
 
@@ -191,7 +192,9 @@ async def main(single_viewport=False, report_activity_only=False):
                     await page.screenshot(path=str(output / "report-dispatched.png"))
                     assert store.session(session["id"])["head"] == session["head"]
                     gates[0].set()
-                    await expect(page.locator(".activity-name")).to_contain_text(["write_handoff"])
+                    await expect(page.locator(".activity-name")).to_contain_text(
+                        ["write_handoff", "begin_story"]
+                    )
                     await expect(page.locator(".draft")).to_have_count(0)
                     gates[1].set()
                     await expect(page.locator(".draft")).to_contain_text("第一段正在生成。")
@@ -245,7 +248,7 @@ async def main(single_viewport=False, report_activity_only=False):
                         page.locator(".agent-message-activity .agent-runtime-activity")
                     ).to_contain_text("主模型请求已发出")
                     if report_activity_only:
-                        assert all(stream.closed for stream in streams[:2])
+                        assert all(stream.closed for stream in streams[:4])
                         assert not errors, errors
                         print(
                             "Novel report dispatch, pending reload, selected-session isolation and durable activity passed."
@@ -289,8 +292,10 @@ async def main(single_viewport=False, report_activity_only=False):
                     await expect(page.locator(".composer-notice")).to_contain_text("正在继续上一轮")
                     await expect(composer).to_have_value("下一轮的新发言")
                     assert len(store.session(session["id"])["messages"]) == 3
-                    assert await asyncio.to_thread(streams[4].started.wait, 5), "Continuation did not start"
-                    assert "下一轮的新发言" not in json.dumps(bodies[4], ensure_ascii=False)
+                    assert await asyncio.to_thread(resumed.started.wait, 5), "Continuation did not start"
+                    assert "下一轮的新发言" not in json.dumps(
+                        bodies[streams.index(resumed)], ensure_ascii=False
+                    )
                     await expect(graphic).to_have_count(1)
                     await expect(graphic).to_contain_text("完整图形尾标")
                     gates[4].set()
@@ -298,18 +303,20 @@ async def main(single_viewport=False, report_activity_only=False):
                     await expect(send).to_be_visible()
                     await expect(page.locator(".draft")).to_have_count(0)
                     await expect(composer).to_have_value("")
-                    assert "第三段的残片" not in json.dumps(bodies[4], ensure_ascii=False)
+                    assert "第三段的残片" not in json.dumps(
+                        bodies[streams.index(resumed)], ensure_ascii=False
+                    )
                     history = store.session(session["id"])["messages"]
                     assert [message["raw"] for message in history[-4:]] == [
                         "第二轮",
-                        "第二轮已接收的第一段。\n\n---\n\n第二轮续写的第二段。",
+                        "第二轮已接收的第一段。\n\n---\n\n第二轮续写的第二段。\n\n续接后写完第三段。",
                         "下一轮的新发言",
                         "第三轮的新回复",
                     ]
-                    assert len(bodies) == 6
-                    await expect(page.locator(".message.assistant .story-segment-divider")).to_have_count(1)
+                    assert len(bodies) == len(streams)
+                    await expect(page.locator(".message.assistant .story-segment-divider")).to_have_count(2)
                     await expect(page.locator(".message.assistant .story-visual")).to_have_count(1)
-                    assert "下一轮的新发言" in json.dumps(bodies[5], ensure_ascii=False)
+                    assert "下一轮的新发言" in json.dumps(bodies[-3], ensure_ascii=False)
                     assert all(stream.closed for stream in streams)
                     assert not errors, errors
                     print(

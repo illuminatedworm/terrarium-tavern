@@ -171,7 +171,7 @@ async def test_imported_story_commits_next_round_with_pinned_resources_and_conte
     model = Model(
         ("read_history", {"ref": "H2"}),
         ("write_note", {"key": "约定", "content": "一起去钟楼", "kind": "fact", "sources": ["H2"]}),
-        {"calls": [("submit_story", {"content": delivery})], "finish_reason": "stop"},
+        delivery,
     )
     engine.story.provider_factory = lambda: model
     try:
@@ -266,8 +266,8 @@ async def test_imported_story_commits_next_round_with_pinned_resources_and_conte
         assert "她点头。" in history and delivery not in history
         reply_id = restored["messages"][-1]["id"]
         activities = message_items(target, restored["id"], [reply_id])[reply_id]
-        story = next(item for item in activities if item.get("name") == "submit_story")
-        assert json.loads(story["details"]["arguments"])["content"] == "她点头。"
+        story = next(item for item in activities if item.get("is_story"))
+        assert story["details"]["content"] == "她点头。"
     finally:
         await engine.close()
         await target_engine.close()

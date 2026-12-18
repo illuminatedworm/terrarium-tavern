@@ -2,6 +2,7 @@
 
 import copy
 import json
+from itertools import pairwise
 
 from tavern.character.cards import card_view, is_initvar, lore_entries, lore_title
 from tavern.conversation.cache_breakpoint import prepare_context
@@ -18,22 +19,20 @@ from tavern.core.context_usage import context_tokens
 from tavern.core.history_refs import labeled, message_ref, span_ref
 from tavern.core.message_adapter import adapt_messages, project_context, runtime_messages
 from tavern.core.story_segments import MAX_SEGMENTS, split_segments
+from tavern.scripting.native_response import portable
 from tavern.story.config import tool_protocol
 from tavern.story.content_history import content_history
 from tavern.story.context_ledger import ContextLedger
 from tavern.story.delivery import (
-    PLAIN_STORY_WARNING,
     committed_records,
-    is_plain_story_warning,
     project_rejected_kemini_notes,
     project_story_segments,
     story_history,
-    without_encoded_failures,
 )
 from tavern.story.handoff import render_chapters, render_current
 from tavern.story.lore import LoreReplay, injection_references, retained_injections, runtime_lore_entry
 from tavern.story.plot import plan_message, plan_value
-from tavern.story.protocol import encoded
+from tavern.story.protocol import encoded, succeeded
 from tavern.story.state import story_state
 
 
@@ -57,14 +56,28 @@ def branch_trace(db, sid, history):
     return result
 
 
-def _legacy_warning_header(fixed, settings, tools, checkpoint):
-    """Keep the original layout only for a saved checkpoint signed with the old fixed warning."""
-    from tavern.conversation.compaction import canonical
+def _opening_visible(messages: list[dict], segment: int) -> bool:
+    # A successful begin_story is always a standalone, adjacent call/result
+    # pair. A failed call or an earlier segment cannot authorize this one.
+    for result, message in pairwise(reversed(messages)):
+        if message.get("_story_received"):
+            break
+        calls = message.get("tool_calls", ())
+        if (
+            len(calls) == 1
+            and calls[0]["function"]["name"] == "begin_story"
+            and result["role"] == "tool"
+            and result["tool_call_id"] == calls[0]["id"]
+        ):
+            receipt = json.loads(result["content"])
+            if succeeded(receipt) and receipt["data"]["segment"] == segment:
+                return True
+    return False
 
-    old = [*fixed, {"role": "system", "content": PLAIN_STORY_WARNING, "source": "system"}]
-    adapted, _, _ = adapt_messages(runtime_messages(old), settings, managed=True)
-    signature = fingerprint({"header": [canonical(m) for m in adapted], "tools": tools})
-    return signature == checkpoint.get("signature")
+
+def _story_receipt(position: int, count: int, *, awaiting_story: bool = False) -> str:
+    status = f"本轮正文 {message_ref(position)} 已接收 {count}/{MAX_SEGMENTS} 段。"
+    return status if awaiting_story else status + "已回到工具阶段。"
 
 
 def compile_window(
@@ -87,6 +100,7 @@ def compile_window(
     allow_content_edit=False,
     regenerate_reply="",
     story=None,
+    awaiting_story=False,
     replay_all=False,
     model_view=None,
     lore_replay: LoreReplay | None = None,
@@ -205,21 +219,16 @@ def compile_window(
     fixed_count = len(items)
     history_text = {m["id"]: expand(m.get("model", m["raw"]), m.get("ooc", "")) for m in visible}
     by_owner = {}
-    warning_outside_window = False
     for item in lore_replay.trace:
         message = item["message"]
         if item["message_id"] in history_text and (
             complete_source or window.get("replay_history") or item["window_id"] == window["id"]
         ):
-            if window.get("replay_history") and item["window_id"] != window["id"]:
-                from tavern.scripting.native_response import portable
-
-                # A local window rebuilt from originals must not resurrect
-                # an old cloud checkpoint through a final-response attachment.
+            if item["window_id"] != window["id"]:
+                # Only complete-source or rebuilt windows include older exchanges.
+                # Attachments from those windows are not current provider state.
                 message = portable(message)
             by_owner.setdefault(item["message_id"], []).append(message)
-        elif is_plain_story_warning(message):
-            warning_outside_window = True
 
     # Filter a single chronological sequence so native state after a retired
     # exchange cannot resurrect broad source reads through another turn.
@@ -235,14 +244,10 @@ def compile_window(
         replay_record(message, owner["id"]) for owner in visible for message in by_owner.get(owner["id"], [])
     ]
     records.extend(replay_record(message, None) for message in continuation)
-    records, _ = story_history(records)
     if settings.kemini.enabled:
         project_rejected_kemini_notes(records, settings.kemini)
-    if any(record.get("_unicode_story_rejected") for record in records):
-        records = without_encoded_failures(records)
-    if story is not None and (
-        settings.kemini.enabled or any(m.get("_unicode_story_arguments") for m in continuation)
-    ):
+    records, _ = story_history(records)
+    if story is not None and settings.kemini.enabled:
         parts = split_segments(story["content"], story["breaks"])
         records = [
             project_story_segments(message, parts)
@@ -250,9 +255,10 @@ def compile_window(
             else message
             for message in records
         ]
-    # Replaying originals for compact, conversion or a consultation must also
-    # retire broad card reads and their paired results before any projection.
-    records, _ = content_history(records, portable_all=complete_source)
+    # Conversion and the advisor's cloud snapshot use portable originals.
+    # Live Responses turns still need the original ordered output (including
+    # encrypted reasoning) beside their tool results, even before the first compact.
+    records, _ = content_history(records, portable_all=replay_all or (compact and committed_only))
     by_owner, continuation = {}, []
     for message in records:
         owner = message.pop("_content_owner")
@@ -265,11 +271,7 @@ def compile_window(
         records = by_owner.get(message["id"], [])
         text = history_text[message["id"]]
         breaks = message.get("story_segments", {}).get("raw", [])
-        if (
-            breaks
-            and text == message["raw"]
-            and (settings.kemini.enabled or any(record.get("_unicode_story_arguments") for record in records))
-        ):
+        if breaks and text == message["raw"] and settings.kemini.enabled:
             # Saved offsets still locate the clean prose. If the model text was
             # changed by callbacks or macros, let committed_records replay it whole.
             parts = split_segments(text, breaks)
@@ -283,16 +285,6 @@ def compile_window(
             len(breaks) + 1,
         )
     records = [m for message in visible for m in by_owner.get(message["id"], [])] + list(continuation)
-    warning_position = None
-    if (
-        compact
-        and compaction.get("items")
-        and any("message_type" not in m and is_plain_story_warning(m) for m in records)
-        and _legacy_warning_header(items, settings, tools, compaction)
-    ):
-        warning_position = fixed_count
-        add("system", PLAIN_STORY_WARNING, "system")
-        fixed_count = len(items)
     ledger = ContextLedger(
         settings,
         items,
@@ -305,20 +297,7 @@ def compile_window(
         removed_lore_reads=lore_replay.removed_signature,
     )
 
-    def add_warning():
-        nonlocal warning_position
-        if warning_position is None:
-            warning_position = len(items)
-            add("system", PLAIN_STORY_WARNING, "reply_correction")
-
-    if warning_outside_window:
-        add_warning()
-
     def replay(message):
-        if is_plain_story_warning(message):
-            # Keep the first delivery's chronological position until its window or checkpoint covers it.
-            add_warning()
-            return
         source = message.get("source")
         # Older versions persisted Kemini request requirements as append frames.
         # Keep those audit rows, but never replay them into a later request.
@@ -336,6 +315,14 @@ def compile_window(
         # or revoked below; filtering history would break the shared prefix.
         item = ledger.replay(message)
         if item is not None:
+            if compact and (native := item.get("_native_response")):
+                # Only project_compact may insert a validated checkpoint. Its
+                # source response may also carry a call needed by the next result.
+                if any(part.get("type") == "compaction" for part in native["items"]):
+                    item = portable(item)
+                else:
+                    # The ordered output already contains the encrypted reasoning.
+                    item.pop("reasoning", None)
             items.append(item)
         return item
 
@@ -376,18 +363,28 @@ def compile_window(
         # Keep every exchange in its original order, including tools after the
         # story. Its accepted response carries the final saved text exactly once.
         records = by_owner.get(message["id"], [])
-        story_in_trace = False
+        received = None
         for record in records:
-            if record.get("source") == "roleplay_draft" and record["_runtime_context"]["value"]:
-                # A delivered-draft frame is current-turn guidance, resent only
-                # after a rollover or Kemini cleanup. Once committed it holds a
-                # stale instruction and a pre-callback copy; the native response
-                # or the reply message carries the committed story instead.
-                # Only the cached prefix after that point changes.
+            if record.get("source") == "roleplay_draft":
+                # A short receipt is part of the measured prefix, never the
+                # next turn's live draft. Do not replay recovery instructions
+                # or a copy of the prose from before callbacks.
+                frame = record["_runtime_context"]
+                value = frame["value"]
+                if (
+                    received
+                    and frame.get("epoch") == ledger.epoch
+                    and isinstance(value, dict)
+                    and value.get("in_response")
+                    and value.get("awaiting_story") is False
+                    and value.get("input_id") == received["input_id"]
+                    and value.get("segment_count") == received.get("segment", 1)
+                ):
+                    add("system", _story_receipt(history_index + 1, value["segment_count"]), "roleplay_draft")
                 continue
             if replay(record) is not None and record.get("_story_received"):
-                story_in_trace = True
-        if not story_in_trace:
+                received = record["_story_received"]
+        if not received:
             add(
                 message["role"],
                 # User labels help navigation; assistant prose stays unlabelled.
@@ -447,7 +444,7 @@ def compile_window(
     covered_segments = set()
     for message in replayed_continuation:
         if message.get("_story_received", {}).get("input_id") == input_id:
-            covered_segments.update(message.get("_story_segments", {}).values() or [1])
+            covered_segments.add(message["_story_received"].get("segment", 1))
         value = message.get("_runtime_context", {}).get("value")
         if (
             message.get("source") == "roleplay_draft"
@@ -456,34 +453,36 @@ def compile_window(
             and not value.get("in_response")
         ):
             covered_segments.update(range(1, value.get("segment_count", 1) + 1))
-    segment_count = len((story or {}).get("breaks", [])) + 1
+    segment_count = len(story["breaks"]) + 1 if story is not None else 0
     request_tail = turn_frames(settings.kemini, story_limit_reached=segment_count == MAX_SEGMENTS)
     story_in_context = set(range(1, segment_count + 1)) <= covered_segments
-    update(
-        "roleplay_draft",
-        (
-            f"本轮正文 {message_ref(len(history) + 2)} 已接收 {segment_count}/{MAX_SEGMENTS} 段并保存到草稿，"
-            + (
-                "可按需追加后续段落，不重写或重复前文；"
-                if segment_count < MAX_SEGMENTS
-                else "已达上限，不再调用 submit_story；"
+    # The tool result itself opens the segment. Inserting a second, temporary
+    # instruction here would break the next turn's prefix before the prose.
+    remind_opening = awaiting_story and not _opening_visible(replayed_continuation, segment_count + 1)
+    if remind_opening or not story_in_context or (story is not None and not awaiting_story):
+        status_lines = []
+        if story is not None:
+            status_lines.append(
+                _story_receipt(len(history) + 2, segment_count, awaiting_story=awaiting_story)
             )
-            + "所有段落共用此 H 引用，read_history 返回已接收的累计全文。普通文本仅作备注。"
+        if not story_in_context:
+            status_lines.append("<roleplay_draft>\n" + story["content"] + "\n</roleplay_draft>")
+        if remind_opening:
+            status_lines.append(
+                f"已开写第 {segment_count + 1} 段。本次只写这一段新增正文，不重复前文，不调用工具。"
+                "如须强制换窗，先换窗，之后继续写这一段。"
+            )
+        update(
+            "roleplay_draft",
+            "\n".join(status_lines),
+            value={
+                "input_id": input_id,
+                "content_hash": fingerprint(story["content"]) if story else "",
+                "in_response": story_in_context,
+                "awaiting_story": awaiting_story,
+                "segment_count": segment_count,
+            },
         )
-        + "正文写完或已达段数上限，且本轮必做事项均已完成时，结束回复。"
-        + ("" if story_in_context else "\n<roleplay_draft>\n" + story["content"] + "\n</roleplay_draft>")
-        if story is not None
-        else "",
-        value={
-            "input_id": input_id,
-            "content_hash": fingerprint(story["content"]),
-            "in_response": story_in_context,
-            "delivery": "submit_story",
-            "segment_count": segment_count,
-        }
-        if story is not None
-        else False,
-    )
     update(
         "turn_variable_instruction",
         "本轮须至少成功调用一次 patch_state 更新 MVU 变量，无变化提交 []。" if require_state_patch else "",
@@ -659,20 +658,14 @@ def compile_window(
         result["context_additions"] = copy.deepcopy(ledger.additions)
     project_context(result, settings, tools=tools, managed=True, stats_only=stats_only)
     if complete_source and not stats_only:
-        from tavern.conversation.compaction import canonical
-        from tavern.scripting.native_response import portable
-
-        complete = [canonical(portable(message)) for message in result["messages"]]
-        result.update(
-            _replay_header=complete[:fixed_count],
-            _replay_body=complete[fixed_count:],
-            _replay_starts=replay_starts,
-            _replay_complete=completed_offset,
-        )
+        result.update(_replay_starts=replay_starts, _replay_complete=completed_offset)
     if compact:
         from tavern.conversation.compaction import project_compact
 
-        return project_compact(
-            result, state, settings, tools, fixed_count, keep_visible=warning_position, stats_only=stats_only
-        )
+        return project_compact(result, state, settings, tools, fixed_count, stats_only=stats_only)
+    if replay_all and not stats_only:
+        from tavern.conversation.compaction import canonical
+
+        complete = [canonical(message) for message in result["messages"]]
+        result.update(_replay_header=complete[:fixed_count], _replay_body=complete[fixed_count:])
     return result if replay_all else prepare_context(result, session, history, snapshot, settings)

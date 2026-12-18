@@ -530,28 +530,28 @@ View an authorized reference or a completed story image with your current model.
 {"ok":true,"data":{"ref":"I1","name":"人物参考","message":"原图将在本批工具结果后提供"}}
 ```
 
-## `submit_story`
+## `begin_story`
 
 ```text
-This tool is the ONLY way to submit this turn's story text. Append only new prose to the draft. At most 3 successful submissions per turn. Stop adding segments when the story is complete. Segments share one H reference and are joined by blank lines. Other tools may run before, between or after segments. Ordinary assistant text is commentary. Before ending, check required variable updates and any notes you wrote against the full story. The draft commits with the turn.
+Start one new story segment. Call alone with {}. After success, write only the new story text in the next response, with no tool calls. Wait for the receipt before using more tools. Usually write the whole reply in one segment. At most 3 accepted segments per turn. Never repeat or change accepted prose. Other tools may run before, between or after segments.
 ```
 
 请求：
 
 ```json
-{"content":"她在港口的灯塔下等你。"}
+{}
 ```
 
 成功返回：
 
 ```json
-{"ok":true,"data":{"saved_to_draft":true,"ref":"H3","message":"已接收第 1/3 段。可按需追加。正文和本轮必做事项完成后结束回复。"}}
+{"ok":true,"data":{"segment":1,"message":"已开写第 1 段。下一次回复只写本段新增正文，不调用工具。接收后可继续使用工具。"}}
 ```
 
 ## `present_ui`
 
 ```text
-Show an interactive map or diagram when useful. Call present_ui and submit_story in reading order, even in one batch. Up to 3 successful specs per turn. Graphics are frozen. To revise one, send a complete spec in a later turn. Exclude HTML, SVG, scripts and URLs.
+Show an interactive map or diagram when useful. Place graphics before, between or after story segments in reading order. Always call begin_story separately. Up to 3 successful specs per turn. Graphics are frozen. To revise one, send a complete spec in a later turn. Exclude HTML, SVG, scripts and URLs.
 {"root":"map","elements":{"map":{"type":"Scene","props":{"title":"Map","height":300,"selection":{"$state":"/selection"},"items":[{"kind":"label","x":50,"y":50,"text":"Gate","anchor":"middle"}]},"children":[]}},"state":{"selection":"","detail":""}}
 Build one tree of 1-40 elements with 1-3 Scenes. Keys match [A-Za-z][A-Za-z0-9_-]{0,30}. All elements need type, props and children. Only Stack may list child keys. state has exactly selection (max 40 chars) and detail (max 4000).
 Stack takes direction vertical|horizontal. Text takes text (string or {$state:'/detail'}). Button takes label (1-60 chars).

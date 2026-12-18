@@ -412,7 +412,7 @@ async def test_consultation_inherits_committed_prefix_then_rebases_on_new_story(
         body = transport._body(adapted, preview["tools"], False, None, {}, {})
         main_input = response_input(story_model.requests[0]["messages"])
         assert body["input"][: len(main_input)] == main_input
-        assert "submit_story" in {f["name"] for f in body["tools"]}
+        assert "begin_story" in {f["name"] for f in body["tools"]}
         additions = next(i for i in body["input"] if i.get("type") == "additional_tools")
         assert "offer_inputs" in {f["name"] for f in additions["tools"]}
         assert (await ask(advisor, sid, ToolLLM([]), "第一次旁问"))["status"] == "completed"
@@ -475,7 +475,7 @@ async def test_advisor_sends_authorized_tools_at_supported_anthropic_boundary(tm
     offered = {f["name"] for f in body["tools"]}
     if native_inline:
         assert headers["anthropic-beta"] == "inline-tools-2026-09-15"
-        assert "submit_story" in offered and "offer_inputs" not in offered
+        assert "begin_story" in offered and "offer_inputs" not in offered
         assert body["messages"][-2]["role"] == "user"
         assert "此时的剧情依据" in dump(body["messages"][-2])
         boundary = body["messages"][-1]
@@ -483,12 +483,12 @@ async def test_advisor_sends_authorized_tools_at_supported_anthropic_boundary(tm
         assert "offer_inputs" in {
             b["tool"]["definition"]["name"] for b in boundary["content"] if b["type"] == "tool_addition"
         }
-        assert "submit_story" in {
+        assert "begin_story" in {
             b["tool"]["name"] for b in boundary["content"] if b["type"] == "tool_removal"
         }
     else:
         assert "anthropic-beta" not in headers
-        assert "offer_inputs" in offered and "submit_story" not in offered
+        assert "offer_inputs" in offered and "begin_story" not in offered
         assert "参谋 agent" in dump(body["system"])
         assert all(m["role"] in {"user", "assistant"} for m in body["messages"])
 

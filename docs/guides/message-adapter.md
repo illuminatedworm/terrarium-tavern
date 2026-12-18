@@ -23,7 +23,8 @@
 
 ## 角色和标签
 
-- “发送角色”可选 `system`、`developer`、`user`、`assistant`。可配置的资料类消息在 Google GenAI 默认用 `user`，在 Chat Completions、Responses 和 Anthropic Messages 默认用 `system`。
+- “发送角色”可选 `system`、`developer`、`user`、`assistant`。可调资料在 Google GenAI 默认用 `user`，其他协议通常用 `system`。制卡 agent 的草稿概览、确认资料、交接笔记、引用用户角色、引用本地文件和待保存用户角色默认用 `user`。
+- Anthropic Messages 的剧情消息中，“本轮正文草稿”“回合完成标记”和“回复纠正要求”默认用带标签的 `user`。这些消息可能紧跟助手正文或位于下一次用户输入之前，[Anthropic 不允许在这些位置插入有内容的系统消息](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#limitations)。已有自定义映射优先。如果收尾或续接时遇到相关角色错误，可在当前故事的消息适配中将对应行恢复为“默认”。
 - “标签包裹”只控制程序为该类型添加的外层标签。正文原有标签和工具结果格式不变。没有对应标签的类型无法勾选。
 - 点某行的“默认”会同时恢复该类型在当前协议下的角色和标签。**手动切换接口协议会重置切入协议的可调角色，包括兼容类型。** 标签选项和其他协议保持不变。对话适配页打开时显示本对话所选提供商的实际协议。这里的协议选择器只用于编辑映射，不会更换模型连接。
 - “显示固定类型”可查看主系统规则、工具协议、实际用户输入、模型回复和工具结果等固定项。[场外发言](story-history.md#场外发言)随原用户消息发送，固定用 `<ooc>` 包裹。
@@ -43,7 +44,7 @@ Google GenAI 只把开头连续的 `system` 消息放入 `systemInstruction`，�
 
 以下两类都是给模型的说明，不触发卡片的 `MESSAGE_RECEIVED` 事件。
 
-- **本轮正文草稿**（`roleplay_draft`）在正文接收后的工具续答和失败续接中说明正文的 H 编号与已接收段数。每轮最多追加三段。换窗或重建后，若原响应已无法覆盖全部段落，会补入完整累计正文。整轮提交后不再回放这份草稿。
+- **本轮正文草稿**（`roleplay_draft`）在接收正文后给出 H 编号、已接收段数和当前阶段。原有开写回执仍在时，不重复提醒。换窗后按需补入待写段号和完整累计正文。整轮提交后，分段和正文未变时保留简短接收回执，补入的草稿全文和待写指令退出。
 - **回合完成标记**（`turn_commit`）在已完成的交流末尾标明正文位置，例如“以上回合已完成，正文为 H8。”它也可作为缓存断点。正文由原响应或历史回复提供，标记不重复正文。开启标签包裹时使用 `<tavern_turn_completed>`，Anthropic Messages 和 Google GenAI 默认开启，Chat Completions 和 Responses 默认关闭。
 
 ## Kemini 实验模式

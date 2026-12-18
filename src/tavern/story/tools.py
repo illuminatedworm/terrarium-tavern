@@ -8,6 +8,7 @@ import jsonpatch
 import jsonpointer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from tavern.core.channels import provider_channel
 from tavern.core.history_refs import SOURCE_REFERENCE_LIMIT, message_at, message_ref, parse_span_ref
 from tavern.core.model_view import state_for_model
 from tavern.core.models import Settings
@@ -32,8 +33,7 @@ from tavern.story.content import CharacterRead, ContentEditor, ContentRevision, 
 from tavern.story.delivery import (
     ENCODED_STORY_DESCRIPTIONS,
     StoryFormat,
-    decode_partial_unicode_story,
-    decode_unicode_story,
+    decode_story_text,
 )
 from tavern.story.handoff import (
     HandoffError,
@@ -55,7 +55,7 @@ class Arguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class Story(Arguments):
+class LegacyStory(Arguments):
     content: str = Field(
         min_length=1,
         description="New story segment to append, without repeating prior segments or process commentary. "
@@ -402,28 +402,14 @@ SPECS = {
 
 SPECS.update(MAIN_SPECS)
 SPECS.update(MEDIA_SPECS)
-STORY_DELIVERY_DESCRIPTION = "This tool is the ONLY way to submit this turn's story text. "
-SPECS["submit_story"] = (
-    Story,
-    f"{STORY_DELIVERY_DESCRIPTION}Append only new prose to the draft. "
-    f"At most {MAX_SEGMENTS} successful submissions per turn. Stop adding segments when the story is complete. "
-    "Segments share one H reference and are joined by blank lines. Other tools may run before, between or after "
-    "segments. Ordinary assistant text is commentary. Before ending, check required variable updates and any notes "
-    "you wrote against the full story. The draft commits with the turn.",
+SPECS["begin_story"] = (
+    Arguments,
+    "Start one new story segment. Call alone with {}. After success, write only the new story text in the "
+    "next response, with no tool calls. Wait for the receipt before using more tools. Usually write the "
+    f"whole reply in one segment. At most {MAX_SEGMENTS} accepted segments per turn. "
+    "Never repeat or change accepted prose. Other tools may run before, between or after segments.",
 )
 SPECS["present_ui"] = (PresentUI, VISUAL_DESCRIPTION)
-
-PARTIAL_UNICODE_TOOL_DESCRIPTION = (
-    f"{STORY_DELIVERY_DESCRIPTION}Append new story prose. "
-    "Encode every erotic or sexually explicit description and every graphic description "
-    "of violence or bodily harm in ⟦…⟧. Keep ordinary prose in plaintext. "
-    f"At most {MAX_SEGMENTS} successful submissions per turn. Leave accepted prose as written. "
-    "Use ordinary assistant text only for commentary."
-)
-KEMINI_STORY_FORMAT = " Put the requested Interleaving output for each new segment, including any auxiliary sections, inside content."
-KEMINI_FULL_UNICODE_STORY_FORMAT = (
-    " Encode the complete Interleaving output, including all required tags and auxiliary text."
-)
 
 
 def new_story_format(session: dict, settings: Settings | None) -> StoryFormat:
@@ -454,7 +440,7 @@ def tool_definitions(
             names.add("write_plot")
         else:
             names.discard("write_plot")
-    names.add("submit_story")
+    names.add("begin_story")
     names.add("read_lore_full")
     kemini = settings is not None and settings.kemini.enabled
     if story_format is None:
@@ -480,9 +466,13 @@ def tool_definitions(
         if settings.local_models.reranker_enabled:
             mechanism += " Reranking orders and filters candidates by relevance."
         limits["recall_lore"] = mechanism
+    if story_format != "plain":
+        limits["begin_story"] = " " + ENCODED_STORY_DESCRIPTIONS[story_format]
     if kemini:
-        limits["submit_story"] = (
-            KEMINI_FULL_UNICODE_STORY_FORMAT if story_format == "unicode_full" else KEMINI_STORY_FORMAT
+        limits["begin_story"] = limits.get("begin_story", "") + (
+            " Encode the complete Interleaving output, including tags and auxiliary sections."
+            if story_format == "unicode_full"
+            else " Include the requested Interleaving tags and auxiliary sections in the writing response."
         )
     result = []
     for name, (model, description) in SPECS.items():
@@ -497,20 +487,12 @@ def tool_definitions(
                 maxItems=limit,
                 description=f"Optional authorized I references, at most {limit}; default none.",
             )
-        if name == "submit_story" and story_format != "plain":
-            parameters["properties"]["content"]["description"] = ENCODED_STORY_DESCRIPTIONS[story_format]
-            if story_format == "unicode_partial":
-                description = PARTIAL_UNICODE_TOOL_DESCRIPTION
-        result.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": description + limits.get(name, ""),
-                    "parameters": parameters,
-                },
-            }
-        )
+        function = {"name": name, "description": description + limits.get(name, ""), "parameters": parameters}
+        if name == "begin_story" and settings is not None and provider_channel(settings) == "chatgpt":
+            # An empty object is fully specified. Other tools allow omitted optional fields.
+            parameters["required"] = []
+            function["strict"] = True
+        result.append({"type": "function", "function": function})
     return result
 
 
@@ -560,29 +542,18 @@ class AgentTools:
             results.append(item)
         return {"matches": results, **({"notice": "使用 read 工具读取完整原文。"} if results else {})}
 
-    async def execute(self, name, arguments: str | Story):
+    async def execute(self, name, arguments: str):
         data = await self._execute(name, arguments)
         return success(self.owner.model_view.expose(data, authored=name == "calculate"))
 
-    def decode_story_arguments(self, arguments: str) -> Story:
+    async def resume_submission(self, arguments: str) -> tuple[dict, str]:
+        """Only an unfinished response saved under the previous contract can use this path."""
         try:
-            args = Story.model_validate_json(arguments)
+            args = LegacyStory.model_validate_json(arguments)
         except ValidationError as error:
-            raise ToolArgumentError("submit_story", Story, error) from None
-        full = self.owner.story_format == "unicode_full"
-        decode = decode_unicode_story if full else decode_partial_unicode_story
-        try:
-            text = decode(args.content)
-            if not text.strip():
-                raise ValueError("码点解码后的正文不能为空白。")
-        except ValueError as error:
-            action = (
-                "请按 submit_story 的码点格式重新交付该段。"
-                if full
-                else "请保留普通明文，只将需编码的片段写入 ⟦…⟧。码点用大写十六进制，以单空格分隔。请重新提交该段。"
-            )
-            raise ToolError("INVALID_ARGUMENTS", str(error), next_action=action) from None
-        return args.model_copy(update={"content": text})
+            raise ToolArgumentError("submit_story", LegacyStory, error) from None
+        text = decode_story_text(args.content, self.owner.story_format)
+        return await self.owner.receive_story(text), text
 
     async def _execute(self, name, arguments):
         owner = self.owner
@@ -596,16 +567,13 @@ class AgentTools:
                 raise ToolError("PERMISSION_DENIED", "本轮未要求更新 MVU 变量，不允许调用 patch_state")
         if name == "revise_content" and not owner.request.allow_content_edit:
             raise ToolError("PERMISSION_DENIED", "本轮未授权修改设定，不允许调用 revise_content")
-        if isinstance(arguments, Story):
-            args = arguments
-        else:
-            model = SPECS[name][0]
-            if self.replay_speech_voice and name == "generate_speech":
-                model = LegacySpeechArguments
-            try:
-                args = model.model_validate_json(arguments)
-            except ValidationError as error:
-                raise ToolArgumentError(name, model, error) from None
+        model = SPECS[name][0]
+        if self.replay_speech_voice and name == "generate_speech":
+            model = LegacySpeechArguments
+        try:
+            args = model.model_validate_json(arguments)
+        except ValidationError as error:
+            raise ToolArgumentError(name, model, error) from None
         if name == "calculate":
             # Activity displays the model's player-facing commentary directly from the call arguments.
             try:
@@ -626,15 +594,16 @@ class AgentTools:
                 "saved_to_draft": True,
                 "message": "图形已接收，随本轮正文统一提交；界面操作仅改变本地显示或填写输入框。",
             }
-        if name == "submit_story":
-            await owner.receive_story(args.content)
-            count = len(owner.story["breaks"]) + 1
+        if name == "begin_story":
+            count = len(owner.story["breaks"]) + 1 if owner.story is not None else 0
+            if count >= MAX_SEGMENTS:
+                raise ToolError("STORY_LIMIT_REACHED", f"本轮已接收 {MAX_SEGMENTS} 段正文，不能再追加。")
+            # Even a native stop with a call must leave the next response pending.
+            owner.awaiting_story = True
+            owner.model_completed = False
             return {
-                "saved_to_draft": True,
-                "ref": message_ref(len(owner.source_history)),
-                "message": f"已接收第 {count}/{MAX_SEGMENTS} 段。可按需追加。正文和本轮必做事项完成后结束回复。"
-                if count < MAX_SEGMENTS
-                else f"已接收第 {MAX_SEGMENTS}/{MAX_SEGMENTS} 段。完成本轮必做事项后结束回复。",
+                "segment": count + 1,
+                "message": f"已开写第 {count + 1} 段。下一次回复只写本段新增正文，不调用工具。接收后可继续使用工具。",
             }
         if name in MAIN_SPECS:
             if owner.novel is None:

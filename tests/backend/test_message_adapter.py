@@ -102,10 +102,26 @@ def test_configurable_message_defaults_follow_protocol_across_lanes(api):
     expected = "user" if api == "gemini" else "system"
 
     for lane in ("story", "card_author", "advisor"):
+        user_defaults = set()
+        if api == "anthropic" and lane == "story":
+            user_defaults = {"roleplay_draft", "turn_commit", "reply_correction"}
+        elif lane == "card_author":
+            user_defaults = {
+                "editor_overview",
+                "editor_briefs",
+                "editor_handoff",
+                "editor_persona_attachments",
+                "editor_persona_changes",
+                "editor_files",
+            }
         settings = Settings(api_mode=api)
         settings._adapter_lane = lane
         directory = catalog(lane)
-        configurable = {item["id"] for item in directory if item["configurable"]}
+        configurable = {
+            item["id"]: "user" if item["id"] in user_defaults else expected
+            for item in directory
+            if item["configurable"]
+        }
         types = [item["id"] for item in directory if item["id"] not in ("user", "assistant", "tool")]
         updated_type = next(item["id"] for item in directory if item["configurable"])
         rows = runtime_messages(
@@ -123,14 +139,22 @@ def test_configurable_message_defaults_follow_protocol_across_lanes(api):
             lane,
         )
         projected, _, _ = adapt_messages(rows, settings)
-        assert all(row["role"] == expected for row in projected if row["message_type"] in configurable)
+        assert all(
+            row["role"] == configurable[row["message_type"]]
+            for row in projected
+            if row["message_type"] in configurable
+        )
         assert next(row for row in projected if row["message_type"] == "root_system")["role"] == "system"
         assert [row["role"] for row in projected if row["message_type"] in ("user", "assistant", "tool")] == [
             "user",
             "assistant",
             "tool",
         ]
-        assert all(item["defaults"][api]["role"] == expected for item in directory if item["configurable"])
+        assert all(
+            item["defaults"][api]["role"] == configurable[item["id"]]
+            for item in directory
+            if item["configurable"]
+        )
         if lane == "story":
             legacy = runtime_messages(
                 [
@@ -200,9 +224,7 @@ def test_story_existing_owner_and_new_owner_inherit_protocol_defaults(tmp_path, 
     for adapter in configs:
         for item in catalog("story"):
             if item["configurable"]:
-                assert rule_for(item["id"], adapter, api, "story")["role"] == (
-                    "user" if api == "gemini" else "system"
-                )
+                assert rule_for(item["id"], adapter, api, "story") == item["defaults"][api]
 
 
 @pytest.mark.parametrize("api", ["chat_completions", "responses", "anthropic", "gemini"])
@@ -499,7 +521,7 @@ async def test_story_tool_continuation_refreshes_adapter_and_commits_without_rev
                 ],
             }
         else:
-            message = story_reply("chat_completions", "Narrative")["choices"][0]["message"]
+            message = story_reply("chat_completions", len(requests) - 2, "Narrative")["choices"][0]["message"]
         return httpx.Response(
             200,
             json={

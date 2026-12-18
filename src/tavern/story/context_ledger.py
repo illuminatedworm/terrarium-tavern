@@ -9,15 +9,16 @@ from tavern.scripting.request_context import response_origin
 from tavern.story.handoff import render_written_current
 from tavern.story.protocol import saved
 
-# v12 replaces delivery tools with ordinary prose and native completion.
-VERSION = 12
+# v13 separates opening a segment from receiving its text. A fresh baseline
+# marks the point where opaque responses already saw the projected history.
+STORY_TEXT_VERSION = 13
+VERSION = STORY_TEXT_VERSION
 CLEAR_TEXT = {
     "post": "<card_post_history_instructions>\n此前的角色后置要求已撤销。\n</card_post_history_instructions>",
     "turn_instruction": "此前的额外回合要求已撤销；遵守当前工具权限。",
     "regenerate_instruction": "此前的重生成要求已撤销。",
     "regenerate_reference": "此前的待重写回复参考已失效；不再作为本轮重写依据，也不作为已发生剧情或当前状态。",
     "turn_variable_instruction": "本轮未要求额外更新 MVU 变量。",
-    "roleplay_draft": "本轮尚未输出正文。",
     "context_budget": "此前的窗口压力提醒已解除。",
 }
 
@@ -109,7 +110,13 @@ class ContextLedger:
         if frame:
             if frame.get("epoch") != self.epoch:
                 return None
-            self.seen[message["source"]] = copy.deepcopy(frame["value"])
+            value = copy.deepcopy(frame["value"])
+            if message["source"] == "roleplay_draft" and isinstance(value, dict):
+                # Once the cumulative draft has been replayed, it covers the
+                # same segments as the original replies. Normalize only the
+                # effective value so the saved frame still proves that coverage.
+                value["in_response"] = True
+            self.seen[message["source"]] = value
             return copy.deepcopy(message)
         item = self.native_message(message)
         self.observe_tools(item)

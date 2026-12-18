@@ -6,11 +6,13 @@ import json
 import sys
 import time
 from itertools import islice
+from typing import Never
 
 import jsonpatch
 import jsonpointer
 
 from tavern.character.cards import card_view, lore_entries, lore_title
+from tavern.chatgpt import API_ROOT
 from tavern.conversation.cache_breakpoint import model_messages
 from tavern.conversation.context import macros, wrap_lorebook
 from tavern.conversation.regeneration import reply_for_regeneration
@@ -36,14 +38,12 @@ from tavern.story.content_history import CONTENT_TOOLS_VERSION, content_history,
 from tavern.story.context import compile_window, load_trace
 from tavern.story.delivery import (
     LEGACY_TURN_TOOLS,
-    PLAIN_STORY_MIN_CHARACTERS,
-    PLAIN_STORY_WARNING,
+    RETIRED_DELIVERIES,
     StoryFormat,
     committed_story,
-    is_plain_story_warning,
+    decode_story_text,
     plain_story_parts,
     project_rejected_kemini_notes,
-    story_history,
 )
 from tavern.story.lore import LoreReplay, inject_lore, lore_match, retain_lore
 from tavern.story.lore_records import freeze_admissions, publish_input_ready
@@ -130,6 +130,10 @@ class StoryAgent:
                 }
             )
         self.model_completed = (progress or {}).get("model_completed", False)
+        self.awaiting_story = (progress or {}).get("awaiting_story", False)
+        self.replay_submission = bool(
+            progress and progress.get("replay_submission", progress["version"] < 14)
+        )
         self.resume_reason = (progress or {}).get("resume_reason", "")
         self.legacy_protocol = (progress or {}).get("legacy_protocol", False)
         self.preview = TurnPreview(store, tid)
@@ -146,14 +150,18 @@ class StoryAgent:
         )
         if progress:
             self.continuation, retired = content_history(progress["continuation"])
-            _, retired_story = story_history(self.continuation)
             cleaned = self.settings.kemini.enabled and project_rejected_kemini_notes(
                 self.continuation, self.settings.kemini, resume_reason=self.resume_reason
             )
-            if retired or retired_story or cleaned:
+            # A v13 or earlier route can refer to old calls on the committed
+            # branch even when the interrupted request only retrieved lore.
+            if self.replay_submission or retired or cleaned:
                 self.request_context.routing.clear()
             self.new_trace = copy.deepcopy(progress["new_trace"])
-            self.restore_draft_warning()
+            if self.replay_submission and "submit_story" in self.resume_reason:
+                self.resume_reason = (
+                    "请单独调用 begin_story 后交付正文。" if self.story is None else "请继续完成剩余工作。"
+                )
             self.retrieval_query = progress["retrieval_query"]
             self.must_rollover = progress["must_rollover"]
             if progress.get("provider_origin") and progress["provider_origin"] != response_origin(settings):
@@ -186,6 +194,8 @@ class StoryAgent:
                 "story": self.story,
                 "story_format": self.story_format,
                 "model_completed": self.model_completed,
+                "awaiting_story": self.awaiting_story,
+                "replay_submission": self.replay_submission,
                 "resume_reason": self.resume_reason,
                 "legacy_protocol": self.legacy_protocol,
                 # Each recovered result is checkpointed before the next unpaired call.
@@ -198,7 +208,7 @@ class StoryAgent:
             },
         )
 
-    async def stop_for_user(self, code, reason):
+    async def stop_for_user(self, code: str, reason: str) -> Never:
         """A terminal response never becomes an automatic paid correction loop."""
         self.model_completed = False
         self.resume_reason = reason
@@ -208,8 +218,10 @@ class StoryAgent:
 
     async def finished_text(self, *, batch_failed=False):
         missing = []
-        if self.story is None:
-            missing.append("模型已结束，但本轮尚未提交非空白正文；请调用 submit_story")
+        if self.awaiting_story:
+            missing.append("已经开写，仍需交付这一段正文")
+        elif self.story is None:
+            missing.append("模型已结束，但本轮尚未交付正文。请先单独调用 begin_story")
         if self.must_rollover:
             missing.append("当前上下文须先完成 new_context 换窗")
         if self.request.update_variables and not self.patch_state_done:
@@ -218,14 +230,6 @@ class StoryAgent:
             missing.append("剧情规划已开启，但尚未建立初始大纲")
         if batch_failed:
             missing.append("本次结束响应包含失败的工具调用")
-            if self.story_format != "plain":
-                # Terminal batches wait for an explicit continuation. Preserve
-                # the usable correction after the failed exchange is retired.
-                for frame in reversed(self.continuation):
-                    if frame["role"] == "assistant":
-                        break
-                    if frame.get("_unicode_story_rejected"):
-                        missing.append(json.loads(frame["content"])["error"]["message"])
         if missing:
             await self.stop_for_user("TURN_NOT_READY", "；".join(missing))
         return self.story["content"]
@@ -239,8 +243,8 @@ class StoryAgent:
             text, auxiliary, error = split_auxiliary(text, self.settings.kemini)
             if error:
                 raise ToolError("INVALID_ARGUMENTS", str(error)) from error
-            if self.settings.kemini.enabled and not text.strip():
-                raise ToolError("INVALID_ARGUMENTS", "实验输出未包含故事正文")
+        if not text.strip():
+            raise ToolError("INVALID_ARGUMENTS", "没有收到非空白正文")
         breaks = []
         if self.story is not None:
             breaks = [*self.story["breaks"], text_length(self.story["content"])]
@@ -259,20 +263,46 @@ class StoryAgent:
         self.preview.replace(text, breaks=breaks)
         if auxiliary:
             self.event("kemini_auxiliary", {"items": all_auxiliary})
-        return {"input_id": self.user_message["id"], "content_hash": fingerprint(text)}
+        return {
+            "input_id": self.user_message["id"],
+            "content_hash": fingerprint(text),
+            "segment": len(breaks) + 1,
+        }
 
-    async def plain_story_response(self, assistant: dict) -> tuple[dict, str, ValueError | None]:
+    async def receive_writing(self, assistant: dict) -> tuple[dict, str]:
         commentary, candidate = plain_story_parts(assistant)
         kemini = self.settings.kemini
         note, _, _ = split_auxiliary(commentary, kemini)
-        prose, auxiliary, error = split_auxiliary(candidate, kemini)
-        if error or sum(not char.isspace() for char in prose) < PLAIN_STORY_MIN_CHARACTERS:
-            # Keep ordinary notes and discard any opaque state that could replay removed auxiliary text.
-            if (note, prose) != (commentary, candidate):
-                assistant = committed_story(assistant, note + prose)
-            return assistant, "", error
-        receipt = await self.receive_story(prose, auxiliary=auxiliary)
-        return {**committed_story(assistant, prose), "_story_received": receipt}, note, None
+        try:
+            decoded = decode_story_text(candidate, self.story_format)
+            prose, auxiliary, error = split_auxiliary(decoded, kemini)
+            if error:
+                raise ToolError("INVALID_ARGUMENTS", str(error)) from error
+            receipt = await self.receive_story(prose, auxiliary=auxiliary)
+        except ToolError as error:
+            # Only the diagnostic event may contain a rejected response. Neither
+            # continuation nor the executable trace should replay it on resume.
+            self.request_context.routing.clear()
+            await self.stop_for_user("TURN_NOT_READY", f"本段未接收。{error}。继续时请直接重写本段正文")
+        self.awaiting_story = False
+        return {**committed_story(assistant, prose), "_story_received": receipt}, note
+
+    def tool_choice(self) -> str | dict:
+        if self.must_rollover:
+            return {"type": "function", "function": {"name": "new_context"}}
+        settings = self.settings
+        # Keep the full catalog in both phases. Only this exact cloud route was
+        # verified to reuse the prefix across auto -> none -> auto.
+        if (
+            self.awaiting_story
+            and settings.auth_mode == "openai_api_key"
+            and settings.api_mode == "responses"
+            and settings.base_url.rstrip("/") == API_ROOT
+            and settings.model == "gpt-6.3-astra"
+            and settings.cache.mode == "cloud"
+        ):
+            return "none"
+        return "auto"
 
     def restore_preview(self):
         self.preview.replace(
@@ -459,6 +489,7 @@ class StoryAgent:
             allow_content_edit=self.request.allow_content_edit,
             regenerate_reply=self.regenerate_reply,
             story=self.story,
+            awaiting_story=self.awaiting_story,
             model_view=self.model_view,
         )
         self.must_rollover = result["rollover_required"]
@@ -483,15 +514,6 @@ class StoryAgent:
         message = {**message, "_context_epoch": self.context_epoch}
         self.continuation.append(copy.deepcopy(message))
         self.new_trace.append({"window_id": window_id, "message": copy.deepcopy(message)})
-
-    def restore_draft_warning(self):
-        if self.story is None or any(is_plain_story_warning(m) for m in self.continuation):
-            return
-        # A local rollover retires the continuation. The draft trace survives it and a process restart.
-        for record in self.new_trace:
-            if is_plain_story_warning(record["message"]):
-                self.continuation.insert(0, copy.deepcopy(record["message"]))
-                break
 
     def append_assistant(self, assistant: dict, window_id: str) -> int:
         seq = len(self.new_trace) + 1
@@ -696,48 +718,34 @@ class StoryAgent:
                 for item in reports:
                     self.event("story_runtime", item)
                 started = time.perf_counter()
-                tool_options = (
-                    {
-                        "tools": self.definitions,
-                        "tool_choice": {"type": "function", "function": {"name": "new_context"}}
-                        if self.must_rollover
-                        else "auto",
-                        "parallel_tool_calls": self.settings.story_config.parallel_tool_calls
-                        and not self.must_rollover,
-                    }
-                    if self.definitions
-                    else {}
-                )
+                writing = self.awaiting_story and not self.must_rollover
+                preview = writing and self.story_format == "plain"
+                tool_options = {
+                    "tools": self.definitions,
+                    "tool_choice": self.tool_choice(),
+                    "parallel_tool_calls": self.settings.story_config.parallel_tool_calls
+                    and not self.must_rollover,
+                }
                 self.restore_preview()
-                self.preview.begin_segment()
-                plain_story = self.story_format == "plain"
+                if preview:
+                    self.preview.begin_segment()
                 try:
                     messages = provider_messages(provider, model_messages(compiled), self.settings)
                     # Compaction can send requests too; only this narrative/tool
                     # continuation acknowledges forwarding the newly received reports.
                     dispatching_reports = reports.copy()
                     complete = getattr(provider, "chat_complete_with_preview", None)
-                    remaining = MAX_SEGMENTS - (len(self.story["breaks"]) + 1 if self.story else 0)
-
-                    def preview_story(chunk):
-                        self.preview.append_segment(
-                            chunk, breaks=getattr(provider, "story_preview_breaks", ())
-                        )
-
                     if complete:
                         response = await complete(
                             messages,
-                            preview_story if remaining and plain_story else None,
+                            self.preview.append_segment if preview else None,
                             on_usage=record_usage,
-                            _submit_story=plain_story,
-                            _story_segments_remaining=remaining,
+                            _story_text=writing,
                             extra_body=tool_options,
                         )
                     else:
                         response = await provider.chat_complete(
-                            messages,
-                            extra_body=tool_options,
-                            _submit_story=plain_story,
+                            messages, extra_body=tool_options, _story_text=writing
                         )
                 except Exception as error:
                     record = getattr(provider, "last_response_record", {})
@@ -771,6 +779,22 @@ class StoryAgent:
                         "PROVIDER_INCOMPLETE",
                         completion_message("剧情回复未完整结束，本回合未提交", completion),
                     )
+                if writing and calls:
+                    # A late call is still a call, even after a native stop. Reject
+                    # before saving a batch so recovery cannot later execute it.
+                    self.request_context.routing.clear()
+                    await self.stop_for_user(
+                        "TURN_NOT_READY",
+                        "写正文时夹带工具调用。本段未接收，工具均未执行，继续时请直接重写本段",
+                    )
+                if any(c.name in RETIRED_DELIVERIES for c in calls):
+                    # Historical projections remove these calls and their results.
+                    # Retrying an identical request without feedback would only spend the budget.
+                    self.request_context.routing.clear()
+                    await self.stop_for_user(
+                        "TOOL_PROTOCOL_INVALID",
+                        "当前未提供这种交付工具。本批未执行，写正文前请单独调用 begin_story",
+                    )
                 if any(not c.id for c in calls) or len({c.id for c in calls}) != len(calls):
                     raise TurnError("TOOL_PROTOCOL_INVALID", "模型返回了无效的工具调用序列")
                 if len(calls) > MAX_BATCH_CALLS:
@@ -793,29 +817,21 @@ class StoryAgent:
                         ) from None
                 assistant = self.response_message(response, provider, calls)
                 text = response.content or ""
-                self.model_completed = completion.action == "end"
-                commentary, fallback_error = "", None
-                if (
-                    self.model_completed
-                    and plain_story
-                    and not calls
-                    and self.story is None
-                    and not self.must_rollover
-                    and (self.settings.kemini.enabled or len(text) >= PLAIN_STORY_MIN_CHARACTERS)
-                ):
-                    assistant, commentary, fallback_error = await self.plain_story_response(assistant)
-                    if assistant["content"] != text:
-                        self.request_context.routing.clear()
-                encoded_delivery = not plain_story and any(c.name == "submit_story" for c in calls)
-                if (
-                    self.settings.context_strategy == "openai_compact"
-                    and not encoded_delivery
-                    and assistant["content"] == text
-                ):
+                # Writing and forced maintenance can end their own native response
+                # without ending the turn. A pause keeps the open segment pending.
+                self.model_completed = completion.action == "end" and not self.awaiting_story
+                commentary = ""
+                if writing and completion.action == "end":
+                    assistant, commentary = await self.receive_writing(assistant)
+                elif self.settings.kemini.enabled and not calls:
+                    visible, _, _ = split_auxiliary(text, self.settings.kemini)
+                    assistant = committed_story(assistant, visible)
+                if assistant["content"] != text or (writing and self.story_format != "plain"):
+                    self.request_context.routing.clear()
+                elif self.settings.context_strategy == "openai_compact":
                     from tavern.story.compaction import capture_checkpoint
 
-                    # The checkpoint covers the provider response. The tool
-                    # batch below still validates and records any story delivery.
+                    # The checkpoint covers the unmodified response, before any tool results.
                     if capture_checkpoint(self.state, compiled, self.settings, provider, assistant):
                         self.event(
                             "context_compacted",
@@ -825,22 +841,11 @@ class StoryAgent:
                 if commentary:
                     self.append_assistant({"role": "assistant", "content": commentary}, window_id)
                 assistant_seq = self.append_assistant(assistant, window_id)
-                if assistant.get("_story_received"):
-                    self.append(
-                        {
-                            "role": "system",
-                            "content": PLAIN_STORY_WARNING,
-                            "message_type": "reply_correction",
-                        },
-                        window_id,
-                    )
-                # Save the response before executing a batch, then checkpoint each
-                # result. Interrupted batches resume only their unpaired calls.
-                if fallback_error is not None:
-                    await self.stop_for_user("TURN_NOT_READY", f"{fallback_error}；请调用 submit_story")
+                # The accepted text and the switch back to tools share a checkpoint.
+                # Unexecuted tool batches are persisted before the first side effect.
                 await self.save_progress()
                 batch_failed = await self.execute_tools(assistant, window_id, assistant_seq)
-                if self.model_completed:
+                if self.model_completed or (self.must_rollover and completion.action == "end"):
                     return await self.finished_text(batch_failed=batch_failed)
                 if self.story is None:
                     self.preview.replace("")
@@ -848,7 +853,7 @@ class StoryAgent:
         finally:
             failure = sys.exception()
             try:
-                if self.story is not None:
+                if self.story is not None or self.preview.text:
                     # Failed later segments must not obscure the accepted prefix.
                     self.restore_preview()
             except Exception as error:
@@ -892,6 +897,7 @@ class StoryAgent:
                 if self.model_completed and batch_failed:
                     await self.finished_text(batch_failed=True)
         self.legacy_protocol = False
+        self.replay_submission = False
         self.tools.replay_speech_voice = False
         if frame := self.media.image_frame():
             self.append(frame, self.state["window"]["id"])
@@ -918,17 +924,15 @@ class StoryAgent:
             call["function"]["name"] == "new_context" for call in business_calls
         )
         disabled_batch = len(business_calls) > 1 and not self.settings.story_config.parallel_tool_calls
-        rejected_batch = mixed_rollover or disabled_batch
+        mixed_story = len(business_calls) > 1 and any(
+            call["function"]["name"] == "begin_story" for call in business_calls
+        )
+        rejected_batch = mixed_rollover or mixed_story or disabled_batch
         batch_failed = False
         for index, call in enumerate(calls):
             if call["id"] in returned:
                 continue
             name, arguments = call["function"]["name"], call["function"]["arguments"]
-            encoded_story = self.story_format != "plain" and name == "submit_story"
-            if encoded_story:
-                # Following requests project this response to portable history.
-                # A saved routing token can still refer to the encoded parameters.
-                self.request_context.routing.clear()
             self.lore_result_metadata = {}
             activity = {
                 "activity_id": f"call-{assistant_seq}-{index}",
@@ -941,6 +945,8 @@ class StoryAgent:
             previous_document = self.document
             legacy_receipt = None
             try:
+                if mixed_story:
+                    raise ToolError("MIXED_STORY_CALLS", "begin_story 必须单独调用，本批次未执行任何工具")
                 if mixed_rollover:
                     raise ToolError("MIXED_CONTEXT_CALLS", "new_context 必须单独调用；当前批次未执行任何工具")
                 if self.must_rollover and (name != "new_context" or len(business_calls) != 1):
@@ -981,40 +987,27 @@ class StoryAgent:
                         )
                 elif call is legacy_transport:
                     result = success({"story_received": True, "ref": message_ref(len(self.source_history))})
+                elif self.replay_submission and name == "submit_story":
+                    receipt, decoded = await self.tools.resume_submission(arguments)
+                    result = success({"saved_to_draft": True, "ref": message_ref(len(self.source_history))})
+                    self.request_context.routing.clear()
+                    # The saved batch can be interrupted again after any result.
+                    # Keep its original arguments for audit, including encoded text.
+                    original = self.new_trace[assistant_seq - 1]["message"]
+                    current = next(m for m in reversed(self.continuation) if m.get("role") == "assistant")
+                    for record in (original, current):
+                        record["_story_received"] = receipt
+                        record["_story_call_id"] = call["id"]
+                        record.setdefault("_story_segments", {})[call["id"]] = receipt["segment"]
+                        if self.story_format != "plain":
+                            record.setdefault("_unicode_story_arguments", {})[call["id"]] = encoded(
+                                {"content": decoded}
+                            )
+                    if self.story_format != "plain":
+                        activity["decoded_arguments"] = encoded({"content": decoded})
                 else:
                     self.novel_operation = self.request_context.turn_id + ":" + call["id"]
-                    decoded = self.tools.decode_story_arguments(arguments) if encoded_story else None
-                    result = await self.tools.execute(name, decoded if decoded is not None else arguments)
-                    if name == "submit_story":
-                        # Attach the receipt to both saved copies of the calling response.
-                        # Its ordinary text remains commentary; only the argument is prose.
-                        receipt = {
-                            "input_id": self.user_message["id"],
-                            "content_hash": fingerprint(self.story["content"]),
-                        }
-                        records = [assistant, self.new_trace[assistant_seq - 1]["message"]]
-                        # Call IDs may be reused by later responses from a relay.
-                        records.append(
-                            next(
-                                m
-                                for m in reversed(self.continuation)
-                                if m.get("role") == "assistant"
-                                and any(c["id"] == call["id"] for c in m.get("tool_calls", []))
-                            )
-                        )
-                        for record in records:
-                            record["_story_received"] = receipt
-                            record["_story_call_id"] = call["id"]
-                            record.setdefault("_story_segments", {})[call["id"]] = (
-                                len(self.story["breaks"]) + 1
-                            )
-                        if decoded is not None:
-                            decoded_arguments = decoded.model_dump_json()
-                            activity = {**activity, "decoded_arguments": decoded_arguments}
-                            for record in records:
-                                record.setdefault("_unicode_story_arguments", {})[call["id"]] = (
-                                    decoded_arguments
-                                )
+                    result = await self.tools.execute(name, arguments)
             except TurnError:
                 raise
             except ToolError as error:
@@ -1054,8 +1047,6 @@ class StoryAgent:
                 message.update(self.lore_result_metadata)
             if tool_error:
                 message["_tool_error"] = True
-                if encoded_story:
-                    message["_unicode_story_rejected"] = True
             self.append(message, window_id)
             # A player may disconnect as soon as a roll appears in activity.
             # Persist its randomness before publishing it so resume cannot redraw.
@@ -1073,7 +1064,7 @@ class StoryAgent:
             )
             if self.rolled:
                 self.continuation = []
-                self.restore_draft_warning()
+                self.model_completed = False
                 self.rolled = False
                 self.must_rollover = False
                 self.retain()

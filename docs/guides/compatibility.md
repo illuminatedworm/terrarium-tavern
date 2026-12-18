@@ -64,7 +64,7 @@ MVU 管理 `stat_data`。展示可用普通文字、Markdown 或 HTML。若 `hp`
 
 消息中的宏读取该消息快照，独立侧栏面板读取最新快照。含已识别 MVU 读取脚本的界面移到右栏，其他文字、Markdown 和 HTML 留在原位。若整条消息都移入右栏且 MVU 页未打开，原位会显示入口。实际页面、消息回调和制卡 agent 的 `test_draft` 共用内容拆分规则。
 
-剧情模型通过变量工具提交补丁，通过 `submit_story` 交付 1–3 段正文，合成一条回复。非空变量补丁触发 MVU 事件。`MESSAGE_RECEIVED` 只在正文和变量草稿就绪、开始收尾时触发一次。正文交付、过程说明、网络结束和预览重放不触发该事件。异步回调完成后才提交。依赖旧触发时机的卡片，请把变量专用逻辑改挂 MVU 事件，按消息计次的逻辑继续使用 `MESSAGE_RECEIVED`。详见[正文交付](../design/story.md#正文交付submit_story)。
+剧情模型通过变量工具提交补丁，每次单独调用 `begin_story` 后再输出一段正文，每轮可交付 1–3 段，合成一条回复。非空变量补丁触发 MVU 事件。`MESSAGE_RECEIVED` 只在正文和变量草稿就绪、开始收尾时触发一次。正文交付、过程说明、网络结束和预览重放不触发该事件。异步回调完成后才提交。依赖旧触发时机的卡片，请把变量专用逻辑改挂 MVU 事件，按消息计次的逻辑继续使用 `MESSAGE_RECEIVED`。详见[正文交付](../design/story.md#正文交付begin_story)。
 
 接口参考有 [MVU 教程](https://github.com/MagicalAstrogy/MagVarUpdate/blob/master/doc/tutorial.md)、[酒馆助手变量 API](https://github.com/N0VI028/JS-Slash-Runner/blob/c0196caee03955aa39e00db1a2623b2591bd3c6f/src/function/variables.ts)和[变量宏](https://github.com/N0VI028/JS-Slash-Runner/blob/c0196caee03955aa39e00db1a2623b2591bd3c6f/src/function/macro_like.ts)。本项目独立适配这些接口，依赖父页 DOM、ST 内部模块、STscript、完整 `getContext()` 或未编译框架源码的卡片需另行改写。
 

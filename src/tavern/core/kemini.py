@@ -22,7 +22,7 @@ STORY_TRANSPORT_PROMPT = STORY_TRANSPORT_HEADING + (
     "\n\n"
     "- 根据回应本轮用户输入的需要，自行决定交付次数。"
     "只有本轮回应仍需补充正文时，才继续交付。写到可以把下一步交还给用户的自然停顿，就结束正文交付。"
-    f"每轮最多成功调用 {MAX_SEGMENTS} 次 `submit_story`，每次只在 `content` 中按下述格式追加新正文。"
+    f"每轮最多接收 {MAX_SEGMENTS} 段。每次先单独调用 `begin_story`，成功后在下一次回复中按下述格式直接写新增正文，不调用工具。"
     "`Interleaving` 的分段与调用次数无关。\n"
     f"- 正文已回应本轮输入并写到自然停顿、已接收 {MAX_SEGMENTS} 段、收到 `STORY_LIMIT_REACHED`，"
     "满足任一条件即停止交付。\n"
@@ -80,7 +80,7 @@ def control_text(config: KeminiConfig, *, story_limit_reached: bool = False) -> 
     if story_limit_reached:
         transport_prompt = transport_prompt.replace(
             STORY_TRANSPORT_HEADING,
-            f"{STORY_TRANSPORT_HEADING}\n\n本轮已成功调用 {MAX_SEGMENTS} 次，剩余 0 次。",
+            f"{STORY_TRANSPORT_HEADING}\n\n本轮已接收 {MAX_SEGMENTS} 段，剩余 0 段。",
             1,
         )
     # The ST script inserts transport instructions immediately before its

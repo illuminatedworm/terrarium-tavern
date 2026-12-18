@@ -95,10 +95,8 @@ async def test_optional_plot_initial_gate_success_observation_and_no_per_turn_wr
 
         session = enable(store, session)
         model = Model(
-            {
-                "content": "先交付正文，等待大纲完成",
-                "calls": [("write_plot", {"content": "近期港口交锋；远期依选择揭露旧信。"})],
-            },
+            "先交付正文，等待大纲完成",
+            ("write_plot", {"content": "近期港口交锋；远期依选择揭露旧信。"}),
             ("read_state", {}),
             "",
         )
@@ -109,7 +107,7 @@ async def test_optional_plot_initial_gate_success_observation_and_no_per_turn_wr
             "text": "近期港口交锋；远期依选择揭露旧信。",
             "revision": 1,
         }
-        assert len(model.requests) == 3
+        assert len(model.requests) == 5
         assert (
             len(outlines(model.requests[-1]["messages"])) == 1
         )  # initial empty frame; accepted tool carries the update
@@ -181,7 +179,7 @@ async def test_plot_failure_reopen_resume_and_rollover(story):
         )
         await service.story.tasks[resumed["id"]]
         assert reopened.turn(resumed["id"])["status"] == "committed"
-        assert len(model.requests) == 1
+        assert len(model.requests) == 3
         assert any("独立保存的未来大纲" in text for text in outlines(model.requests[0]["messages"]))
         assert not any(m.get("tool_calls") for m in model.requests[0]["messages"])
         assert reopened.session(session["id"])["snapshot"]["story"]["plot"]["revision"] == 1

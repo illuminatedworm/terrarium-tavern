@@ -1792,7 +1792,7 @@ async def test_tool_comment_contract_repairs_old_arguments_and_preserves_activit
         assert "comment" in schema["required"]
         outputs = [
             json.loads(message["content"])
-            for message in model.requests[-1]["messages"]
+            for message in model.requests[-3]["messages"]
             if message["role"] == "tool"
         ]
         feedback, successful = outputs[-2:]
@@ -2020,15 +2020,13 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             catalog = (await client.get(url)).json()["tools"]
-            delivery = next(t for t in catalog if t["name"] == "submit_story")
+            delivery = next(t for t in catalog if t["name"] == "begin_story")
             assert (
                 delivery["enabled"]
                 and delivery["available"]
                 and delivery["controlled_by"] == "story_protocol"
             )
-            rejected = await client.put(
-                url, json={"expected_revision": 0, "disabled_tools": ["submit_story"]}
-            )
+            rejected = await client.put(url, json={"expected_revision": 0, "disabled_tools": ["begin_story"]})
             assert rejected.status_code == 400
             assert store.session(session["id"])["disabled_tools"] == initially_disabled
             preview_url = f"/api/sessions/{session['id']}/preview"
@@ -2099,7 +2097,7 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
                     "disabled_tools": [
                         name
                         for name in SPECS
-                        if name not in {"submit_story", "read_lore_full", *feature_controlled}
+                        if name not in {"begin_story", "read_lore_full", *feature_controlled}
                     ],
                 },
             )
@@ -2110,7 +2108,7 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
             assert result["status"] == "committed", result["error"]
             assert [t["function"]["name"] for t in no_tools.requests[0]["extra_body"]["tools"]] == [
                 "read_lore_full",
-                "submit_story",
+                "begin_story",
             ]
             response = await client.put(
                 url, json={"expected_revision": session["revision"], "disabled_tools": initially_disabled}

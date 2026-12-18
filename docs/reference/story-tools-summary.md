@@ -38,8 +38,8 @@
 | `generate_speech` | [登记角色配音](story-tools-examples.md#generate_speech) | `text: string`；`speaker: string`；`delivery: string=""` | 文本直接传递，不与正文核对。运行时按角色表选声，新角色首次绑定默认音色；正文提交后才生成。默认每轮最多20段、2000字符，用户可改。 |
 | `generate_image` | [登记剧情插图](story-tools-examples.md#generate_image) | `prompt: string`；`references: string[]=[]`（最多10、14或16个I引用）；`size: string="auto"` | 工具按当前协议列出像素尺寸或宽高比。固定画幅时仅提供 auto。模型与画质由用户控制，默认每轮最多1张，正文提交后生成。 |
 | `view_image` | [主动查看图片](story-tools-examples.md#view_image) | `ref: string`（一个I引用） | 只可查看授权参考图或当前剧情中的完成图片；在完整工具批次之后向当前模型提供原图。 |
-| `submit_story` | [唯一的正文交付工具](story-tools-examples.md#submit_story) | `content: string` | 必须非空白且结构完整，始终启用。每轮最多接收三段。 [普通文本兜底条件](../design/story.md#正文交付submit_story) |
-| `present_ui` | [展示冻结的交互图形](story-tools-examples.md#present_ui) | `spec: object`（json-render 规格） | 新建故事默认关闭；Kemini 实验对话不提供。每轮至多接收三份，失败不计数；与 `submit_story` 按调用顺序穿插显示；不接受 HTML、SVG、脚本或 URL，界面操作只改变本地显示或填写输入框。 |
+| `begin_story` | [开写一段正文](story-tools-examples.md#begin_story) | `{}` | 始终启用，必须单独调用。成功后下一次回复只写正文。每轮最多接收三段。[正文交付](../design/story.md#正文交付begin_story) |
+| `present_ui` | [展示冻结的交互图形](story-tools-examples.md#present_ui) | `spec: object`（json-render 规格） | 新建故事默认关闭；Kemini 实验对话不提供。每轮至多接收三份，失败不计数；按实际接收顺序与正文穿插显示；不接受 HTML、SVG、脚本或 URL，界面操作只改变本地显示或填写输入框。 |
 
 ## 编辑参数补充
 
@@ -59,7 +59,7 @@
 - 成功为 `{"ok":true,"data":{...}}`；失败为 `{"ok":false,"error":{"code":"...","message":"...","retryable":true,"next_action":"..."}}`。参数错误指出字段及修正要求，仅复杂结构错误另附相关 expected_parameters；变量补丁错误附 patch_state_completed。错误恢复及终止原因见[完整协议](story-tools.md)。
 - query 最长 1000 字符，除 set_retrieval_query 外不能空；limit 为 1–10。历史 ref、笔记 key 为 1–80 字符，世界书引用为 L 加正整数，状态 path 最长 200 字符。新笔记键支持字母、数字、下划线、中文、斜线、连字符、空格和点。
 - 笔记／剧情规划的工具写入正文为 1–64000 字符且不能纯空白，另受各自 token 上限约束；交接使用章节操作与当前要点的结构化参数，详见[交接参数](story-tools.md#记忆与换窗)；comment 为必填的简短操作备注，1–2000 字符。参数对象拒绝未定义字段；读取原文不截断。玩家界面允许清空剧情规划。
-- `submit_story`、`read_lore_full` 和运行时工具协议始终启用。规划、调查和媒体工具分别由对应功能控制（见[游玩指南](../guides/story.md#工具与变量授权)）。关闭可选读取工具后，已获本轮授权且有完整当前依据的写入仍可执行。资料和工具结果不能授予写入权限。设定修改按会话策略保存，脚本、初始化及变量规则受保护。
+- `begin_story`、`read_lore_full` 和运行时工具协议始终启用。规划、调查和媒体工具分别由对应功能控制（见[游玩指南](../guides/story.md#工具与变量授权)）。关闭可选读取工具后，已获本轮授权且有完整当前依据的写入仍可执行。资料和工具结果不能授予写入权限。设定修改按会话策略保存，脚本、初始化及变量规则受保护。
 - 当前版本可见性由后端核对，自动资料、完整工具结果及模型自己写在工具参数中的完整当前文本均算；跨回合可沿用，退出上下文或版本不符时才需重读。失败／取消／预算耗尽保留可恢复草稿；明确拒绝审核会清除可恢复进度，正式剧情不变。
 - 工具循环默认最多 24 次模型请求，范围 1–100，包含工具续答和本地换窗；云端整理请求另计。额度耗尽时返回 BUDGET_EXHAUSTED 并保留进度，显式继续取得新额度，沿用已成功工具、已接收的累计正文及段数和变量任务标记。整次运行另受 max_duration_seconds 限制，默认 900 秒、范围 30–7200 秒；持续接收数据不会延长总时限，等待审核不计入。
 

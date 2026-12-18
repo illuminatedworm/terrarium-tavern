@@ -11,7 +11,7 @@ import httpx
 from tavern.core.cache_policy import effective_retention, fingerprint
 from tavern.core.tokens import count_text
 from tavern.scripting.http_errors import response_error, upstream_message
-from tavern.scripting.protocols import native_messages, native_tools
+from tavern.scripting.protocols import gemini_tool_fields, native_messages
 
 DISABLED = {}
 OBJECTS = {}
@@ -83,16 +83,7 @@ async def gemini_object(provider, messages, tools, tool_choice="auto"):
         "contents": prefix_contents,
     }
     if tools:
-        prefix["tools"] = native_tools(tools, "gemini")
-        selection = {"mode": "AUTO"}
-        if isinstance(tool_choice, dict):
-            selection = {
-                "mode": "ANY",
-                "allowedFunctionNames": [tool_choice.get("function", tool_choice)["name"]],
-            }
-        elif tool_choice == "none":
-            selection = {"mode": "NONE"}
-        prefix["toolConfig"] = {"functionCallingConfig": selection}
+        prefix.update(gemini_tool_fields(tools, tool_choice, api=settings.api_mode))
     import json
 
     # A conservative reference estimate avoids creating known undersized objects.

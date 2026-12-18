@@ -13,7 +13,7 @@ export const experimentFields: SettingField[] = [
     path: 'unicode_story_enabled',
     label: '启用局部 Unicode 码点传输',
     type: 'checkbox',
-    help: '允许在「工具 → 正文与图形 → 提交正文」单独开启。模型只编码新正文中的情色描写、血腥与重伤细节。本地解码后分段显示，历史以明文回放。',
+    help: '允许在「工具 → 正文与图形 → 开写正文」单独开启。模型只编码新正文中的情色描写、血腥与重伤细节。本地解码后分段显示，历史以明文回放。',
   },
 ];
 export const debugFields: SettingField[] = [
@@ -35,7 +35,7 @@ export const keminiFields: SettingField[] = [
     path: 'kemini.enabled',
     label: '启用 Kemini 式实验功能',
     type: 'checkbox',
-    help: '允许新建和继续 Kemini 实验对话。实验对话使用创作提示改写与小说填充，每轮通过 submit_story 追加最多三段正文。',
+    help: '允许新建和继续 Kemini 实验对话。实验对话使用创作提示改写与小说填充，每次开写后用下一次回复交付正文，每轮最多三段。',
   },
   {
     path: 'kemini.normal_disclaimer_enabled',

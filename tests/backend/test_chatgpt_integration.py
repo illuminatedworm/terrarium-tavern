@@ -88,7 +88,9 @@ async def test_story_uses_subscription_and_commits_only_completed_rounds(tmp_pat
         if len(calls) == 1:
             return sse(completed("", [("read_history", {"ref": "H1"})]))
         if len(calls) == 2:
-            return sse(completed("", [("submit_story", {"content": "她推开门，完整的故事继续。"})]))
+            return sse(completed("", [("begin_story", {})]))
+        if len(calls) == 3:
+            return sse(completed("她推开门，完整的故事继续。"))
         return sse(completed(""))
 
     store.chatgpt.http_transport = httpx.MockTransport(model)
@@ -103,8 +105,9 @@ async def test_story_uses_subscription_and_commits_only_completed_rounds(tmp_pat
         current = store.session(session["id"])
         assert current["messages"][-1]["raw"] == "她推开门，完整的故事继续。"
         assert all(body["model"] == "fixture-full" for body in calls)
-        assert len(calls) == 3
+        assert len(calls) == 4
         for body in calls:
+            assert body["tool_choice"] == "auto"
             assert [item["role"] for item in body["input"][:3]] == ["developer"] * 3
             assert body["input"][0]["content"] == store.settings().story_system_prompt
             assert body["input"][1]["content"].startswith("# 剧情工具协议")

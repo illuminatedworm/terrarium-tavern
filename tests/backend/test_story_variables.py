@@ -139,7 +139,7 @@ async def test_delayed_injection_deduplicates_across_tools_and_turns_without_gra
         assert all(len(frames(r)) == 1 for r in requests)
         for first, second in zip(requests, requests[1:]):
             assert first == second[: len(first)]
-        returns = [json.loads(m["content"]) for m in requests[-1] if m["role"] == "tool"]
+        returns = [json.loads(m["content"]) for m in requests[-3] if m["role"] == "tool"]
         assert all(item["data"]["saved_to_draft"] for item in returns[-2:])
 
         unrequested = Model(empty_patch(), "Third narrative")
@@ -148,7 +148,7 @@ async def test_delayed_injection_deduplicates_across_tools_and_turns_without_gra
         assert len(frames(unrequested.requests[-1]["messages"])) == 1
         assert (
             "未要求更新"
-            in [m["content"] for m in unrequested.requests[-1]["messages"] if m["role"] == "tool"][-1]
+            in [m["content"] for m in unrequested.requests[-3]["messages"] if m["role"] == "tool"][-1]
         )
         repeated = Model(("read_state", {}), empty_patch(), "Fourth narrative")
         result, session = await turn(service, session, repeated, update_variables=True)
@@ -393,7 +393,7 @@ async def test_preview_matches_first_request_without_consuming_rule_injection(
             unchecked_model.requests[0]["messages"]
         )
         assert unchecked_model.requests[0]["extra_body"]["tools"] == model.requests[0]["extra_body"]["tools"]
-        previous = strip_local(model.requests[-1]["messages"])
+        previous = strip_local(model.requests[-3]["messages"])  # Before transient writing instructions.
         assert strip_local(unchecked_model.requests[0]["messages"])[: len(previous)] == previous
     finally:
         await service.close()

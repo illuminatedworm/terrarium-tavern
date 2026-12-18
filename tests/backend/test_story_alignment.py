@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -580,7 +581,7 @@ async def test_window_inventory_tracks_note_changes_and_rollover(tmp_path):
             [m["content"] for m in request["messages"] if "<tavern_context_status>" in m.get("content", "")]
             for request in model.requests
         ]
-        assert [len(items) for items in notices] == [1, 1, 2, 3, 1, 1]
+        assert [len(items) for items in notices] == [1, 1, 2, 3, 1, 1, 1, 1]
         assert "有效 1 条，已归档 0 条" in notices[2][-1]
         assert "有效 0 条，已归档 1 条" in notices[3][-1]
         assert "当前第 2 个" in notices[4][0]
@@ -619,6 +620,7 @@ async def test_note_list_updates_on_key_changes_and_survives_rollover_without_se
             "线索/钟楼\n计划/港口",
             "线索/钟楼\n计划/港口",
         ]
+        expected.extend([expected[-1]] * 2)  # Writing and closing retain the note directory.
         for request, keys in zip(model.requests, expected, strict=True):
             messages = request["messages"]
             directories = [
@@ -638,7 +640,7 @@ async def test_note_list_updates_on_key_changes_and_survives_rollover_without_se
         assert current["snapshot"]["story"]["window"]["number"] == 3
         directory_trace = next(m for m in result["preview"]["trace"] if m["source"] == "note_list")
         assert directory_trace["runtime_phase"] == "body"
-        assert not any(m.get("tool_calls") or m["role"] == "tool" for m in model.requests[-1]["messages"])
+        assert not any(m.get("tool_calls") or m["role"] == "tool" for m in model.requests[-3]["messages"])
         follow = Model("next narrative")
         follow_result, _ = await turn(service, current, follow)
         assert follow_result["status"] == "committed", follow_result["error"]
@@ -656,7 +658,7 @@ async def test_note_list_updates_on_key_changes_and_survives_rollover_without_se
 async def test_call_notifications_are_absent_even_on_last_request_and_resume(tmp_path, fail_last_request):
     store, service, session = game(tmp_path)
     document = store.settings_document()
-    document.story.tools.max_steps = 3
+    document.story.tools.max_steps = 3 if fail_last_request else 5
     store.save_settings(document)
     model = Model(
         ("read_state", {}),
@@ -735,7 +737,7 @@ async def test_failed_memory_write_and_explicit_repeated_reads_keep_tool_pairs(t
         result, current = await turn(service, session, model)
         assert result["status"] == "committed", result["error"]
         assert current_text(current["snapshot"]["story"]) == "MEMORY_A"
-        messages = model.requests[-1]["messages"]
+        messages = model.requests[-3]["messages"]
         assert len(handoff_frames(messages)) == 1
         results = [m for m in messages if m["role"] == "tool"]
         assert len(results) == 3 and "error" in json.loads(results[0]["content"])
@@ -805,7 +807,7 @@ async def test_interrupted_tool_batch_resumes_only_unfinished_call(tmp_path, mon
         result = store.turn(resumed["id"])
         assert result["status"] == "committed", result["error"]
         assert executed == ["MEMORY_A", "MEMORY_B"]
-        assert len(model.requests) == 1
+        assert len(model.requests) == 3
         assert current_text(store.session(session["id"])["snapshot"]["story"]) == "MEMORY_B"
     finally:
         await service.close()
@@ -825,7 +827,7 @@ async def test_anthropic_failed_tool_status_survives_committed_history_and_resta
                 {"type": "tool_use", "id": "good", "name": "read_state", "input": {}},
             ]
             if len(requests) == 1
-            else story_reply("anthropic", "继续故事")["content"]
+            else story_reply("anthropic", (len(requests) - 2) % 3, "继续故事")["content"]
         )
         payload = reply("anthropic", items)
         if len(requests) > 1:
@@ -848,7 +850,7 @@ async def test_anthropic_failed_tool_status_survives_committed_history_and_resta
             store = Store(tmp_path)
             service = runtime(store)
             session = store.session(session["id"])
-        assert len(requests) == 3
+        assert len(requests) == 7
         for body in requests[1:]:
             results = [
                 b
@@ -880,19 +882,20 @@ async def test_native_story_http_replay_final_reply_and_cache_anchor(tmp_path, m
     final_items = (
         [
             {"type": "thinking", "thinking": "final thought", "signature": "final-signature"},
-            *story_reply("anthropic", "FINAL_NARRATIVE")["content"],
+            *story_reply("anthropic", 1, "FINAL_NARRATIVE")["content"],
         ]
         if api == "anthropic"
         else [
             {"type": "reasoning", "id": "rs_final", "summary": [], "encrypted_content": "final-encrypted"},
-            *story_reply("responses", "FINAL_NARRATIVE")["output"],
+            *story_reply("responses", 1, "FINAL_NARRATIVE")["output"],
         ]
     )
 
     def route(request):
         requests.append(request)
+        opening = story_reply(api, 0)["content" if api == "anthropic" else "output"]
         payload = reply(
-            api, tool_items if len(requests) == 1 else final_items if len(requests) in (2, 4) else None
+            api, [tool_items, opening, final_items, None, opening, final_items, None][len(requests) - 1]
         )
         responses.append(payload)
         return httpx.Response(200, json=payload, headers={"x-codex-turn-state": "route-state"})
@@ -912,9 +915,19 @@ async def test_native_story_http_replay_final_reply_and_cache_anchor(tmp_path, m
             assert result["status"] == "committed", result["error"]
             session = store.session(session["id"])
         bodies = [json.loads(r.content) for r in requests]
-        assert len(bodies) == 5
+        assert len(bodies) == 7
         assert all(not b.get("stream") for b in bodies)
         if api == "anthropic":
+            # The receipt follows prose. The commit marker also precedes a
+            # user input. Neither position permits a native system message.
+            for body in bodies:
+                for previous, current in pairwise(body["messages"]):
+                    assert (previous["role"], current["role"]) not in {
+                        ("assistant", "system"),
+                        ("system", "user"),
+                    }
+            receipt = bodies[3]["messages"][-1]
+            assert receipt["role"] == "user" and "<tavern_roleplay_draft>" in receipt["content"][0]["text"]
             echoed = next(
                 m["content"]
                 for m in bodies[1]["messages"]
@@ -923,31 +936,32 @@ async def test_native_story_http_replay_final_reply_and_cache_anchor(tmp_path, m
             assert echoed == tool_items
             final = next(
                 m["content"]
-                for m in bodies[3]["messages"]
-                if any(p.get("input", {}).get("content") == "FINAL_NARRATIVE" for p in m["content"])
+                for m in bodies[4]["messages"]
+                if any(p.get("text") == "FINAL_NARRATIVE" for p in m["content"])
             )
             assert final[0] == final_items[0]
             boundary = next(
                 part
-                for message in bodies[3]["messages"]
+                for message in bodies[4]["messages"]
                 for part in message["content"]
                 if "以上回合已完成，正文为 H" in part.get("text", "")
             )
             assert boundary["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
-            assert json.dumps(bodies[3]).count("FINAL_NARRATIVE") == 1
+            assert json.dumps(bodies[4]).count("FINAL_NARRATIVE") == 1
         else:
+            assert bodies[3]["input"][-1]["role"] == "system"
             at = next(i for i, m in enumerate(bodies[1]["input"]) if m.get("id") == "rs_1")
             assert bodies[1]["input"][at : at + len(tool_items)] == tool_items
             boundary = next(
                 part
-                for message in bodies[3]["input"]
+                for message in bodies[4]["input"]
                 for part in message.get("content", [])
                 if isinstance(part, dict) and part.get("text", "").startswith("以上回合已完成，正文为 H")
             )
             assert boundary["prompt_cache_breakpoint"] == {"mode": "explicit"}
-            assert any(m.get("encrypted_content") == "final-encrypted" for m in bodies[3]["input"])
+            assert any(m.get("encrypted_content") == "final-encrypted" for m in bodies[4]["input"])
             assert requests[1].headers["x-codex-turn-state"] == "route-state"
-            assert "x-codex-turn-state" not in requests[3].headers
+            assert "x-codex-turn-state" not in requests[4].headers
         events = store.events(result["id"])
         assert next(e for e in events if e["kind"] == "provider_request")["payload"]["headers"]
         assert next(e for e in events if e["kind"] == "story_response")["payload"]["provider_response"][
@@ -966,7 +980,7 @@ async def test_phased_plain_delivery_keeps_progress_and_auxiliary_out_of_prose(t
     settings = store.session_settings(session).for_role("story")
     requests = []
 
-    def phased_response(note, final):
+    def phased_response(note, final, *, open_first=True):
         items = [
             {
                 "type": "message",
@@ -978,9 +992,15 @@ async def test_phased_plain_delivery_keeps_progress_and_auxiliary_out_of_prose(t
             for phase, text in (("commentary", note), ("final_answer", final))
         ]
 
+        replies = iter(
+            [story_reply("responses", 0), reply("responses", items), reply("responses", [])]
+            if open_first
+            else [reply("responses", items)]
+        )
+
         def route(request):
             requests.append(json.loads(request.content)["input"])
-            return httpx.Response(200, json=reply("responses", items))
+            return httpx.Response(200, json=next(replies))
 
         return transport(settings, route)
 
@@ -988,12 +1008,24 @@ async def test_phased_plain_delivery_keeps_progress_and_auxiliary_out_of_prose(t
     short = "<thinking>短答自检标记</thinking>短答。<disclaimer>短答声明标记</disclaimer>"
     prose = "雾" * 100
     try:
-        failed, unchanged = await turn(service, session, phased_response(note, short))
+        failed, unchanged = await turn(service, session, phased_response(note, short, open_first=False))
         assert failed["status"] == "error" and failed["draft"] == "" and unchanged["head"] == session["head"]
         raw = next(
             e["payload"]["content"] for e in store.events(failed["id"]) if e["kind"] == "story_response"
         )
         assert raw == note + short
+        # A pre-fallback Kemini draft stored the unfiltered terminal note.
+        # Its new correction refers to begin_story after migration, while the
+        # audit trace must keep the original response.
+        legacy = store.story_progress(failed["id"])
+        legacy["version"] = 8
+        del legacy["awaiting_story"], legacy["replay_submission"]
+        legacy["resume_reason"] = "模型已结束，但本轮尚未提交非空白正文；请调用 submit_story"
+        for message in (legacy["continuation"][-1], legacy["new_trace"][-1]["message"]):
+            assert message["content"] == note + "短答。"
+            del message["message_type"]
+            message["content"] = raw
+        store.save_story_progress(failed["id"], legacy)
         saved, current = await turn(
             service,
             unchanged,
@@ -1002,6 +1034,10 @@ async def test_phased_plain_delivery_keeps_progress_and_auxiliary_out_of_prose(t
             operation_id="resume-phased",
         )
         assert saved["status"] == "committed", saved["error"]
+        assert any(
+            row["message"].get("content") == raw
+            for row in load_trace(store, current["id"], current["messages"])
+        )
         output = current["messages"][-1]
         assert output["raw"] == prose and output["auxiliary"] == [
             {"kind": "thinking", "text": "正文自检标记"}
@@ -1012,7 +1048,7 @@ async def test_phased_plain_delivery_keeps_progress_and_auxiliary_out_of_prose(t
             wire = json.dumps(messages, ensure_ascii=False)
             assert note in wire and "短答。" in wire
             assert "短答自检标记" not in wire and "短答声明标记" not in wire
-        last = json.dumps(requests[-1], ensure_ascii=False)
+        last = json.dumps(requests[-3], ensure_ascii=False)
         assert "交付前的备注。" in last and last.count(prose) == 1 and "正文自检标记" not in last
     finally:
         await service.close()
@@ -1072,13 +1108,13 @@ async def test_model_switch_rebuilds_portable_history_and_does_not_resurrect_old
 
     async def factory(settings, capture=None, *, request_context=None):
         def route(request):
-            finishing = bool(requests) and len(requests) % 2 == 1
+            step = len(requests) % 3
             requests.append(request)
             api = settings.api_mode
             items = (
                 [
                     {"type": "thinking", "thinking": "hidden", "signature": "MODEL_PRIVATE_SIGNATURE"},
-                    *story_reply("anthropic", "portable narrative")["content"],
+                    *story_reply("anthropic", 1, "portable narrative")["content"],
                 ]
                 if api == "anthropic"
                 else [
@@ -1088,12 +1124,12 @@ async def test_model_switch_rebuilds_portable_history_and_does_not_resurrect_old
                         "summary": [],
                         "encrypted_content": "MODEL_PRIVATE_SIGNATURE",
                     },
-                    *story_reply("responses", "portable narrative")["output"],
+                    *story_reply("responses", 1, "portable narrative")["output"],
                 ]
             )
             return httpx.Response(
                 200,
-                json=reply(api, None if finishing else items),
+                json=reply(api, items) if step == 1 else story_reply(api, step),
                 headers={"x-codex-turn-state": "old-route"},
             )
 
@@ -1219,9 +1255,7 @@ async def test_responses_routing_state_and_successful_memory_survive_failed_requ
                 },
             ]
             if len(requests) == 1
-            else story_reply("responses", "done")["output"]
-            if len(requests) == 3
-            else None
+            else story_reply("responses", len(requests) - 3, "done")["output"]
         )
         return httpx.Response(
             200, json=reply("responses", items), headers={"x-codex-turn-state": "persisted-route"}
@@ -1254,7 +1288,7 @@ async def test_responses_routing_state_and_successful_memory_survive_failed_requ
         await service.story.tasks[resumed["id"]]
         result = store.turn(resumed["id"])
         assert result["status"] == "committed", result["error"]
-        assert len(requests) == 4
+        assert len(requests) == 5
         assert requests[2].headers["session-id"] == requests[0].headers["session-id"]
         assert requests[2].headers["x-codex-turn-state"] == "persisted-route"
         state = store.session(session["id"])["snapshot"]["story"]
@@ -1297,7 +1331,10 @@ async def test_legacy_tool_trace_is_upgraded_without_inventing_native_data(tmp_p
         model = Model("new narrative")
         result, session = await turn(service, session, model)
         assert result["status"] == "committed", result["error"]
-        assert result["preview"]["context_ledger"]["rebuild_reason"] == "legacy_context"
+        assert any(
+            e["kind"] == "context_baseline" and e["payload"]["rebuild_reason"] == "legacy_context"
+            for e in store.events(result["id"])
+        )
         assert "old narrative" in json.dumps(model.requests[0]["messages"])
         assert "MEMORY_B" in json.dumps(model.requests[0]["messages"])
         assert any(m["role"] == "tool" for m in model.requests[0]["messages"])
@@ -1426,6 +1463,100 @@ def test_history_macro_change_rebuilds_once_and_records_why():
     assert third["messages"] == second["messages"]
 
 
+def test_mixed_old_story_projects_in_order_without_retiring_new_reasoning():
+    from tavern.scripting.native_response import attachment
+    from tavern.scripting.request_context import response_origin
+    from tavern.story.delivery import PLAIN_STORY_WARNING
+    from tavern.story.state import new_state
+
+    settings = config("responses")
+    snapshot = {"story": new_state(), "state": {}}
+    history = [
+        {"id": "u", "role": "user", "raw": "出发"},
+        {"id": "a", "role": "assistant", "raw": "甲\n\n乙", "story_segments": {"raw": [1], "display": [1]}},
+    ]
+    calls = [
+        ("read_history", {"ref": "H1"}),
+        ("submit_story", {"content": "甲"}),
+        ("write_note", {"key": "途中"}),
+        ("submit_story", {"content": "乙"}),
+        ("submit_story", {"content": "不接受"}),
+    ]
+    old = {
+        "role": "assistant",
+        "content": "过程备注",
+        "_story_received": {"input_id": "u"},
+        "_story_segments": {"1": 1, "3": 2},
+        "_story_call_id": "3",
+        "tool_calls": [
+            {"id": str(i), "type": "function", "function": {"name": name, "arguments": json.dumps(value)}}
+            for i, (name, value) in enumerate(calls)
+        ],
+    }
+    records = [
+        old,
+        *[
+            {"role": "tool", "tool_call_id": str(i), "content": json.dumps({"ok": i < 4})}
+            for i in range(len(calls))
+        ],
+        {"role": "system", "content": PLAIN_STORY_WARNING},
+    ]
+    trace = [
+        {"message_id": "a", "window_id": snapshot["story"]["window"]["id"], "message": m} for m in records
+    ]
+    snapshot_trace = copy.deepcopy(trace)
+
+    def compile_current(continuation):
+        return compile_window(
+            {},
+            {"id": "s", "persona": "玩家"},
+            history,
+            snapshot,
+            "继续",
+            settings,
+            [],
+            trace=trace,
+            continuation=continuation,
+        )
+
+    before = compile_current([])
+    items = before["messages"]
+    start = next(i for i, m in enumerate(items) if m.get("content") == "过程备注")
+    assert [
+        m["tool_calls"][0]["function"]["name"]
+        if m.get("tool_calls")
+        else m.get("tool_call_id", m.get("content"))
+        for m in items[start : start + 7]
+    ] == ["过程备注", "read_history", "0", "甲", "write_note", "2", "乙"]
+    assert "submit_story" not in str(items) and "不接受" not in str(items)
+    message = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "0", "type": "function", "function": {"name": "read_state", "arguments": "{}"}}
+        ],
+        "_native_epoch": before["context_ledger"]["native_epoch"],
+    }
+    reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "new"}
+    message["_native_response"] = attachment(
+        {
+            "output": [
+                reasoning,
+                {"type": "function_call", "call_id": "0", "name": "read_state", "arguments": "{}"},
+            ]
+        },
+        response_origin(settings),
+        message,
+    )
+    after = compile_current(
+        [*before["context_additions"], message, {"role": "tool", "tool_call_id": "0", "content": "新结果"}]
+    )
+    assert [m["_native_response"]["items"][0] for m in after["messages"] if "_native_response" in m] == [
+        reasoning
+    ]
+    assert trace == snapshot_trace
+
+
 def test_committed_story_replays_only_final_model_text_without_draft_revocation():
     from tavern.story.state import new_state
 
@@ -1528,9 +1659,9 @@ async def test_source_rebase_preserves_unchanged_native_replies_from_same_model(
                 api,
                 original
                 if len(requests) == 1
-                else story_reply(api, "done")["content" if api == "anthropic" else "output"]
-                if len(requests) in (2, 4)
-                else None,
+                else story_reply(api, (len(requests) - 2) % 3, "done")[
+                    "content" if api == "anthropic" else "output"
+                ],
             ),
         )
 
@@ -1578,23 +1709,20 @@ async def test_source_rebase_preserves_unchanged_native_replies_from_same_model(
 async def test_story_limit_preserves_three_segments_and_independent_tools(tmp_path):
     store, service, session = game(tmp_path)
     doc = store.settings_document()
-    doc.story.tools.max_steps = 2
+    doc.story.tools.max_steps = 9
     store.save_settings(doc)
     try:
         model = Model(
-            {
-                "calls": [
-                    ("submit_story", {"content": "accepted one"}),
-                    ("submit_story", {"content": "accepted two"}),
-                    ("submit_story", {"content": "accepted three"}),
-                    ("read_history", {"ref": "H3"}),
-                ]
-            },
-            {"content": "rejected four", "calls": [("write_handoff", handoff("still runs", through=None))]},
+            "accepted one",
+            "accepted two",
+            "accepted three",
+            ("read_history", {"ref": "H3"}),
+            ("begin_story", {}),
+            ("write_handoff", handoff("still runs", through=None)),
         )
         result, current = await turn(service, session, model)
         assert result["status"] == "error" and current["revision"] == 0
-        assert len(model.requests) == 2
+        assert len(model.requests) == 9
         progress = store.story_progress(result["id"])
         assert progress["story"]["content"] == "accepted one\n\naccepted two\n\naccepted three"
         assert len(progress["story"]["breaks"]) == 2
@@ -1603,7 +1731,7 @@ async def test_story_limit_preserves_three_segments_and_independent_tools(tmp_pa
             e["payload"]["result"]
             for e in store.events(result["id"])
             if e["kind"] == "story_tool"
-            and e["payload"]["name"] == "submit_story"
+            and e["payload"]["name"] == "begin_story"
             and not e["payload"]["result"]["ok"]
         )
         assert duplicate["error"]["code"] == "STORY_LIMIT_REACHED"
@@ -1618,27 +1746,29 @@ async def test_native_pause_then_empty_end_preserves_the_one_story(tmp_path):
 
     def route(request):
         requests.append(json.loads(request.content))
-        payload = reply(
-            "anthropic", story_reply("anthropic", "唯一正文")["content"] if len(requests) == 1 else []
-        )
-        if len(requests) == 1:
+        if len(requests) == 2:
+            payload = reply("anthropic", [])
             payload["stop_reason"] = "pause_turn"
+        else:
+            payload = story_reply("anthropic", {1: 0, 3: 1, 4: 2}[len(requests)], "唯一正文")
         return httpx.Response(200, json=payload)
 
     provider = transport(store.settings(), route)
     try:
         result, current = await turn(service, session, provider)
         assert result["status"] == "committed", result["error"]
-        assert len(requests) == 2 and current["messages"][-1]["raw"] == "唯一正文"
+        assert len(requests) == 4 and current["messages"][-1]["raw"] == "唯一正文"
         assert provider.last_completion.reason == "end_turn"
         responses = [
             e["payload"]["completion"] for e in store.events(result["id"]) if e["kind"] == "story_response"
         ]
         assert responses == [
+            {"action": "tools", "reason": "tool_use"},
             {"action": "continue", "reason": "pause_turn"},
             {"action": "end", "reason": "end_turn"},
+            {"action": "end", "reason": "end_turn"},
         ]
-        assert json.dumps(requests[1], ensure_ascii=False).count("唯一正文") == 1
+        assert json.dumps(requests[3], ensure_ascii=False).count("唯一正文") == 1
     finally:
         await service.close()
 

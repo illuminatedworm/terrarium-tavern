@@ -44,6 +44,7 @@ from tavern.scripting.native_response import (
 from tavern.scripting.protocols import (
     advisor_base_tools,
     definitions,
+    gemini_tool_fields,
     native_messages,
     native_tools,
     openai_messages,
@@ -376,12 +377,7 @@ class ModelTransport(BaseLLMProvider):
                     "generationConfig": generation,
                 }
                 if tools:
-                    fc = {"mode": "AUTO"}
-                    if isinstance(choice, dict):
-                        fc = {"mode": "ANY", "allowedFunctionNames": [choice.get("function", choice)["name"]]}
-                    elif choice == "none":
-                        fc = {"mode": "NONE"}
-                    body.update(tools=native_tools(tools, api), toolConfig={"functionCallingConfig": fc})
+                    body.update(gemini_tool_fields(tools, choice, api=api))
         if api != "gemini" and temperature is not None:
             body["temperature"] = temperature
         body.update(copy.deepcopy(params))
@@ -734,30 +730,13 @@ class ModelTransport(BaseLLMProvider):
                     DISABLED[self.capability_key] = fallback
 
     def _prepare_story_preview(self, kwargs):
-        self._submit_preview = None
-        self._submit_preview_stopped = False
-        self.story_preview_breaks = []
-        if kwargs.get("_submit_story"):
-            from tavern.scripting.story_preview import StoryArguments
+        from tavern.scripting.story_preview import StoryPreview
 
-            config = self.settings.kemini
-            self._submit_preview = StoryArguments(
-                kwargs.get("_story_segments_remaining", 3), kemini=config if config.enabled else None
-            )
+        self._story_preview = StoryPreview(self.settings.kemini) if kwargs.get("_story_text") else None
 
     def _preview_delta(self, event, plain, api):
-        if self._submit_preview is not None:
-            if self._submit_preview_stopped:
-                return ""
-            try:
-                delta = self._submit_preview.feed(event, api)
-                self.story_preview_breaks = self._submit_preview.breaks
-                return delta
-            except ValueError:
-                # Preview is provisional. The full response must still reach
-                # JSON/schema validation and retain its provider diagnostics.
-                self._submit_preview_stopped = True
-                return ""
+        if self._story_preview is not None:
+            return self._story_preview.feed(event, plain, api)
         return plain
 
     async def _finish(self, payload):
