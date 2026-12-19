@@ -458,7 +458,10 @@ def adapt_messages(messages, settings, snapshot=None, *, managed=None):
         rule = rule_for(name, config, api, lane)
         body = canonical_content(item, definition)
         native = item.get("_native_response")
-        if name == "assistant" and native:
+        # A paired native delivery carries the accepted prose in the tool
+        # input. Its portable content is already the exact verified text.
+        paired = native and native["items"] and native["items"][-1].get("type") == "custom_tool_call_output"
+        if name == "assistant" and native and not paired:
             body = (
                 "".join(p.get("text", "") for p in native["items"] if p.get("type") == "text")
                 if native.get("origin", {}).get("api") == "anthropic"

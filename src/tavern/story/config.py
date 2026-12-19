@@ -11,26 +11,34 @@ PROTOCOL_TEMPLATE = """# 剧情工具协议
 ## 正文
 
 {story}
+- 一般一次写完。需要在段间查证或操作工具时，可分 1–3 次交付，{next_segment}。每段可以包含多个自然段，保持 Markdown 和 HTML 结构完整。各段按顺序以空行拼为一条回复，共用一个 H 引用。用 `read_history` 读取此引用可取得已接收的累计全文。
+- 只追加新内容，不改写或重复前文。已接收三段后仍可使用其他工具。更新变量或笔记时，结束前核对它们与完整正文是否一致。
+- {remarks}。正文和本轮必做事项都完成后，简短回复“完成”结束本轮。
 - 工具可以在正文之前用（查资料），也可以在正文之后用（记录、更新）。
 - 正文里不提工具过程，也不写 H、L 等引用编号。
 
 ## 一轮的常见顺序
 
 1. **按需查证**：重要的既有事实、约定或设定有疑点，或记录之间有冲突时，有合适的工具就先核对。信息足够时直接写，暂时无法核实的内容保留不确定性，依据已确认的事实续写。
-2. **单独调用 `begin_story`，收到回执后写正文。**
+2. **{delivery}**
 3. **收尾**：
    - 本轮授权更新变量时，`patch_state` 至少要成功一次；失败可以修正后重试。变量没有变化就提交空的 `operations`，无需先读取。
    - 有值得长期记住的事，更新笔记。"""
 
 PROTOCOL_INTRO = PROTOCOL_TEMPLATE.format(
+    delivery="单独调用 `begin_story`，收到回执后写正文。",
     story="- 每次写正文前，先单独调用 `begin_story`，参数为空对象。等开写成功，下一次回复只写这段正文原文，"
-    "不加交付标记、说明或工具调用。写完直接停止，等程序确认接收后再使用工具。\n"
-    "- 一般一次写完。需要在段间查证或操作工具时，可分 1–3 次交付，每次重新开写。"
-    "每段可以包含多个自然段，保持 Markdown 和 HTML 结构完整。各段按顺序以空行拼为一条回复，共用一个 H 引用。"
-    "用 `read_history` 读取此引用可取得已接收的累计全文。\n"
-    "- 只追加新内容，不改写或重复前文。已接收三段后仍可使用其他工具。"
-    "更新变量或笔记时，结束前核对它们与完整正文是否一致。\n"
-    "- 开写以外的普通文本只作过程备注。正文和本轮必做事项都完成后，简短回复“完成”结束本轮。",
+    "不加交付标记、说明或工具调用。写完直接停止，等程序确认接收后再使用工具。",
+    next_segment="每次重新开写",
+    remarks="开写以外的普通文本只作过程备注",
+)
+
+DIRECT_INTRO = PROTOCOL_TEMPLATE.format(
+    delivery="单独调用 `write_story` 交付正文原文。",
+    story="- 只通过 `write_story` 交付新增正文。工具输入直接写正文原文，不加 JSON 包装、交付标记或说明。"
+    "每次只调用一次该工具，不与其他调用同批，等程序确认接收后再继续。",
+    next_segment="每次单独调用一次 `write_story`",
+    remarks="普通文本只作过程备注",
 )
 
 PROTOCOL_PLOT_STEP = "   - 剧情规划为空时，结束本轮前必须用 `write_plot` 建纲。"
@@ -155,10 +163,12 @@ class StoryConfig(BaseModel):
     plot_tokens: int = Field(default=8192, ge=128, le=16384, strict=True)
 
 
-def tool_protocol(config: StoryConfig, *, compact=False, plot_enabled=False):
+def tool_protocol(config: StoryConfig, *, compact=False, plot_enabled=False, direct_story=False):
     # Gemini has no native single-call switch. Keep the instruction and runtime
     # guard consistent for every provider, including relays ignoring API flags.
-    intro = PROTOCOL_INTRO + ("\n" + PROTOCOL_PLOT_STEP if plot_enabled else "")
+    intro = DIRECT_INTRO if direct_story else PROTOCOL_INTRO
+    if plot_enabled:
+        intro += "\n" + PROTOCOL_PLOT_STEP
     # Cloud compaction has no handoff or window switching to describe.
     memory = [PROTOCOL_NOTE, *([] if compact else [PROTOCOL_HANDOFF])]
     memory.append(PROTOCOL_PLOT_ON if plot_enabled else PROTOCOL_PLOT_OFF)

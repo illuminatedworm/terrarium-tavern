@@ -151,7 +151,7 @@ async def test_subscription_text_plot_survives_wrong_call_type_and_resume(tmp_pa
 
     store, _, _ = connected_store(tmp_path)
     doc = store.settings_document()
-    doc.story.official_model.model = "gpt-6.3-astra"
+    doc.story.official_model.model = "gpt-5.4"  # Text arguments, staged story delivery.
     doc.shared.openai_text_tools = True
     store.save_settings(doc)
     card = store.import_card(b'{"name":"fixture","first_mes":"Opening"}')

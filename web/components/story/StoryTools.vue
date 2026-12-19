@@ -80,7 +80,10 @@ const groups: Array<{ label: string; tools: Record<string, string> }> = [
     label: '配音与图片',
     tools: { generate_speech: '角色配音', generate_image: '生成插图', view_image: '查看图片' },
   },
-  { label: '正文与图形', tools: { begin_story: '开写正文', present_ui: '交互图形' } },
+  {
+    label: '正文与图形',
+    tools: { begin_story: '开写正文', write_story: '直接交付正文', present_ui: '交互图形' },
+  },
 ];
 const grouped = computed(() => {
   const byName = new Map(tools.value.map((tool) => [tool.name, tool]));
@@ -278,7 +281,11 @@ function toggleUnicodeStory(event: Event) {
           </div>
           <p v-if="tool.name === 'recall_lore'">每个命中附带编号；长条目先展示开头，可按编号批量读取全文。</p>
           <template v-if="tool.controlled_by === 'story_protocol'">
-            <p>每次开写后，下一次回复只写正文。每轮最多三段，段间和写完后可使用其他工具。</p>
+            <p v-if="tool.name === 'write_story'" class="tool-setting-source">
+              模型用原生文本工具单独交付每段正文，每轮最多三段。段间和写完后可使用其他工具。
+              <button type="button" @click="emit('settings')">实验性功能</button>
+            </p>
+            <p v-else>每次开写后，下一次回复只写正文。每轮最多三段，段间和写完后可使用其他工具。</p>
             <label class="tool-switch">
               <span>局部 Unicode 码点传输</span>
               <input

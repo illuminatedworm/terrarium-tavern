@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from tavern.chatgpt.models import text_tools_enabled
+from tavern.chatgpt.models import direct_story_enabled, text_tools_enabled
 from tavern.core.cache_policy import endpoint, fingerprint, shares_editor_cloud_prefix
 from tavern.scripting.sent_breakpoints import SentBreakpoints
 
@@ -15,6 +15,7 @@ def response_origin(settings, key=None):
     # A former custom call cannot be followed by a function result after
     # opting out. Drop the complete native exchange via the normal origin check.
     text_tools = text_tools_enabled(settings)
+    text_format = "text-v2" if direct_story_enabled(settings) else "text-v1"
     if settings.auth_mode == "chatgpt_subscription":
         return {
             "api": "responses",
@@ -23,7 +24,7 @@ def response_origin(settings, key=None):
             "credential": fingerprint(
                 ["chatgpt_subscription", settings.chatgpt_account_id, settings._auth_generation]
             ),
-            **({"tool_format": "namespace-text-v1"} if text_tools else {}),
+            **({"tool_format": f"namespace-{text_format}"} if text_tools else {}),
         }
     key = key if key is not None else settings.api_key or os.environ.get("TAVERN_API_KEY", "")
     return {
@@ -38,7 +39,7 @@ def response_origin(settings, key=None):
         # API functions now use the standard flat tool list. Old namespace
         # checkpoints/reasoning must rebuild from portable local history once.
         **(
-            {"tool_format": "flat-text-v1" if text_tools else "functions-v1"}
+            {"tool_format": f"flat-{text_format}" if text_tools else "functions-v1"}
             if settings.auth_mode == "openai_api_key"
             else {}
         ),

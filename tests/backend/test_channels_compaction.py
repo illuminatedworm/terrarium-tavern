@@ -849,7 +849,7 @@ async def test_compact_story_replays_native_tool_reasoning_only_in_the_uncovered
     from tests.backend.test_story_alignment import assistant
 
     settings = Settings(
-        model="gpt-6.3-astra",
+        model="gpt-5.4",
         openai_text_tools=True,
         auth_mode="openai_api_key",
         api_key="fixture-key",

@@ -43,6 +43,7 @@ from tavern.story.delivery import (
     StoryFormat,
     committed_story,
     decode_story_text,
+    direct_story_records,
     plain_story_parts,
     project_rejected_kemini_notes,
 )
@@ -96,9 +97,28 @@ class StoryAgent:
         self.lore_replay = LoreReplay.for_branch(history, snapshot, load_trace(store, session["id"], history))
         self.continuation, self.new_trace = [], []
         self.story_format = saved_story_format(progress) if progress is not None else story_format
-        self.definitions = tool_definitions(
-            session, settings.story_config, settings=settings, story_format=self.story_format
+        # A saved opening (including an unexecuted, already accepted call)
+        # keeps its staged contract even if the experiment was enabled later.
+        staged = bool(
+            progress
+            and (
+                progress.get("awaiting_story")
+                or progress["version"] < 14
+                or any(
+                    call["function"]["name"] == "begin_story"
+                    for row in progress["new_trace"]
+                    for call in row["message"].get("tool_calls", ())
+                )
+            )
         )
+        self.definitions = tool_definitions(
+            session,
+            settings.story_config,
+            settings=settings,
+            story_format=self.story_format,
+            staged_delivery=staged,
+        )
+        self.direct_story = any(t.get("name") == "write_story" for t in self.definitions)
         self.tools = AgentTools(self, replay_speech_voice=(progress or {}).get("replay_speech_voice", False))
         # Tool exchanges survive turns/windows. Their short document handles
         # must keep the same meaning after document reorder or a new provider.
@@ -161,7 +181,7 @@ class StoryAgent:
             self.new_trace = copy.deepcopy(progress["new_trace"])
             if self.replay_submission and "submit_story" in self.resume_reason:
                 self.resume_reason = (
-                    "请单独调用 begin_story 后交付正文。" if self.story is None else "请继续完成剩余工作。"
+                    self.delivery_instruction() if self.story is None else "请继续完成剩余工作。"
                 )
             self.retrieval_query = progress["retrieval_query"]
             self.must_rollover = progress["must_rollover"]
@@ -217,12 +237,17 @@ class StoryAgent:
         await self.save_progress()
         raise TurnError(code, reason + "；草稿未提交，继续时保留已完成的工作")
 
+    def delivery_instruction(self) -> str:
+        if self.direct_story:
+            return "请单独调用 write_story 交付本段正文原文"
+        return "请先单独调用 begin_story"
+
     async def finished_text(self, *, batch_failed=False):
         missing = []
         if self.awaiting_story:
             missing.append("已经开写，仍需交付这一段正文")
         elif self.story is None:
-            missing.append("模型已结束，但本轮尚未交付正文。请先单独调用 begin_story")
+            missing.append("模型已结束，但本轮尚未交付正文。" + self.delivery_instruction())
         if self.must_rollover:
             missing.append("当前上下文须先完成 new_context 换窗")
         if self.request.update_variables and not self.patch_state_done:
@@ -270,8 +295,10 @@ class StoryAgent:
             "segment": len(breaks) + 1,
         }
 
-    async def receive_writing(self, assistant: dict) -> tuple[dict, str]:
-        commentary, candidate = plain_story_parts(assistant)
+    async def receive_writing(
+        self, assistant: dict, direct_input: str | None = None
+    ) -> tuple[dict, dict | None]:
+        commentary, candidate = plain_story_parts(assistant) if direct_input is None else ("", direct_input)
         kemini = self.settings.kemini
         note, _, _ = split_auxiliary(commentary, kemini)
         try:
@@ -284,9 +311,15 @@ class StoryAgent:
             # Only the diagnostic event may contain a rejected response. Neither
             # continuation nor the executable trace should replay it on resume.
             self.request_context.routing.clear()
-            await self.stop_for_user("TURN_NOT_READY", f"本段未接收。{error}。继续时请直接重写本段正文")
+            instruction = self.delivery_instruction() if direct_input is not None else "请直接重写本段正文"
+            if error.result["error"]["code"] == "STORY_LIMIT_REACHED":
+                await self.stop_for_user("STORY_LIMIT_REACHED", f"{error}继续时请完成剩余工具操作并收尾")
+            await self.stop_for_user("TURN_NOT_READY", f"本段未接收。{error}。继续时{instruction}")
         self.awaiting_story = False
-        return {**committed_story(assistant, prose), "_story_received": receipt}, note
+        if direct_input is not None:
+            return direct_story_records(assistant, prose, receipt)
+        process_note = {"role": "assistant", "content": note} if note else None
+        return {**committed_story(assistant, prose), "_story_received": receipt}, process_note
 
     def tool_choice(self) -> str | dict:
         if self.must_rollover:
@@ -548,6 +581,7 @@ class StoryAgent:
                     self.settings.story_config,
                     settings=self.settings,
                     story_format=self.story_format,
+                    staged_delivery=not self.direct_story,
                 )
 
             # Maintenance may await the provider. Claim mail after it, using the
@@ -629,6 +663,14 @@ class StoryAgent:
                 if self.model_completed:
                     return await self.finished_text()
                 if self.resume_reason:
+                    # Update only the obsolete instruction. The same message
+                    # can also describe outstanding variable or planning work.
+                    obsolete = (
+                        "请先单独调用 begin_story"
+                        if self.direct_story
+                        else "请单独调用 write_story 交付本段正文原文"
+                    )
+                    self.resume_reason = self.resume_reason.replace(obsolete, self.delivery_instruction())
                     self.append(
                         {
                             "role": "system",
@@ -720,7 +762,13 @@ class StoryAgent:
                     self.event("story_runtime", item)
                 started = time.perf_counter()
                 writing = self.awaiting_story and not self.must_rollover
-                preview = writing and self.story_format == "plain"
+                direct_preview = (
+                    self.direct_story
+                    and not self.must_rollover
+                    and self.story_format == "plain"
+                    and (self.story is None or len(self.story["breaks"]) + 1 < MAX_SEGMENTS)
+                )
+                preview = (writing and self.story_format == "plain") or direct_preview
                 tool_options = {
                     "tools": self.definitions,
                     "tool_choice": self.tool_choice(),
@@ -742,6 +790,7 @@ class StoryAgent:
                             self.preview.append_segment if preview else None,
                             on_usage=record_usage,
                             _story_text=writing,
+                            _story_tool=direct_preview,
                             extra_body=tool_options,
                         )
                     else:
@@ -788,13 +837,27 @@ class StoryAgent:
                         "TURN_NOT_READY",
                         "写正文时夹带工具调用。本段未接收，工具均未执行，继续时请直接重写本段",
                     )
+                delivering = any(c.name == "write_story" for c in calls)
+                if delivering and (
+                    not self.direct_story
+                    or len(calls) != 1
+                    or self.must_rollover
+                    or completion.action != "tools"
+                ):
+                    # Refuse before recording any executable calls. A later
+                    # resume must never execute a sibling of a rejected segment.
+                    self.request_context.routing.clear()
+                    await self.stop_for_user(
+                        "TURN_NOT_READY",
+                        "正文必须单独交付。本批未执行，已保留此前接收的内容。" + self.delivery_instruction(),
+                    )
                 if any(c.name in RETIRED_DELIVERIES for c in calls):
                     # Historical projections remove these calls and their results.
                     # Retrying an identical request without feedback would only spend the budget.
                     self.request_context.routing.clear()
                     await self.stop_for_user(
                         "TOOL_PROTOCOL_INVALID",
-                        "当前未提供这种交付工具。本批未执行，写正文前请单独调用 begin_story",
+                        "当前未提供这种交付工具。本批未执行。" + self.delivery_instruction(),
                     )
                 if any(not c.id for c in calls) or len({c.id for c in calls}) != len(calls):
                     raise TurnError("TOOL_PROTOCOL_INVALID", "模型返回了无效的工具调用序列")
@@ -807,27 +870,40 @@ class StoryAgent:
                 # '{}{"content":...}') cannot be repaired by executing a tool.
                 # Do not echo it through up to max_steps paid requests. Usage and
                 # the raw response are already recorded; prior progress survives.
+                direct_input = None
                 for call in calls:
                     try:
-                        json.loads(call.arguments)
+                        args = json.loads(call.arguments)
                     except (ValueError, TypeError):
                         raise TurnError(
                             "TOOL_PROTOCOL_INVALID",
                             f"服务商返回的 {call.name} 工具参数不是合法 JSON；已停止本回合，避免连续付费重试。"
                             "请检查提供商的工具调用协议；Claude 可尝试 Anthropic Messages 接口。",
                         ) from None
+                    if delivering:
+                        if (
+                            not isinstance(args, dict)
+                            or set(args) != {"content"}
+                            or not isinstance(args["content"], str)
+                        ):
+                            raise TurnError("TOOL_PROTOCOL_INVALID", "原生正文工具未返回有效文本")
+                        direct_input = args["content"]
                 assistant = self.response_message(response, provider, calls)
                 text = response.content or ""
                 # Writing and forced maintenance can end their own native response
                 # without ending the turn. A pause keeps the open segment pending.
                 self.model_completed = completion.action == "end" and not self.awaiting_story
-                commentary = ""
-                if writing and completion.action == "end":
-                    assistant, commentary = await self.receive_writing(assistant)
+                commentary = None
+                if delivering or (writing and completion.action == "end"):
+                    assistant, commentary = await self.receive_writing(assistant, direct_input)
                 elif self.settings.kemini.enabled and not calls:
                     visible, _, _ = split_auxiliary(text, self.settings.kemini)
                     assistant = committed_story(assistant, visible)
-                if assistant["content"] != text or (writing and self.story_format != "plain"):
+                if (
+                    (delivering and (commentary or not assistant.get("_native_response")))
+                    or (not delivering and assistant["content"] != text)
+                    or (writing and self.story_format != "plain")
+                ):
                     self.request_context.routing.clear()
                 elif self.settings.context_strategy == "openai_compact":
                     from tavern.story.compaction import capture_checkpoint
@@ -840,7 +916,7 @@ class StoryAgent:
                         )
                 window_id = self.state["window"]["id"]
                 if commentary:
-                    self.append_assistant({"role": "assistant", "content": commentary}, window_id)
+                    self.append_assistant(commentary, window_id)
                 assistant_seq = self.append_assistant(assistant, window_id)
                 # The accepted text and the switch back to tools share a checkpoint.
                 # Unexecuted tool batches are persisted before the first side effect.

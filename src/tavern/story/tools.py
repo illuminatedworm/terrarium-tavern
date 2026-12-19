@@ -8,7 +8,7 @@ import jsonpatch
 import jsonpointer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from tavern.chatgpt.models import text_tools_enabled
+from tavern.chatgpt.models import direct_story_enabled, text_tools_enabled
 from tavern.core.channels import provider_channel
 from tavern.core.history_refs import SOURCE_REFERENCE_LIMIT, message_at, message_ref, parse_span_ref
 from tavern.core.model_view import state_for_model
@@ -413,6 +413,15 @@ SPECS["begin_story"] = (
 )
 SPECS["present_ui"] = (PresentUI, VISUAL_DESCRIPTION)
 
+# A transport for one accepted segment, never an independently executable
+# business tool. It occupies the same catalog slot as the staged opening.
+DIRECT_STORY_DESCRIPTION = (
+    "Deliver one complete new story segment as raw text. Call alone. Do not wrap it in JSON, "
+    "add a preface or repeat earlier segments. Preserve paragraph breaks and complete Markdown or HTML. "
+    f"Usually deliver the entire reply at once. At most {MAX_SEGMENTS} accepted segments per turn. "
+    "Wait for the receipt before using other tools or ending the turn."
+)
+
 
 def new_story_format(session: dict, settings: Settings | None) -> StoryFormat:
     document = settings._settings_source if settings is not None else None
@@ -422,7 +431,13 @@ def new_story_format(session: dict, settings: Settings | None) -> StoryFormat:
 
 
 def tool_definitions(
-    session, config=None, *, settings=None, catalog=False, story_format: StoryFormat | None = None
+    session,
+    config=None,
+    *,
+    settings=None,
+    catalog=False,
+    story_format: StoryFormat | None = None,
+    staged_delivery: bool = False,
 ):
     # Only tool settings and related features determine the model's catalog.
     # Per-turn authorization belongs to execution, keeping cached prefixes stable.
@@ -445,6 +460,7 @@ def tool_definitions(
     names.add("begin_story")
     names.add("read_lore_full")
     kemini = settings is not None and settings.kemini.enabled
+    direct = not staged_delivery and settings is not None and direct_story_enabled(settings)
     if story_format is None:
         story_format = new_story_format(session, settings)
     if kemini:
@@ -480,6 +496,18 @@ def tool_definitions(
     for name, (model, description) in SPECS.items():
         if name not in names:
             continue
+        if direct and name == "begin_story":
+            result.append(
+                {
+                    "type": "custom",
+                    "name": "write_story",
+                    "description": DIRECT_STORY_DESCRIPTION + limits.get("begin_story", ""),
+                    "format": {"type": "text"},
+                }
+            )
+            continue
+        if direct and name == "present_ui":
+            description = description.replace("begin_story", "write_story")
         parameters = model.model_json_schema()
         if name == "generate_image":
             fields = parameters["properties"]

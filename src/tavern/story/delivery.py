@@ -7,9 +7,9 @@ from typing import Literal
 from tavern.core.kemini import TOOL_NAME
 from tavern.core.story_segments import SEPARATOR
 from tavern.scripting.kemini import split_auxiliary
-from tavern.scripting.native_response import portable
+from tavern.scripting.native_response import attachment, native_items, portable
 from tavern.story.context_ledger import STORY_TEXT_VERSION
-from tavern.story.protocol import ToolError
+from tavern.story.protocol import ToolError, encoded, success
 
 LEGACY_TURN_TOOLS = frozenset({"roleplay", "finish_turn"})
 RETIRED_DELIVERIES = LEGACY_TURN_TOOLS | {TOOL_NAME, "submit_story"}
@@ -201,6 +201,50 @@ def committed_story(message: dict, text: str) -> dict:
     if message.get("content") == text:
         return message
     return portable({**message, "content": text})
+
+
+def direct_story_records(assistant: dict, prose: str, receipt: dict) -> tuple[dict, dict | None]:
+    """Bind one accepted segment to its complete native exchange.
+
+    The portable record is ordinary prose. The raw response remains in the
+    provider log. Pair the native call here, before saving the segment, so
+    retry, projection and compaction can only keep or discard the pair together.
+    """
+    message = portable({**assistant, "content": prose, "tool_calls": [], "_story_received": receipt})
+    note = {"role": "assistant", "content": assistant["content"]} if assistant["content"] else None
+    items = native_items(assistant, "responses")
+    if not items:
+        return message, note
+    call_id = assistant["tool_calls"][0]["id"]
+    index = next(
+        (
+            i
+            for i, item in enumerate(items)
+            if item.get("type") == "custom_tool_call" and item.get("call_id") == call_id
+        ),
+        None,
+    )
+    if index is None or items[index]["input"] != prose:
+        # Decoded Unicode and transformed prose must only replay as plaintext.
+        return message, note
+    native = assistant["_native_response"]
+    if note:
+        # Preserve a preceding process note once, at its original position.
+        # A later note cannot be moved across the call under an opaque signature.
+        if any(item.get("type") == "message" for item in items[index:]):
+            return message, note
+        note["_native_epoch"] = assistant["_native_epoch"]
+        note["_native_response"] = attachment(
+            {"id": native["response_id"], "output": items[:index]}, native["origin"], note
+        )
+        items = items[index:]
+    # H number and cumulative segment count are supplied by the shared
+    # roleplay_draft frame. Never forward the receipt's hash or input identity.
+    items.append({"type": "custom_tool_call_output", "call_id": call_id, "output": encoded(success({}))})
+    message["_native_response"] = attachment(
+        {"id": native["response_id"], "output": items}, native["origin"], message
+    )
+    return message, note
 
 
 def project_rejected_kemini_notes(records, config, *, resume_reason=""):

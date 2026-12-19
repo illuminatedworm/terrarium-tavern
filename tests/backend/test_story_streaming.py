@@ -13,6 +13,8 @@ from tavern.core.models import SessionCreate, TurnRequest
 from tavern.scripting.model_transport import ModelTransport
 from tavern.storage.store import Conflict, Store
 from tavern.story.activity import message_items, turn_items
+from tests.backend.chatgpt_fixtures import completed, sse
+from tests.backend.test_chatgpt_integration import connected_store
 from tests.backend.test_story import (
     Model,
     Script,
@@ -40,6 +42,44 @@ def story_events(text):
 
 def opening():
     return WireStream(*tool_events("begin_story", {}))
+
+
+def direct_call(text, index=0):
+    return {
+        "type": "custom_tool_call",
+        "namespace": "tavern",
+        "name": "write_story",
+        "input": text,
+        "status": "completed",
+        "call_id": f"story_{index}",
+        "id": f"ctc_{index}",
+    }
+
+
+def direct_game(tmp_path, *replies, enabled=True, unicode_story=False):
+    store, _, _ = connected_store(tmp_path)
+    doc = store.settings_document()
+    doc.shared.openai_text_tools = enabled
+    doc.shared.unicode_story_enabled = unicode_story
+    doc.story.official_model.model = "gpt-6.3-astra"
+    store.save_settings(doc)
+    card = store.import_card(b'{"name":"room","first_mes":"Rain."}')
+    session = store.new_session(SessionCreate(card_id=card["id"]))
+    if unicode_story:
+        with store.connection() as db:
+            db.execute("UPDATE sessions SET unicode_story=1 WHERE id=?", (session["id"],))
+        session = store.session(session["id"])
+    sent = []
+
+    def route(request):
+        sent.append(json.loads(request.content))
+        reply = replies[len(sent) - 1]
+        if isinstance(reply, WireStream):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=reply)
+        return sse(reply)
+
+    store.chatgpt.http_transport = httpx.MockTransport(route)
+    return store, runtime(store), session, sent
 
 
 def story_turn(text):
@@ -743,6 +783,181 @@ async def test_responses_only_preview_final_prose_and_replace_with_authoritative
         drafts = [e["payload"]["text"] for e in store.events(tid) if e["kind"] in ("text", "text_reset")]
         assert "临时显示" in drafts and all("过程备注" not in part for part in drafts)
         assert store.turn(tid)["draft"] == replay(store, tid) == "完整权威正文"
+    finally:
+        await service.close()
+
+
+async def test_direct_delivery_previews_only_its_input_and_replays_one_native_pair(tmp_path):
+    gate = Gate()
+    text = "风起了。\n\n**下雨了。**\n"
+    call = direct_call(text)
+    note = {**completed("过程记录")["output"][0], "phase": "commentary"}
+    reason = {"type": "reasoning", "id": "r1", "encrypted_content": "opaque"}
+    stream = WireStream(
+        {"type": "response.output_item.done", "output_index": 0, "item": note},
+        {"type": "response.output_text.delta", "output_index": 0, "delta": "过程记录"},
+        {"type": "response.output_item.done", "output_index": 1, "item": reason},
+        {
+            "type": "response.output_item.added",
+            "output_index": 2,
+            "item": {**call, "status": "in_progress", "input": ""},
+        },
+        {
+            "type": "response.custom_tool_call_input.delta",
+            "output_index": 2,
+            "item_id": call["id"],
+            "delta": "临时正文",
+        },
+        gate,
+        {"type": "response.output_item.done", "output_index": 2, "item": call},
+        {"type": "response.completed", "response": completed("")},
+    )
+    store, service, session, sent = direct_game(tmp_path, stream, completed("完成"))
+    try:
+        tid = submit(service, session)
+        await asyncio.wait_for(gate.reached.wait(), 5)
+        assert replay(store, tid) == "临时正文" and store.session(session["id"])["head"] == session["head"]
+        gate.release.set()
+        await service.story.tasks[tid]
+        result = store.turn(tid)
+        assert result["status"] == "committed", result["error"]
+        current = store.session(session["id"])
+        assert current["messages"][-1]["raw"] == replay(store, tid) == text
+        assert len(sent) == 2 and "begin_story" not in str(sent[0])
+        tail = sent[1]["input"][len(sent[0]["input"]) :]
+        assert tail[:3] == [note, reason, call]
+        assert tail[3]["type"] == "custom_tool_call_output" and tail[3]["call_id"] == call["call_id"]
+        assert sum("已接收 1/3" in str(i) for i in tail) == 1
+        assert not any(i.get("content") == text for i in tail)
+        items = message_items(store, session["id"], [current["head"]])[current["head"]]
+        assert sum(bool(i.get("is_story")) for i in items) == 1
+    finally:
+        gate.release.set()
+        await service.close()
+
+
+async def test_direct_mixed_batch_never_executes_and_resume_can_use_staged_delivery(tmp_path):
+    first = {**completed(""), "output": [direct_call("先前的正文。🌙")]}
+    mixed = completed("", [("write_note", {"key": "x", "kind": "plan", "content": "不应执行"})])
+    mixed["output"].insert(0, direct_call("不要采纳", 1))
+    store, service, session, sent = direct_game(
+        tmp_path,
+        first,
+        mixed,
+        completed("", [("begin_story", {})]),
+        completed("新的第二段。"),
+        completed("完成"),
+    )
+    try:
+        tid = submit(service, session)
+        await service.story.tasks[tid]
+        failed = store.turn(tid)
+        assert failed["status"] == "error" and "单独交付" in failed["error"]
+        assert failed["draft"] == "先前的正文。🌙"
+        assert "不要采纳" not in str(store.story_progress(tid)["new_trace"])
+        doc = store.settings_document()
+        doc.shared.openai_text_tools = False
+        store.save_settings(doc)
+        resumed = submit(service, session, operation_id="resume", resume_turn_id=tid)
+        await service.story.tasks[resumed]
+        assert store.turn(resumed)["status"] == "committed", store.turn(resumed)["error"]
+        current = store.session(session["id"])
+        assert current["messages"][-1]["raw"] == "先前的正文。🌙\n\n新的第二段。"
+        assert current["messages"][-1]["story_segments"]["raw"] == [8]
+        assert not current["snapshot"]["story"]["notes"]
+        assert "write_story" not in str(sent[2]) and "不应执行" not in str(sent[2])
+        assert sum(i.get("content") == "先前的正文。🌙" for i in sent[2]["input"]) == 1
+    finally:
+        await service.close()
+
+
+async def test_pending_opening_keeps_staged_delivery_when_experiment_is_enabled(tmp_path):
+    store, service, session, sent = direct_game(
+        tmp_path,
+        completed("", [("begin_story", {})]),
+        WireStream(httpx.ReadError("cut")),
+        completed("已开写的正文。"),
+        completed("完成"),
+        enabled=False,
+    )
+    try:
+        tid = submit(service, session)
+        await service.story.tasks[tid]
+        assert store.story_progress(tid)["awaiting_story"]
+        doc = store.settings_document()
+        doc.shared.openai_text_tools = True
+        store.save_settings(doc)
+        resumed = submit(service, session, operation_id="resume", resume_turn_id=tid)
+        await service.story.tasks[resumed]
+        assert store.turn(resumed)["status"] == "committed", store.turn(resumed)["error"]
+        assert "write_story" not in str(sent[2]) and "begin_story" in str(sent[2])
+        assert store.session(session["id"])["messages"][-1]["raw"] == "已开写的正文。"
+    finally:
+        await service.close()
+
+
+async def test_direct_unicode_rejects_broken_segment_and_replays_only_decoded_text(tmp_path):
+    bad = {**completed(""), "output": [direct_call("不完整⟦D800⟧")]}
+    good = {**completed(""), "output": [direct_call("雨夜⟦1F319⟧")]}
+    store, service, session, sent = direct_game(tmp_path, bad, good, completed("完成"), unicode_story=True)
+    try:
+        tid = submit(service, session)
+        await service.story.tasks[tid]
+        assert store.turn(tid)["status"] == "error" and replay(store, tid) == ""
+        resumed = submit(service, session, operation_id="resume", resume_turn_id=tid)
+        await service.story.tasks[resumed]
+        assert store.turn(resumed)["status"] == "committed", store.turn(resumed)["error"]
+        assert replay(store, resumed) == "雨夜🌙"
+        assert not any(
+            i.get("type") in ("custom_tool_call", "custom_tool_call_output") for i in sent[-1]["input"]
+        )
+        assert sum(i.get("content") == "雨夜🌙" for i in sent[-1]["input"]) == 1
+    finally:
+        await service.close()
+
+
+async def test_interrupted_direct_input_is_provisional_and_three_accepted_segments_keep_one_identity(
+    tmp_path,
+):
+    first, second, last = ("雨。", "风。", "晴。")
+    call = direct_call("", 1)
+    broken = WireStream(
+        {"type": "response.output_item.added", "output_index": 0, "item": {**call, "status": "in_progress"}},
+        {
+            "type": "response.custom_tool_call_input.delta",
+            "output_index": 0,
+            "item_id": call["id"],
+            "delta": "被中断的第二段",
+        },
+        httpx.ReadError("lost connection"),
+    )
+    store, service, session, sent = direct_game(
+        tmp_path,
+        {**completed(""), "output": [direct_call(first)]},
+        broken,
+        {**completed(""), "output": [direct_call(second, 1)]},
+        {**completed(""), "output": [direct_call(last, 2)]},
+        completed("完成"),
+    )
+    try:
+        tid = submit(service, session)
+        await service.story.tasks[tid]
+        assert store.turn(tid)["status"] == "error" and replay(store, tid) == first
+        assert any("被中断" in event["payload"].get("text", "") for event in store.events(tid))
+        progress = store.story_progress(tid)
+        assert "被中断" not in str(progress["continuation"])
+        resumed = submit(service, session, operation_id="resume", resume_turn_id=tid)
+        await service.story.tasks[resumed]
+        assert store.turn(resumed)["status"] == "committed", store.turn(resumed)["error"]
+        msg = store.session(session["id"])["messages"][-1]
+        assert msg["id"] == progress["output_id"] and msg["story_segments"]["raw"] == [2, 6]
+        assert msg["raw"] == replay(store, resumed) == "\n\n".join((first, second, last))
+        assert [i["input"] for i in sent[-1]["input"] if i.get("name") == "write_story"] == [
+            first,
+            second,
+            last,
+        ]
+        assert "已接收 3/3" in str(sent[-1]["input"])
     finally:
         await service.close()
 

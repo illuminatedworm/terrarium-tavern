@@ -15,7 +15,9 @@ from tavern.scripting.request_context import response_origin
 
 
 def capture_checkpoint(state, compiled, settings, provider, assistant):
-    native = getattr(provider, "last_native_response", None)
+    # A direct story segment already owns its paired native receipt. The
+    # provider's unpaired output alone would strand the call after compaction.
+    native = assistant.get("_native_response") or getattr(provider, "last_native_response", None)
     items = checkpoint_items((native or {}).get("items", []))
     if items is None:
         return False

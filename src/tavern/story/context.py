@@ -168,6 +168,7 @@ def compile_window(
         settings.story_config,
         compact=compact,
         plot_enabled=session.get("plot_enabled", False),
+        direct_story=any(t.get("name") == "write_story" for t in tools or ()),
     )
     if session.get("novel_enabled"):
         from tavern.novel.config import MAIN_PROTOCOL

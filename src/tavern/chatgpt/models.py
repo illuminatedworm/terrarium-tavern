@@ -36,18 +36,31 @@ TEXT_TOOL_MODELS = {
 }
 
 
-def text_tools_enabled(settings: "Settings") -> bool:
-    """Only change the request and its replay identity where a text tool can be used."""
+def _direct_text_model(settings: "Settings") -> str:
     direct = settings.auth_mode == "chatgpt_subscription" or (
         settings.auth_mode == "openai_api_key" and settings.base_url.rstrip("/") == API_ROOT
     )
-    return (
-        direct
-        and settings.openai_text_tools
-        and settings.api_mode == "responses"
+    if (
+        not direct
+        or not settings.openai_text_tools
+        or settings.api_mode != "responses"
+        or settings.kemini.enabled
+    ):
+        return ""
+    return re.sub(r"-\d{4}-\d{2}-\d{2}$", "", settings.model)
+
+
+def direct_story_enabled(settings: "Settings") -> bool:
+    """Keep the change to the delivery sequence narrower than free-text arguments."""
+    return _direct_text_model(settings) == "gpt-6.3-astra" and settings._adapter_lane in ("story", "advisor")
+
+
+def text_tools_enabled(settings: "Settings") -> bool:
+    """An advisor can inherit the story catalog, never its write permissions."""
+    return direct_story_enabled(settings) or (
+        _direct_text_model(settings) in TEXT_TOOL_MODELS
         and settings._adapter_lane in ("story", "advisor")
         and settings._story_plot_enabled is not False
-        and re.sub(r"-\d{4}-\d{2}-\d{2}$", "", settings.model) in TEXT_TOOL_MODELS
     )
 
 

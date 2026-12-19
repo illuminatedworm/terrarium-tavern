@@ -94,7 +94,7 @@ Content-Type: application/json
 
 **`shared.unicode_story_enabled`** 是「杂项」页的局部 Unicode 码点传输总开关，接受严格布尔值，默认 `false`。`PUT /api/sessions/{sid}/story/tools` 接收可选布尔 `unicode_story`，省略时保留当前对话值，与工具设置共用 `expected_revision` 及会话互斥检查。新回合在两个值均为 `true` 时采用局部码点格式，失败续接沿用原回合的格式。 [设置指南](../guides/settings.md#unicode-码点传输)
 
-**`shared.openai_text_tools`** 位于 `shared.misc` 页面，接受严格布尔值，默认 `false`。目前只有启用剧情规划的官方故事可使用[原生文本工具](model-api.md#原生文本工具)。生效时 `GET /api/sessions/{sid}/story/tools` 的 `write_plot` 项返回 `type: "custom"` 和 `format: {"type":"text"}`，省去函数的 `parameters`。上下文预览的 `tools` 按实际顺序列出该声明。工具记录和存档仍使用通用的 `content` 参数。
+**`shared.openai_text_tools`** 位于 `shared.misc` 页面，接受严格布尔值，默认 `false`。使用[原生文本工具](model-api.md#原生文本工具)时，`GET /api/sessions/{sid}/story/tools` 的相应项返回 `type: "custom"` 和 `format`，省去函数的 `parameters`。直接交付使用 `write_story` 替换 `begin_story`，正文入口始终由协议控制。上下文预览的 `tools` 按实际顺序列出声明。
 
 **`shared.kemini`** 位于 `shared.misc` 页面，提供 `enabled` 和 `normal_disclaimer_enabled` 两个开关（默认都关闭）与十项可编辑文本。保存、修订检查和撤回沿用共享设置。
 
@@ -124,7 +124,7 @@ Content-Type: application/json
 
 会话的 `kemini` 是创建时固定的布尔值（`POST /api/sessions` 的可选字段，默认 `false`），只允许 `channel_origin` 为 `standard`。会话更新接口不能修改它；分支与数据包原样继承，导入时按同样约束校验。剧情消息的 `auxiliary` 为 `{kind: thinking|disclaimer|extra, text: string}[]`，旧消息为空列表；`kemini_auxiliary` SSE 事件的 `items` 替换当前响应的辅助记录，沿用事件序号去重。
 
-剧情模型单独调用 `begin_story({})` 成功后，下一次写作响应的明文通过 `text` 事件追加到未提交的预览。工具参数和过程备注不进入预览。Responses 只流式预览已标明 `final_answer` 的消息，整次响应未标明阶段时等收齐后接收。码点传输须完整解码，Kemini 预览会分离辅助内容。
+分步交付时，剧情模型单独调用 `begin_story({})` 成功后，下一次写作响应的明文通过 `text` 事件追加到未提交的预览。Responses 只流式预览已标明 `final_answer` 的消息，整次响应未标明阶段时等收齐后接收。直接交付时，仅 `write_story` 的明文输入分片进入同一预览。过程备注和其他参数均不显示为正文。码点传输须完整解码，Kemini 预览会分离辅助内容。
 
 `text_reset` 以 `payload.text` 替换预览，用于撤回被拒绝的片段、按完整结果校正，或显示脚本处理后的正文。已接收的正文在后续工具请求期间保留。客户端必须按事件序号去重，完整重放时从空文本开始。预览快照与对应事件原子写入，正式剧情仍经全部校验后提交。
 

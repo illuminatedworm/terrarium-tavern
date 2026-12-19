@@ -13,13 +13,13 @@ export const experimentFields: SettingField[] = [
     path: 'openai_text_tools',
     label: 'OpenAI 原生文本工具',
     type: 'checkbox',
-    help: '目前仅用于 OpenAI 官方渠道的剧情规划。支持的模型可以直接写大纲原文。普通 API、自定义地址和未识别的模型仍使用 JSON。实际格式见「工具 → 写剧情规划」。',
+    help: '支持的 OpenAI 官方模型可直接写入剧情规划。GPT-6.3 Astra 还可用一次工具调用交付一段正文。普通 API、自定义地址和未识别的模型保持原有方式。实际格式见对话的「工具」。',
   },
   {
     path: 'unicode_story_enabled',
     label: '启用局部 Unicode 码点传输',
     type: 'checkbox',
-    help: '允许在「工具 → 正文与图形 → 开写正文」单独开启。模型只编码新正文中的情色描写、血腥与重伤细节。本地解码后分段显示，历史以明文回放。',
+    help: '允许在「工具 → 正文与图形」的正文工具中单独开启。模型只编码新正文中的情色描写、血腥与重伤细节。本地解码后分段显示，历史以明文回放。',
   },
 ];
 export const debugFields: SettingField[] = [

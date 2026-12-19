@@ -98,7 +98,7 @@ def register_story_routes(app, store, context_operations=None):
                         tool["name"] in defined_tools
                         if tool["name"] in MEDIA_SPECS
                         else True
-                        if tool["name"] in {"begin_story", "read_lore_full"}
+                        if tool["name"] in {"begin_story", "write_story", "read_lore_full"}
                         else session["plot_enabled"]
                         if tool["name"] == "write_plot"
                         else session["novel_enabled"]
@@ -108,7 +108,11 @@ def register_story_routes(app, store, context_operations=None):
                     **({"controlled_by": "plot_enabled"} if tool["name"] == "write_plot" else {}),
                     **({"controlled_by": "media"} if tool["name"] in MEDIA_SPECS else {}),
                     **({"controlled_by": "lore_preview"} if tool["name"] == "read_lore_full" else {}),
-                    **({"controlled_by": "story_protocol"} if tool["name"] == "begin_story" else {}),
+                    **(
+                        {"controlled_by": "story_protocol"}
+                        if tool["name"] in {"begin_story", "write_story"}
+                        else {}
+                    ),
                     **({"controlled_by": "novel_enabled"} if tool["name"] in MAIN_SPECS else {}),
                     "available": tool["name"] in defined_tools and turn_permissions.get(tool["name"], True),
                     **({"edit_capabilities": edit_capabilities} if tool["name"] == "revise_content" else {}),
@@ -124,6 +128,8 @@ def register_story_routes(app, store, context_operations=None):
     @app.put("/api/sessions/{sid}/story/tools")
     def save_tools(sid: str, edit: ToolSettings):
         session = store.session(sid)
+        if "write_story" in edit.disabled_tools:
+            raise ValueError("write_story 是正文交付工具，不能关闭")
         if set(edit.disabled_tools) - set(SPECS):
             raise ValueError("未知的剧情工具")
         if "write_plot" in edit.disabled_tools:

@@ -123,7 +123,7 @@ Google GenAI 原生模式不显示自定义断点字段、JSON 值与附加缓�
 
 ## 剧情工具的参数约束
 
-[正文交付](story-tools.md#正文与收尾)采用无参数工具 `begin_story`。正文另用一次响应直接输出，之后回到工具阶段。任何渠道在写作响应中返回工具调用时，均拒收整段，不执行这些调用。
+[正文交付](story-tools.md#正文与收尾)默认采用无参数工具 `begin_story`，再用一次响应直接输出正文。支持[直接交付](#原生文本工具)时只声明 `write_story`。两种方式都禁止交付正文时夹带其他工具，接收后均回到工具阶段。
 
 - **OpenAI 官方渠道。** 官方 API Key 和 SIWC 对 `begin_story` 显式声明 [`strict:true`](https://developers.openai.com/api/docs/guides/function-calling#strict-mode)，其他函数保留可省略参数和默认值。工具目录变化后按[工具变更规则](../design/story.md#官方云端-compact)重新校验检查点。
 - **写作时的工具选择。** 仅直连 `https://api.openai.com/v1` 的官方 API Key、Responses、`gpt-6.3-astra`、云端提示缓存（`cache.mode=cloud`）同时满足时，写作请求设 `tool_choice=none`。保留全部工具定义，收尾恢复 `auto`。这与是否启用云端上下文整理无关。该组合的合成请求在切换前后仍复用了长前缀，符合 [OpenAI 提示缓存建议](https://developers.openai.com/api/docs/guides/prompt-caching)。订阅、本地断点、自定义地址和其他组合保持原选择方式。强制换窗仍优先指定 `new_context`。
@@ -134,10 +134,11 @@ Chat Completions 回放纯文字回复时省略空的 `tool_calls` 数组，避�
 
 ### 原生文本工具
 
-[实验开关](../guides/settings.md#openai-原生文本工具)默认关闭。开启后，剧情规划启用且使用 SIWC 或官方 API Key 直连 `https://api.openai.com/v1` 时，按[模型清单](../../src/tavern/chatgpt/models.py)匹配准确名称及日期快照。普通 API 即使指向同一主机也沿用原声明。未匹配的接入使用函数，已发送的请求若遭拒绝，不自动更换格式重发。
+[实验开关](../guides/settings.md#openai-原生文本工具)默认关闭。开启后，使用 SIWC 或官方 API Key 直连 `https://api.openai.com/v1` 时，按[模型清单](../../src/tavern/chatgpt/models.py)匹配准确名称及日期快照。普通 API 即使指向同一主机也沿用原声明。未匹配的接入使用函数，已发送的请求若遭拒绝，不自动更换格式重发。
 
-- **声明与接收。** 仅 `write_plot` 改用 [Responses Custom Tool](https://developers.openai.com/api/docs/guides/function-calling#custom-tools)，声明 `type: "custom"` 和 `format: {"type":"text"}`，省去 `parameters` 和 `strict`。SIWC 遵循[订阅工具限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。运行时按本次允许的名称、调用类型和命名空间复核，强制换窗、禁用工具和参谋 agent 的只读权限仍有效。
-- **流式输入。** 按 `output_index` 和输出项身份归集 [`response.custom_tool_call_input` 事件](https://developers.openai.com/api/reference/resources/responses/streaming-events)。参数分片不进入正文预览。收齐并核对整个响应后，把 `input` 原样作为 `content` 字符串交给原有规划校验。即使文字看起来像 JSON 也不再次解码。
+- **声明与接收。** `write_plot` 可用 [Responses Custom Tool](https://developers.openai.com/api/docs/guides/function-calling#custom-tools)，声明 `type: "custom"` 和 `format: {"type":"text"}`，省去 `parameters` 和 `strict`。SIWC 遵循[订阅工具限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。运行时按本次允许的名称、调用类型和命名空间复核，强制换窗、禁用工具和参谋 agent 的只读权限仍有效。
+- **直接交付。** `gpt-6.3-astra` 及其日期快照还可用 `write_story`。只有成功接收的整段正文才会和原生回执一起进入下次请求。兼容来源看到配对的原生交换，通用历史在同一位置保留普通正文。已接收的正文不会作为待执行工具再次运行。
+- **流式输入。** 按 `output_index` 和输出项身份归集 [`response.custom_tool_call_input` 事件](https://developers.openai.com/api/reference/resources/responses/streaming-events)。只有 `write_story` 的明文分片可预览。收齐并核对整个响应后，把 `input` 原样作为 `content` 字符串交给原有校验。即使文字看起来像 JSON 也不再次解码。
 - **续答与恢复。** 同一兼容来源按原顺序回放加密推理和 `custom_tool_call`，用对应 `call_id` 发送 `custom_tool_call_output`。结果类型跟随该批实际调用，普通函数仍配对 `function_call_output`。云端压缩不能跨过未配对调用。模型、凭据或实际工具格式变化时，按通用记录回放完整函数参数和配对结果，重新核对压缩检查点。已执行的规划不会因回放再次写入。
 
 ## 原生回复与用量

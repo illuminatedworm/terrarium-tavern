@@ -734,7 +734,15 @@ class ModelTransport(BaseLLMProvider):
     def _prepare_story_preview(self, kwargs):
         from tavern.scripting.story_preview import StoryPreview
 
-        self._story_preview = StoryPreview(self.settings.kemini) if kwargs.get("_story_text") else None
+        self._story_preview = (
+            StoryPreview(
+                self.settings.kemini,
+                direct=bool(kwargs.get("_story_tool")),
+                namespace="tavern" if self.settings.auth_mode == "chatgpt_subscription" else None,
+            )
+            if kwargs.get("_story_text") or kwargs.get("_story_tool")
+            else None
+        )
 
     def _preview_delta(self, event, plain, api):
         if self._story_preview is not None:
