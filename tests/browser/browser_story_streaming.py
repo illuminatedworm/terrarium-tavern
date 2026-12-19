@@ -109,6 +109,7 @@ async def main(single_viewport=False, report_activity_only=False):
         resumed = BrowserStream(gates[4], *story_events("续接后写完第三段。"))
         streams = [
             BrowserStream(gates[0], *tool_events()),
+            BrowserStream(*tool_events("roll_dice", {"checks": [{"label": "潜行", "formula": "2d1kh1+3"}]})),
             opening(),
             BrowserStream(gates[1], delta("第一段正在生成。"), gates[2], delta("这是第二段。"), terminal()),
             BrowserStream(terminal()),
@@ -193,8 +194,12 @@ async def main(single_viewport=False, report_activity_only=False):
                     assert store.session(session["id"])["head"] == session["head"]
                     gates[0].set()
                     await expect(page.locator(".activity-name")).to_contain_text(
-                        ["write_handoff", "begin_story"]
+                        ["write_handoff", "roll_dice", "begin_story"]
                     )
+                    roll = page.locator(".agent-activity").filter(
+                        has=page.locator(".activity-name", has_text="roll_dice")
+                    )
+                    await expect(roll.locator(".activity-preview")).to_have_text("潜行 4")
                     await expect(page.locator(".draft")).to_have_count(0)
                     gates[1].set()
                     await expect(page.locator(".draft")).to_contain_text("第一段正在生成。")
@@ -202,6 +207,15 @@ async def main(single_viewport=False, report_activity_only=False):
                     await page.reload()
                     await expect(runtime).to_contain_text("主模型请求已发出")
                     await expect(page.locator(".draft .prose")).to_have_text("第一段正在生成。")
+                    # Reload replaces the live event with a compact activity.
+                    # Expanding must fetch its paired receipt, never redraw.
+                    await roll.locator(":scope > summary").click()
+                    receipt = roll.get_by_role("region", name="工具返回")
+                    await expect(receipt).to_contain_text("2d1kh1+3 = 4")
+                    await expect(receipt).to_contain_text("1（弃）")
+                    await receipt.locator("summary").click()
+                    await expect(receipt.locator("details pre")).to_contain_text('"dropped": true')
+                    await roll.locator(":scope > summary").click()
                     assert store.session(session["id"])["head"] == session["head"]
                     await page.get_by_role("button", name="折叠左侧栏", exact=True).click()
                     await page.get_by_role("button", name="折叠右侧栏", exact=True).click()
@@ -248,7 +262,7 @@ async def main(single_viewport=False, report_activity_only=False):
                         page.locator(".agent-message-activity .agent-runtime-activity")
                     ).to_contain_text("主模型请求已发出")
                     if report_activity_only:
-                        assert all(stream.closed for stream in streams[:4])
+                        assert all(stream.closed for stream in streams[:5])
                         assert not errors, errors
                         print(
                             "Novel report dispatch, pending reload, selected-session isolation and durable activity passed."

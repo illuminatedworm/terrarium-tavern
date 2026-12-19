@@ -63,4 +63,7 @@ it('runs named dice as data and rejects the entire batch when a later check exce
   expect(await calculate({ checks: [last, { label, formula: '1d1xyz' }] })).toEqual({
     error: expect.stringContaining('Check 2:'),
   });
+  expect(await calculate({ checks: [{ label, formula: '{round(7),4}kh1' }] })).toEqual({
+    error: expect.stringContaining('needs a die'),
+  });
 });

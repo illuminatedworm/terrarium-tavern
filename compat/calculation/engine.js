@@ -64,7 +64,13 @@ export async function calculate({ code, summary = false, checks }) {
       const rolls = checks.map(({ label, formula }, i) => {
         if (expired()) throw new Error('Calculation time limit exceeded');
         try {
-          return { label, ...roll(formula) };
+          const receipt = roll(formula);
+          // "round(" also contains "d(". Require a parsed die pool even
+          // inside groups. An intentional 0d6 has a pool with zero faces.
+          if (!receipt.pools.some((pool) => 'dice' in pool)) {
+            throw new Error('A check needs a die. Use calculate for arithmetic.');
+          }
+          return { label, ...receipt };
         } catch (error) {
           throw new Error('Check ' + (i + 1) + ': ' + error.message);
         }
