@@ -700,10 +700,18 @@ class AgentTools:
             # Even a native stop with a call must leave the next response pending.
             owner.awaiting_story = True
             owner.model_completed = False
-            return {
-                "segment": count + 1,
-                "message": f"已开写第 {count + 1} 段。下一次回复只写本段新增正文，不调用工具。接收后可继续使用工具。",
-            }
+            message = f"已开写第 {count + 1} 段。下一次回复只写本段新增正文，不调用工具。"
+            if provider_channel(owner.settings) == "chatgpt":
+                # Put this at the opening, without changing a cached prefix.
+                # A Responses model can otherwise write the story as a progress
+                # note and close the same response with just the end signal.
+                message += (
+                    "只发一条最终回答（final_answer），内容仅为正文原文。不要发 commentary，不要附加“完成”。"
+                    "等收到正文接收回执后再收尾或使用工具。"
+                )
+            else:
+                message += "接收后可继续使用工具。"
+            return {"segment": count + 1, "message": message}
         if name in MAIN_SPECS:
             if owner.novel is None:
                 raise ToolError("PERMISSION_DENIED", "资料调查服务不可用")

@@ -954,6 +954,36 @@ async def test_pending_opening_keeps_staged_delivery_when_experiment_is_enabled(
         await service.close()
 
 
+async def test_staged_final_end_signal_beside_commentary_keeps_the_open_segment_for_resume(tmp_path):
+    note = {**completed("误发到过程备注的段落。")["output"][0], "phase": "commentary", "id": "note"}
+    final = {**completed("完成")["output"][0], "phase": "final_answer"}
+    store, service, session, sent = direct_game(
+        tmp_path,
+        completed("", [("begin_story", {})]),
+        {**completed(""), "output": [note, final]},
+        # A legitimate standalone two-character segment must still work.
+        {**completed(""), "output": [final]},
+        completed("完成"),
+        enabled=False,
+    )
+    try:
+        tid = submit(service, session)
+        await service.story.tasks[tid]
+        first = store.turn(tid)
+        assert len(sent) == 2 and "final_answer" in str(sent[1]["input"])
+        assert first["status"] == "error" and "收尾词" in first["error"]
+        assert replay(store, tid) == "" and store.story_progress(tid)["awaiting_story"]
+        assert store.session(session["id"])["head"] == session["head"]
+        resumed = submit(service, session, operation_id="resume", resume_turn_id=tid)
+        await service.story.tasks[resumed]
+        assert store.turn(resumed)["status"] == "committed", store.turn(resumed)["error"]
+        assert len(sent) == 4 and "误发到过程备注的段落" not in str(sent[2]["input"])
+        assert sum(i.get("name") == "begin_story" for i in sent[-1]["input"]) == 1
+        assert store.session(session["id"])["messages"][-1]["raw"] == "完成"
+    finally:
+        await service.close()
+
+
 async def test_direct_unicode_rejects_broken_segment_and_replays_only_decoded_text(tmp_path):
     bad = {**completed(""), "output": [direct_call("不完整⟦D800⟧")]}
     good = {**completed(""), "output": [direct_call("雨夜⟦1F319⟧")]}
