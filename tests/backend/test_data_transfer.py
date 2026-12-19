@@ -282,6 +282,8 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
     # Text and variable keys can coincide with record IDs. Only references
     # managed by the runtime should follow the new identity on import.
     snapshot["state"] = {"hp": 75, first["id"]: persona["id"]}
+    frozen = {**card["document"], "name": "历史称谓", "description": "旧设定" * 1000}
+    snapshot["content"] = {"document": frozen, "reason": "本轮设定"}
     snapshot["lore_injections"] = [
         {"id": "port", "anchor_id": first["id"], "source_ids": [first["id"]], "manually_removed": True}
     ]
@@ -322,11 +324,36 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
             db.execute(
                 "INSERT INTO story_trace VALUES (?,?,?,?,?)", (session["id"], other, seq, "window", dump(row))
             )
-    payload, blobs = package(
-        store, settings=False, personas=[persona["id"]], cards=[card["id"]], sessions=[session["id"]]
+        # A pre-48 story repeats the same immutable book on every version.
+        db.execute("DROP TABLE story_documents")
+        db.execute("UPDATE meta SET value='47' WHERE key='schema_version'")
+    store = Store(tmp_path)
+    with store.connection() as db:
+        assert db.execute("SELECT count(*) FROM story_documents").fetchone()[0] == 1
+    reader = store.session(session["id"], view="reader")
+    assert reader["messages"][0]["snapshot"]["content"]["document"] == {"name": "历史称谓"}
+    assert reader["snapshot"]["content"] == snapshot["content"]
+    archive = export_package(
+        store,
+        ExportSelection(
+            settings=False, personas=[persona["id"]], cards=[card["id"]], sessions=[session["id"]]
+        ),
     )
+    with zipfile.ZipFile(io.BytesIO(archive)) as source:
+        raw = json.loads(source.read("dataset.json"))
+    bundle = raw["sessions"][0]
+    assert bundle["documents"] == [frozen]
+    assert [m["snapshot"]["content"]["document"] for m in bundle["messages"]] == [1, 1]
+    bundle["messages"][0]["snapshot"]["content"]["document"] = 0
+    corrupt = io.BytesIO()
+    with zipfile.ZipFile(corrupt, "w") as bad:
+        bad.writestr("dataset.json", dump(raw))
+    with pytest.raises(ValueError, match="角色文档版本"):
+        read_package(corrupt.getvalue(), store)
+    payload, blobs = read_package(archive, store)
     imported = import_package(store, payload, blobs)
     restored = store.session(imported["sessions"][0])
+    assert restored["snapshot"]["content"] == snapshot["content"]
     message = restored["messages"][0]
     assert restored["head"] == message["id"] != first["id"]
     assert restored["persona_data"]["id"] == imported["personas"][0]

@@ -416,8 +416,15 @@ async def test_index_job_publishes_incremental_counts(tmp_path, monkeypatch):
         assert job["total_entries"] == 2
         with manager.store.connection() as db:
             assert db.execute("SELECT count(*) FROM retrieval_vectors").fetchone()[0] == 1
+        entries = [entry for _, entry in missing]
+        partial, absent = engine.dense_vectors(entries, ["one", "two"], "cfg", "s")
+        assert absent == missing[1:] and partial[0][0] == "a"
         finish_second.set()
         await manager.tasks[job["id"]]
+        complete, absent = engine.dense_vectors(entries, ["one", "two"], "cfg", "s")
+        assert not absent and [key for key, _ in complete] == ["a", "b"]
+        assert complete[0][1] is partial[0][1]
+        assert complete[1][1]["vectors"].tolist() == [[1.0]]
         assert job["completed_entries"] == 2
         assert job["status"] == "complete"
     finally:

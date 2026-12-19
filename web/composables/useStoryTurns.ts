@@ -71,7 +71,7 @@ export function useStoryTurns(
   const draftBreaks = ref<number[]>([]);
   const draftSegments = computed(() => splitStorySegments(draft.value, draftBreaks.value));
   const trace = ref<TraceEvent[]>([]);
-  let events: EventSource | undefined;
+  let events: ReturnType<typeof observeTurn> | undefined;
   /** Turn actions are reachable only while a turn is shown. */
   function currentTurn(): TurnRecord {
     if (!activeTurn.value) throw new Error('没有进行中的回合');
@@ -463,11 +463,22 @@ export function useStoryTurns(
       async () => {
         try {
           const settingsSync = syncTurnSettings();
-          const [turn, updated]: [TurnRecord, Session] = await Promise.all([
+          const { messages, head, revision } = openStory();
+          const query = new URLSearchParams({ reader: 'true' });
+          if (head && messages.at(-1)?.id === head) {
+            query.set('after_message', head);
+            query.set('base_revision', String(revision));
+          }
+          const [turn, result]: [TurnRecord, Session & { messages_after?: string }] = await Promise.all([
             api(`/turns/${id}?reader=true`),
-            api(`/sessions/${sid}?reader=true`),
+            api(`/sessions/${sid}?${query}`),
           ]);
           if (!ownsTurn()) return;
+          const { messages_after, ...updated } = result;
+          if (messages_after) {
+            if (messages_after !== head) throw Error('返回的阅读进度与当前分支不匹配，请重新打开对话。');
+            updated.messages = updated.messages.length ? [...messages, ...updated.messages] : messages;
+          }
           const restorePosition = captureReplyPosition();
           const completedReply = turn.status === 'committed' ? lastAssistant(updated.messages) : null;
           activeTurn.value = turn;

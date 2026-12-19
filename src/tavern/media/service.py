@@ -7,6 +7,7 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from functools import partial
 
+from tavern.core.async_io import run_io as file_io
 from tavern.core.errors import NotFound
 from tavern.media import storage
 from tavern.media.config import validate_frozen_voice
@@ -14,21 +15,6 @@ from tavern.media.providers import ADAPTERS, connection, reference_bytes
 from tavern.storage.store import Conflict
 
 MEDIA_ENABLED = "json_extract(s.media_config, '$.' || j.kind || '.enabled') = 1"
-
-
-async def file_io(operation, *args):
-    """Cancellation must not leave a file reader or SQLite publisher behind."""
-    task = asyncio.create_task(asyncio.to_thread(operation, *args))
-    interrupted = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            interrupted = True
-    result = task.result()
-    if interrupted:
-        raise asyncio.CancelledError
-    return result
 
 
 class MediaService:

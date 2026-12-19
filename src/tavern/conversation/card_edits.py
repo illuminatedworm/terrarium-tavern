@@ -10,6 +10,7 @@ from tavern.conversation.update_review import finish_turn
 from tavern.core.errors import NotFound
 from tavern.core.models import CardSync, ContentEdit, SessionWorldbooks, TurnRequest
 from tavern.storage.message_copy import copy_snapshot
+from tavern.storage.snapshot_documents import SnapshotDocuments
 from tavern.storage.store import Conflict, Store, uid
 from tavern.storage.worldbooks import read as read_worldbook
 from tavern.story.state import read_story_state
@@ -29,8 +30,8 @@ def edit_source(store: Store, sid: str) -> dict:
         if reply is None:
             raise ValueError("请先选择有开场白或角色回复的对话进度")
         policy = row["policy"] or store.settings_document(db=db).story.policy
-    message = dict(reply)
-    snapshot = json.loads(message.pop("snapshot"))
+        message = dict(reply)
+        snapshot = SnapshotDocuments(db, sid).decode(message.pop("snapshot"))
     read_story_state(snapshot)
     for field in ("story_segments", "auxiliary"):
         message[field] = json.loads(message[field])

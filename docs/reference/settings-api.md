@@ -122,6 +122,17 @@ Content-Type: application/json
 | `PUT /api/sessions/{sid}/messages/{mid}/version` | 指定目标 `head` 与 `expected_revision`。仅允许切换最新回复的同轮版本 |
 | `DELETE /api/sessions/{sid}/lore-injections/{anchor_id}/{entry_id}` | 请求体传 `expected_revision`。条目编号作为 URL 路径末段编码，可包含斜杠 |
 
+以下会话写入支持可选的 `changes_only=true`。省略时仍返回完整会话。页面按原修订号合并更新，读回结果和当前进度不匹配时重新加载阅读视图。
+
+| 相对 `/api/sessions/{sid}` 的接口 | 精简响应 |
+|---|---|
+| `PUT /story/tools` | 会话 ID、新修订号、实际禁用项及本次修改的结果字段设置和传输开关 |
+| `PUT /story/plot`、`POST /story/new-context` | 会话 ID、新修订号。规划返回开关及本次写入的 `plot`，换窗返回 `window` 和生效的缓存断点及原因。这两个字段在会话中分别归属 `snapshot.story.plot` 和 `snapshot.story.window` |
+| `PUT /compact-auto` | 新修订号和 `compact_auto` |
+| `PUT /channel-origin`、`PUT /model`、`PUT /media`、媒体参考图的新增与编辑接口 | 会话 ID、修订号、渠道与模型、上下文方式、工具选项、调查开关、媒体序号和生效的媒体配置。选择剧情模型不增加剧情修订号 |
+
+回合结束后，`GET /api/sessions/{sid}?reader=true` 可附带已显示的 `after_message` 和 `base_revision`。修订号和末条消息都不变，或恰好追加了一次完整交流时，响应带 `messages_after`，`messages` 只包含该位置之后的消息，沿用原分支的楼层编号。没有 `messages_after` 时应整体替换列表。脚本已授权、修订号跳变、分支不匹配或重生成时返回完整阅读列表。
+
 切换版本和移除注入时，查询参数 `reader=true` 返回与 `GET /api/sessions/{sid}?reader=true` 相同的[阅读数据](../design/story.md)。顶层 `snapshot` 保留完整当前状态，单条历史消息仅带展示所需字段。省略这些可选查询参数时沿用完整响应。
 
 会话的 `kemini` 是创建时固定的布尔值（`POST /api/sessions` 的可选字段，默认 `false`），只允许 `channel_origin` 为 `standard`。会话更新接口不能修改它；分支与数据包原样继承，导入时按同样约束校验。剧情消息的 `auxiliary` 为 `{kind: thinking|disclaimer|extra, text: string}[]`，旧消息为空列表；`kemini_auxiliary` SSE 事件的 `items` 替换当前响应的辅助记录，沿用事件序号去重。
@@ -232,6 +243,7 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 | 26 | Chat Completions 生图配置和任务 |
 | 27 | 参谋 agent 按渠道保存默认模型来源，移除近期剧情轮数。旧包导入时同步移除该选项 |
 | 28 | 支持开写后的原文交付和段号。旧工具调用、原始正文与结果保留，生成请求时再转换 |
+| 29 | 各对话的 `documents` 数组按使用顺序保存冻结角色文档。消息快照的 `content.document` 引用该数组，从 1 开始。导入拒绝无效编号和未使用的版本。旧包仍按内嵌文档读取 |
 
 - 限额：上传最多 256 MiB，解压最多 512 MiB，清单最多 64 MiB、文件最多 20000 个。
 - 导入时先核对文件与预览的 `sha256`，再校验资源哈希、记录类型和分支图。一次数据库事务创建新身份，只改写运行时持有的引用。即使变量键、正文或工具原文恰好等于旧 ID，原值也保留。导入失败时回滚数据库写入。若磁盘故障已使数据库自动回滚，可能留下未被引用的文件。
@@ -313,10 +325,10 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 
 | 格式 | 当前版本 |
 |---|---|
-| 数据库 schema | **47** |
+| 数据库 schema | **48** |
 | 设置文档 | **30** |
 | 剧情快照 `story.version` | **4**（handoff 由模型维护，不含章节手工标记） |
-| 个人数据包 | **28** |
+| 个人数据包 | **29** |
 | 剧情回合续接进度 | **14** |
 | 剧情上下文账本 | **13** |
 
@@ -374,6 +386,7 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 - **45** 为 `story_trace` 普通正文回执记录 1–3 的段号，防止旧程序把后续段落当作第一段。续接进度 version 14 保存待写状态和待补齐的旧交付，账本 version 13 区分转换前后生成的响应。个人数据包 version 28 携带新轨迹。旧数据按读取时的协议转换，不批量重写已保存的工具或正文。
 - **46** 将 `turns.preview` 中的上下文预览原样迁入 `turn_previews`，再移除旧列。流式追加只更新正文草稿、分段边界及事件。完整回合详情仍返回 `preview`，阅读视图省略该字段。日志清理和审核拒绝沿用原有保留规则。设置、剧情快照、续接进度和个人数据包格式不变。
 - **47** 将待续咨询的冻结剧情从 `advisor_runs.frozen_story` 移至 `advisor_frozen_stories`，媒体事件序号从 `sessions.media_sequence` 移至 `media_sequences`。两者都随所属记录删除。会话接口和个人数据包仍使用原字段 `media_sequence`，分支和导入的故事继承原序号后各自递增。新索引支持按时间读取最近任务、检查互斥状态、定位回合输入、按回复顺序读取工具记录和按更新时间领取媒体任务。设置、剧情快照、续接进度和个人数据包版本不变。
+- **48** 按会话将消息及变更记录中的冻结角色文档归入 `story_documents`。只有完全相同的文档复用版本，保留原字段顺序。快照在库内用会话内编号引用该版本，分支只复制选中进度所用的文档。参谋 agent 的新冻结剧情独立保存所需版本，旧咨询仍可续接。个人数据包升至 version 29。会话接口及模型读取仍还原原文，`story.version`、设置和回合续接进度格式不变。
 
 ### 设置格式变更
 

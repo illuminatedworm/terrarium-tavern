@@ -5,6 +5,7 @@ import time
 
 from tavern.core.errors import NotFound
 from tavern.storage.branch_history import BRANCH_MESSAGES, branch_history
+from tavern.storage.snapshot_documents import SnapshotDocuments, unpack_history
 from tavern.storage.store import Conflict, dump, new_snapshot, sql_bytes
 from tavern.story.state import read_story_state
 
@@ -160,7 +161,7 @@ class AdvisorStore:
             snapshot = new_snapshot()
             snapshot["story"]["window"]["id"] = empty_window or sid
         elif preview:
-            snapshot = json.loads(
+            snapshot = SnapshotDocuments(db, sid).decode(
                 db.execute("SELECT snapshot FROM messages WHERE id=?", (story["head"],)).fetchone()[0]
             )
         else:
@@ -194,7 +195,13 @@ class AdvisorStore:
                 FROM branch b JOIN messages m ON m.id=b.id WHERE b.id IN (SELECT value FROM json_each(?))""",
             (sid, head, sid, dump(list(ids))),
         )
-        return {r["id"]: source_hash(dict(r), json.loads(r["removed"])) for r in rows}
+        documents = SnapshotDocuments(db, sid)
+        return {
+            r["id"]: source_hash(
+                {"model": r["model"], "snapshot": documents.decode(r["snapshot"])}, json.loads(r["removed"])
+            )
+            for r in rows
+        }
 
     @staticmethod
     def ensure(db, sid, expected=None):
@@ -260,12 +267,15 @@ class AdvisorStore:
             if result["progress"] is not None:
                 if frozen is None:
                     raise Conflict("缺少本次咨询冻结的剧情，无法继续；请从备份恢复或丢弃本次进度")
-                result["progress"]["story"] = json.loads(frozen)
+                story = json.loads(frozen)
+                if "documents" in story:
+                    unpack_history(story, advisor=True)
+                result["progress"]["story"] = story
         return result
 
     def event(self, rid, kind, payload, *, db=None):
         if db is None:
-            with self.store.connection() as connection:
+            with self.store.publishing(rid) as connection:
                 return self.event(rid, kind, payload, db=connection)
         db.execute(
             "INSERT INTO advisor_events(run,kind,payload,created) VALUES (?,?,?,?)",

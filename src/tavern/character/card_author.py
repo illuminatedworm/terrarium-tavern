@@ -11,6 +11,8 @@ from tavern.character.editor_config import SYSTEM as SYSTEM
 from tavern.character.editor_guides import SKILL_ENTRIES, target_labels
 from tavern.character.editor_run import EditorRun, PendingWrite
 from tavern.character.editor_runtime_config import editor_runtime_config
+from tavern.core.async_io import run_io
+from tavern.core.models import CardAuthorRequest
 from tavern.core.provider import make_provider, require_model_connection
 from tavern.storage.store import Conflict, dump, uid
 
@@ -26,6 +28,11 @@ class CardAuthorService:
         await asyncio.gather(*(self.cancel(rid) for rid in list(self.tasks)), return_exceptions=True)
 
     def submit(self, wid, request, *, legacy=True):
+        return self.start(self.accept(wid, request, legacy=legacy))
+
+    def accept(
+        self, wid: str, request: CardAuthorRequest, *, legacy: bool = True
+    ) -> tuple[dict, EditorRun | None]:
         rid = uid()
         payload = request.model_dump()
         payload["_legacy"] = legacy
@@ -35,7 +42,7 @@ class CardAuthorService:
                 "SELECT id FROM card_edit_runs WHERE workspace=? AND operation=?", (wid, request.operation_id)
             ).fetchone()
             if prior:
-                return self.edits.run(prior[0])
+                return self.edits.run(prior[0]), None
             workspace = self.edits.check(db, wid, request.expected_revision, idle=False)
             if db.execute(
                 "SELECT 1 FROM card_edit_runs WHERE workspace=? AND status IN ('queued','running')", (wid,)
@@ -103,6 +110,13 @@ class CardAuthorService:
         except Exception as error:
             self.edits.stop_run(rid, "error", str(error))
             raise
+        return self.edits.run(rid), owner
+
+    def start(self, accepted: tuple[dict, EditorRun | None]) -> dict:
+        result, owner = accepted
+        if owner is None:
+            return result
+        rid = result["id"]
         task = asyncio.create_task(self.run(rid, owner))
         self.tasks[rid] = task
 
@@ -114,7 +128,7 @@ class CardAuthorService:
                 self.edits.stop_run(rid, "cancelled", "已停止，可继续或丢弃本轮")
 
         task.add_done_callback(finished)
-        return self.edits.run(rid)
+        return result
 
     async def cancel(self, rid):
         self.edits.stream_state(rid)
@@ -129,8 +143,8 @@ class CardAuthorService:
     async def run(self, rid, owner):
         provider = None
         try:
-            with self.store.connection() as db:
-                db.execute("UPDATE card_edit_runs SET status='running' WHERE id=?", (rid,))
+            if not await run_io(self.store.begin_run, "card_edit_runs", rid):
+                return
 
             def capture_request(payload):
                 stats = owner.context.image_stats()
@@ -147,11 +161,11 @@ class CardAuthorService:
             provider = (
                 self.provider_factory()
                 if self.provider_factory
-                else await make_provider(owner.cfg, capture_request)
+                else await make_provider(owner.cfg, lambda payload: run_io(capture_request, payload))
             )
             await owner.run(provider)
         except asyncio.CancelledError:
-            self.edits.stop_run(rid, "cancelled", "已停止，未提交进度保留，可继续或丢弃")
+            await run_io(self.edits.stop_run, rid, "cancelled", "已停止，未提交进度保留，可继续或丢弃")
         except Exception as error:
             # Transport timeouts/disconnects can stringify to "", which would
             # leave the failed run without any visible reason.
@@ -163,7 +177,9 @@ class CardAuthorService:
                 and owner.context.image_stats()["image_count"]
             ):
                 detail += "\n请求包含图片，请确认所选模型支持图片输入，并符合服务商的尺寸与请求大小限制。原图与本轮进度已保留。"
-            self.edits.stop_run(rid, "pending" if isinstance(error, PendingWrite) else "error", detail)
+            await run_io(
+                self.edits.stop_run, rid, "pending" if isinstance(error, PendingWrite) else "error", detail
+            )
         finally:
             if provider:
                 await provider.close()

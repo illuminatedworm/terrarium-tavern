@@ -7,6 +7,7 @@ import type { Session } from '../../lib/types';
 /** Inspector "场景" page: notes for the open branch. */
 const props = defineProps<{
   session: Session;
+  active: boolean;
   locked: boolean;
   loreDisabled: boolean;
 }>();
@@ -26,6 +27,6 @@ const summary = computed(() => {
       <button :disabled="loreDisabled" @click="emit('edit-lore')">编辑对话世界书</button>
       <p class="scene-summary">{{ summary }}</p>
     </header>
-    <StoryNotes :key="session.id" :session="session" :disabled="locked" />
+    <StoryNotes :active="active" :key="session.id" :session="session" :disabled="locked" />
   </section>
 </template>

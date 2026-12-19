@@ -5,6 +5,7 @@ import sqlite3
 from typing import Literal
 
 from tavern.core.history_refs import message_ref
+from tavern.storage.snapshot_documents import SnapshotDocuments
 
 BRANCH_MESSAGES = (
     "WITH RECURSIVE branch(id,parent,role) AS ("
@@ -23,14 +24,8 @@ READER_COLUMNS = """
     m.auxiliary,m.story_segments,m.ooc,
     (SELECT json_group_object(key,value) FROM json_each(m.snapshot)
         WHERE key IN ('state','scopes','lore_injections')) AS snapshot,
-    CASE WHEN json_type(m.snapshot,'$.content.document')='object' THEN
-        CASE WHEN ? AND instr(m.display,'<') THEN json_extract(m.snapshot,'$.content.document')
-        ELSE (SELECT json_group_object(key,value) FROM json_each(m.snapshot,
-            CASE WHEN coalesce(json_extract(m.snapshot,'$.content.document.spec'),'')!=''
-            AND json_type(m.snapshot,'$.content.document.data')='object'
-            THEN '$.content.document.data' ELSE '$.content.document' END)
-            WHERE key IN ('name','nickname')) END
-    END AS document"""
+    json_extract(m.snapshot,'$.content.document') AS document"""
+
 
 # Legacy lore replay checks removal markers at their original message. The rest of
 # context compilation uses the current head snapshot, even for historical macros.
@@ -65,6 +60,26 @@ def branch_path(db: sqlite3.Connection, sid: str, head: str | None) -> list[sqli
     return _path({row["id"]: row for row in rows}, head)
 
 
+def reader_prefix(
+    db: sqlite3.Connection, sid: str, head: str | None, revision: int, base: tuple[str, int]
+) -> list[dict]:
+    """Reuse only the exact old head or one ordinary exchange appended to it."""
+    previous, seen = base
+    if not previous or revision - seen not in (0, 1):
+        return []
+    path = branch_path(db, sid, head)
+    if revision == seen:
+        return [dict(m) for m in path] if head == previous else []
+    if (
+        len(path) < 3
+        or path[-3]["id"] != previous
+        or path[-2]["role"] != "user"
+        or path[-1]["role"] != "assistant"
+    ):
+        return []
+    return [dict(m) for m in path[:-2]]
+
+
 def version_group(graph: dict, message: sqlite3.Row | dict) -> tuple[str, str | None]:
     parent = graph.get(message["parent"])
     if parent is not None and parent["role"] == "user":
@@ -80,6 +95,7 @@ def branch_history(
     scripts: bool = False,
     *,
     replay_reply: str | None = None,
+    reader_offset: int = 0,
 ) -> list[dict]:
     if not head:
         return []
@@ -90,16 +106,17 @@ def branch_history(
             "SELECT id,parent,role FROM messages WHERE session=? ORDER BY created,rowid", (sid,)
         )
         graph = {row["id"]: row for row in rows}
-        path = _path(graph, head)
+        path = _path(graph, head)[reader_offset:]
+    if not path:
+        return []
     branch = {row["id"]: None for row in path}
     ids = json.dumps(list(branch))
     columns = {"reader": READER_COLUMNS, "preview": PREVIEW_COLUMNS, "turn": TURN_COLUMNS, "full": "m.*"}[
         view
     ]
     params = (ids, sid)
-    if view == "reader":
-        params = (scripts, *params)
-    elif view == "turn":
+    documents = SnapshotDocuments(db, sid)
+    if view == "turn":
         user = next((m["parent"] for m in path if m["id"] == replay_reply), None) if replay_reply else None
         params = (user, *params)
     for row in db.execute(
@@ -109,7 +126,11 @@ def branch_history(
         message = dict(row)
         message["snapshot"] = json.loads(message["snapshot"])
         if view == "reader" and (document := message.pop("document")) is not None:
-            message["snapshot"]["content"] = {"document": json.loads(document)}
+            message["snapshot"]["content"] = {
+                "document": documents.display(document, scripts=scripts and "<" in message["display"])
+            }
+        elif view in ("full", "turn"):
+            documents.resolve(message["snapshot"])
         message["story_segments"] = json.loads(message["story_segments"])
         if view != "preview":
             message["auxiliary"] = json.loads(message["auxiliary"])
@@ -135,7 +156,7 @@ def branch_history(
     for row in graph.values():
         if row["role"] == "assistant":
             versions.setdefault(version_group(graph, row), []).append(row["id"])
-    for position, message in enumerate(result, 1):
+    for position, message in enumerate(result, reader_offset + 1):
         message["ref"] = message_ref(position)
         if message["role"] == "assistant":
             siblings = versions[version_group(graph, message)]

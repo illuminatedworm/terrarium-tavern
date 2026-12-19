@@ -70,8 +70,15 @@ it('replays tool preambles, rejected previews and terminal replacements without 
   expect(events.reduce(turnDraft, '')).toBe('脚本处理后的完整正文');
 });
 
-it('ignores stale observer chunks and terminal events after switching sessions', () => {
+it('batches replay within a frame and ignores stale chunks and end events after switching sessions', () => {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  let stream!: Source;
   class Source {
+    constructor() {
+      stream = this;
+    }
     onmessage?: (event: { data: string }) => void;
     end?: () => void;
     close = vi.fn();
@@ -84,22 +91,34 @@ it('ignores stale observer chunks and terminal events after switching sessions',
   const token = scope.enter();
   let draft = '';
   const end = vi.fn(async () => {});
-  const stream = observeTurn(
+  const observer = observeTurn(
     'first',
     () => scope.owns(token),
     (event) => {
       draft = turnDraft(draft, event);
     },
     end,
-  ) as unknown as Source;
+  );
   const chunk = { data: JSON.stringify({ seq: 1, kind: 'text', payload: { text: '临时正文' } }) };
   stream.onmessage!(chunk);
   stream.onmessage!(chunk);
   expect(draft).toBe('临时正文');
-  scope.enter();
-  stream.onmessage!({ data: JSON.stringify({ seq: 2, kind: 'text_reset', payload: { text: '' } }) });
-  stream.end!();
+  const send = (seq: number, text: string) =>
+    stream.onmessage!({ data: JSON.stringify({ seq, kind: 'text', payload: { text } }) });
+  send(2, '第一');
+  send(2, '重复');
+  send(3, '帧');
+  expect(frames).toHaveLength(1);
   expect(draft).toBe('临时正文');
+  frames.shift()!(0);
+  expect(draft).toBe('临时正文第一帧');
+  send(4, '迟到');
+  scope.enter();
+  frames.shift()!(1);
+  stream.onmessage!({ data: JSON.stringify({ seq: 5, kind: 'text_reset', payload: { text: '' } }) });
+  stream.end!();
+  expect(draft).toBe('临时正文第一帧');
   expect(stream.close).toHaveBeenCalledOnce();
   expect(end).not.toHaveBeenCalled();
+  observer.close();
 });

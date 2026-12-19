@@ -17,6 +17,7 @@ from tavern.conversation.cache_breakpoint import model_messages
 from tavern.conversation.context import macros, wrap_lorebook
 from tavern.conversation.regeneration import reply_for_regeneration
 from tavern.conversation.variable_rules import collect_variable_rules
+from tavern.core.async_io import run_io
 from tavern.core.cache_policy import fingerprint
 from tavern.core.context_usage import exceeds
 from tavern.core.history_refs import message_ref
@@ -198,43 +199,43 @@ class StoryAgent:
     async def save_progress(self, *, script_mirror=None):
         if script_mirror is None:
             script_mirror = await self.script.call("snapshot")
-        return self.store.save_story_progress(
-            self.tid,
-            {
-                "version": PROGRESS_VERSION,
-                "media": self.media.saved(),
-                "user": self.user_message,
-                "output_id": self.output_id,
-                "snapshot": self.snapshot,
-                "document": self.document,
-                "script_mirror": script_mirror,
-                "continuation": self.continuation,
-                "new_trace": self.new_trace,
-                "retrieval_query": self.retrieval_query,
-                "must_rollover": self.must_rollover,
-                "patch_state_done": self.patch_state_done,
-                "story": self.story,
-                "story_format": self.story_format,
-                "model_completed": self.model_completed,
-                "awaiting_story": self.awaiting_story,
-                "replay_submission": self.replay_submission,
-                "resume_reason": self.resume_reason,
-                "legacy_protocol": self.legacy_protocol,
-                # Each recovered result is checkpointed before the next unpaired call.
-                "replay_speech_voice": self.tools.replay_speech_voice,
-                "variable_rules": self.variable_rules,
-                "exiting": sorted(self.exiting),
-                "tool_reads": copy.deepcopy(self.tools.reads.records),
-                "request_context": self.request_context.saved(),
-                "provider_origin": response_origin(self.settings),
-            },
-        )
+        return await run_io(self.store.save_story_progress, self.tid, self.progress_record(script_mirror))
+
+    def progress_record(self, script_mirror: dict) -> dict:
+        return {
+            "version": PROGRESS_VERSION,
+            "media": self.media.saved(),
+            "user": self.user_message,
+            "output_id": self.output_id,
+            "snapshot": self.snapshot,
+            "document": self.document,
+            "script_mirror": script_mirror,
+            "continuation": self.continuation,
+            "new_trace": self.new_trace,
+            "retrieval_query": self.retrieval_query,
+            "must_rollover": self.must_rollover,
+            "patch_state_done": self.patch_state_done,
+            "story": self.story,
+            "story_format": self.story_format,
+            "model_completed": self.model_completed,
+            "awaiting_story": self.awaiting_story,
+            "replay_submission": self.replay_submission,
+            "resume_reason": self.resume_reason,
+            "legacy_protocol": self.legacy_protocol,
+            # Each recovered result is checkpointed before the next unpaired call.
+            "replay_speech_voice": self.tools.replay_speech_voice,
+            "variable_rules": self.variable_rules,
+            "exiting": sorted(self.exiting),
+            "tool_reads": copy.deepcopy(self.tools.reads.records),
+            "request_context": self.request_context.saved(),
+            "provider_origin": response_origin(self.settings),
+        }
 
     async def stop_for_user(self, code: str, reason: str) -> Never:
         """A terminal response never becomes an automatic paid correction loop."""
         self.model_completed = False
         self.resume_reason = reason
-        self.restore_preview()
+        await self.restore_preview()
         await self.save_progress()
         raise TurnError(code, reason + "；草稿未提交，继续时保留已完成的工作")
 
@@ -287,7 +288,7 @@ class StoryAgent:
             self.source_history[-1] = source
         all_auxiliary = [*(self.story["auxiliary"] if self.story else []), *auxiliary]
         self.story = {"content": text, "auxiliary": all_auxiliary, "breaks": breaks}
-        self.preview.replace(text, breaks=breaks)
+        await self.preview.replace(text, breaks=breaks)
         if auxiliary:
             self.event("kemini_auxiliary", {"items": all_auxiliary})
         return {
@@ -347,8 +348,8 @@ class StoryAgent:
             return "none"
         return "auto"
 
-    def restore_preview(self):
-        self.preview.replace(
+    async def restore_preview(self):
+        await self.preview.replace(
             self.story["content"] if self.story else "",
             breaks=self.story["breaks"] if self.story else [],
         )
@@ -595,7 +596,7 @@ class StoryAgent:
 
             # Maintenance may await the provider. Claim mail after it, using the
             # same live authorization as the tool catalog and the narrative request.
-            compiled = self.compile() if compact else None
+            compiled = await run_io(self.compile) if compact else None
             if compiled is not None and (
                 compiled["_compact_stale"]
                 or step == 0
@@ -616,7 +617,7 @@ class StoryAgent:
                     continue
                 compiled = None
             if compiled is None:
-                compiled = self.compile()
+                compiled = await run_io(self.compile)
             if self.must_rollover and not any(
                 tool_spec(t)["name"] == "new_context" for t in self.definitions
             ):
@@ -625,6 +626,9 @@ class StoryAgent:
                 )
             # Preserve the final runtime frames even if the first model request fails.
             await self.save_progress(script_mirror=mirror)
+            # A permission change can land while the worker commits the checkpoint.
+            if self.novel and self.novel_sources() != sources:
+                continue
             return compiled
 
     async def rebuild_compaction(self, provider, compiled):
@@ -651,7 +655,8 @@ class StoryAgent:
                 added = await self.retrieve(
                     story_of(self.request.text, self.request.ooc), source="auto", ooc=self.request.ooc
                 )
-            publish_input_ready(
+            await run_io(
+                publish_input_ready,
                 self.store,
                 self.tid,
                 self.user_message,
@@ -667,7 +672,7 @@ class StoryAgent:
             )
             if self.resumed:
                 if self.story is not None:
-                    self.restore_preview()
+                    await self.restore_preview()
                 await self.resume_tools()
                 if self.model_completed:
                     return await self.finished_text()
@@ -697,7 +702,7 @@ class StoryAgent:
                 if provider_factory
                 else await make_provider(
                     self.settings,
-                    lambda payload: self.event("provider_request", payload),
+                    lambda payload: run_io(self.event, "provider_request", payload),
                     request_context=self.request_context,
                 )
             )
@@ -711,7 +716,7 @@ class StoryAgent:
 
             provider.request_observer = observe_request if self.novel else request_observer
             provider.operation_purpose = "narrative"
-            provider.failed_usage_capture = lambda payload: self.event("usage", payload)
+            provider.failed_usage_capture = lambda payload: run_io(self.event, "usage", payload)
             if hasattr(provider, "request_context"):
                 provider.request_context = self.request_context
                 self.request_context.bind(response_origin(provider.settings, provider.key))
@@ -784,7 +789,7 @@ class StoryAgent:
                     "parallel_tool_calls": self.settings.story_config.parallel_tool_calls
                     and not self.must_rollover,
                 }
-                self.restore_preview()
+                await self.restore_preview()
                 try:
                     messages = provider_messages(provider, model_messages(compiled), self.settings)
                     # Compaction can send requests too; only this narrative/tool
@@ -822,7 +827,8 @@ class StoryAgent:
                     )
                 calls = getattr(provider, "last_tool_calls", []) or []
                 completion = provider.last_completion
-                self.event(
+                await run_io(
+                    self.event,
                     "story_response",
                     {
                         "content": response.content or "",
@@ -933,14 +939,14 @@ class StoryAgent:
                 if self.model_completed or (self.must_rollover and completion.action == "end"):
                     return await self.finished_text(batch_failed=batch_failed)
                 if self.story is None:
-                    self.preview.replace("")
+                    await self.preview.replace("")
             raise TurnError("BUDGET_EXHAUSTED", "本回合已达到模型调用上限，草稿未提交；换窗不会重置调用额度")
         finally:
             failure = sys.exception()
             try:
                 if self.story is not None or self.preview.text:
                     # Failed later segments must not obscure the accepted prefix.
-                    self.restore_preview()
+                    await self.restore_preview()
             except Exception as error:
                 if failure is None:
                     raise
@@ -1025,7 +1031,7 @@ class StoryAgent:
                 "name": name,
                 "arguments": arguments,
             }
-            self.event("story_tool_started", activity)
+            await run_io(self.event, "story_tool_started", activity)
             tool_started = time.perf_counter()
             previous_document = self.document
             legacy_receipt = None

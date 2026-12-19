@@ -162,6 +162,16 @@ async def test_session_reader_preserves_historical_rendering_data(story):
             full, reader = full_response.json(), reader_response.json()
             assert full["messages"][2]["snapshot"] == snapshot
             assert {**reader, "messages": full["messages"]} == full
+            query = {"reader": "true", "after_message": message["id"], "base_revision": 1}
+            tail = (await client.get(f"/api/sessions/{sid}", params=query)).json()
+            assert tail.pop("messages_after") == message["id"]
+            assert tail == {**reader, "messages": reader["messages"][3:]}
+            query.update(after_message=reader["head"], base_revision=2)
+            unchanged = (await client.get(f"/api/sessions/{sid}", params=query)).json()
+            assert unchanged == {**reader, "messages": [], "messages_after": reader["head"]}
+            # A stale head must never splice this reply onto a different branch.
+            query.update(after_message=original["messages"][0]["id"], base_revision=1)
+            assert (await client.get(f"/api/sessions/{sid}", params=query)).json() == reader
             assert [item["id"] for item in reader["messages"]] == [item["id"] for item in full["messages"]]
             assert reader["messages"][2]["snapshot"] == {
                 "content": {"document": {"name": card["name"], "nickname": "旧称"}},

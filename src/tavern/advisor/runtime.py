@@ -33,6 +33,7 @@ from tavern.advisor.story_window import (
     question_position,
 )
 from tavern.advisor.tools import AdvisorTools, definitions
+from tavern.core.async_io import run_commit, run_io
 from tavern.core.context_usage import context_overflow, exceeds
 from tavern.core.message_adapter import provider_messages
 from tavern.core.model_selection import ModelSelection
@@ -40,6 +41,7 @@ from tavern.core.provider import make_provider, require_model_connection
 from tavern.novel.storage import NovelStore
 from tavern.scripting.native_response import completion_message, message_digest
 from tavern.scripting.request_context import ProviderRequestContext, configure_operation, response_origin
+from tavern.storage.snapshot_documents import pack_history
 from tavern.storage.store import Conflict, dump, uid
 from tavern.storage.stream_text import TextStream
 from tavern.web.client import WebTools
@@ -345,7 +347,10 @@ class AdvisorService:
                 payload["image_authorization"] = offer["token"]
             mutable = {k: v for k, v in progress.items() if k != "story"}
             mutable["story_revision"] = progress["story"]["revision"]
-            encoded_progress, encoded_story = dump(mutable), dump(progress["story"])
+            encoded_progress, encoded_story = (
+                dump(mutable),
+                dump(pack_history(progress["story"], advisor=True)),
+            )
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if prior := prior_operation(db):
@@ -404,32 +409,27 @@ class AdvisorService:
     async def run(self, owner):
         provider = None
         try:
-            with self.store.connection() as db:
-                # A second client can stop a queued task while its accepted snapshot
-                # is crossing from the request worker to the event loop.
-                if not db.execute(
-                    "UPDATE advisor_runs SET status='running' WHERE id=? AND status='queued'", (owner.rid,)
-                ).rowcount:
-                    return
+            if not await run_io(self.store.begin_run, "advisor_runs", owner.rid):
+                return
             if owner.model_completed:
                 # A stopped terminal batch or failed commit needs only its
                 # unpaired tool results and local writes, never another reply.
                 owner.event("started", {})
                 await owner.execute_pending()
-                owner.finish()
+                await run_commit(owner.finish)
                 return
             provider = self.provider_factory() if self.provider_factory else await make_provider(owner.cfg)
             await owner.run(provider)
         except asyncio.CancelledError:
-            self.fail(owner.rid, "cancelled", "已停止，可继续或丢弃本次咨询")
+            await run_io(self.fail, owner.rid, "cancelled", "已停止，可继续或丢弃本次咨询")
         except Exception as error:
-            self.fail(owner.rid, "error", str(error))
+            await run_io(self.fail, owner.rid, "error", str(error))
         finally:
             if provider:
                 await provider.close()
 
     def fail(self, rid, status, message):
-        with self.store.connection() as db:
+        with self.store.publishing(rid) as db:
             # A late cancellation during provider.close() cannot undo a commit.
             changed = db.execute(
                 "UPDATE advisor_runs SET status=?,error=? WHERE id=? AND status IN ('queued','running')",
@@ -490,7 +490,7 @@ class AdvisorRun:
             # Never re-sign an older opaque checkpoint with a newly assigned handle map.
             self.context = {}
         self.web_session = WebSession(
-            config.web.mode, cfg, "advisor", self.event, failed=progress.get("web_fallback", False)
+            config.web.mode, cfg, "advisor", self.stream_event, failed=progress.get("web_fallback", False)
         )
         legacy = "legacy_recent_exchanges" in request
         self.base_definitions = definitions(novel=bool(self.novel_access), legacy=legacy)
@@ -515,8 +515,11 @@ class AdvisorRun:
             cache_key=str(UUID(self.sid)) if self.story["advisor_window"]["same_origin"] else None,
         )
 
+    async def stream_event(self, kind, payload):
+        await self.reply_text.flush()
+        await run_io(self.event, kind, payload)
+
     def event(self, kind, payload):
-        self.reply_text.flush()
         if kind == "web_activity":
             self.web_events.append(copy.deepcopy(payload))
         if kind == "web_sources":
@@ -611,7 +614,7 @@ class AdvisorRun:
         self.calls += 1
 
     async def prepare_context(self, provider):
-        compiled = self.compiled()
+        compiled = await run_io(self.compiled)
         usage = compiled["context_usage"]
         # A resumed consultation may have been checked before its last request
         # was rejected. Reconsider that new evidence without repeating a
@@ -646,7 +649,7 @@ class AdvisorRun:
             }
         ]
 
-        def save_partial(summary_value, checkpoint_value, through_value):
+        async def save_partial(summary_value, checkpoint_value, through_value):
             self.context = {
                 "identity": context_identity(self.cfg, self.config),
                 "reference_epoch": self.reference_epoch,
@@ -657,7 +660,7 @@ class AdvisorRun:
                 "strategy": self.config.context_strategy,
                 "created": time.time(),
             }
-            self.save()
+            await run_io(self.save)
 
         async def summarize(rows, previous):
             messages = (
@@ -684,7 +687,7 @@ class AdvisorRun:
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("咨询整理没有返回有效摘要")
             text = self.view.restore(text)
-            save_partial(text, [], rows[-1]["seq"])
+            await save_partial(text, [], rows[-1]["seq"])
             return text
 
         from tavern.conversation.compaction import checkpoint_items, opaque_message
@@ -720,7 +723,7 @@ class AdvisorRun:
                         if not next_checkpoint:
                             raise ValueError("服务端未返回有效参谋 agent 压缩状态，未继续咨询")
                         checkpoint = [item for item in next_checkpoint if item.get("type") != "message"]
-                        save_partial("", checkpoint, rows[-1]["seq"])
+                        await save_partial("", checkpoint, rows[-1]["seq"])
                     else:
                         summary = await summarize(rows, summary)
                     break
@@ -732,9 +735,9 @@ class AdvisorRun:
                     end = position + max(1, (end - position) // 2)
             size = end - position
             position = end
-        save_partial(summary, checkpoint, old[-1]["seq"])
+        await save_partial(summary, checkpoint, old[-1]["seq"])
         self.context_prepared = True
-        self.save()
+        await run_io(self.save)
         self.event(
             "compacted",
             {"through": old[-1]["seq"], "summary": summary, "strategy": self.config.context_strategy},
@@ -756,10 +759,10 @@ class AdvisorRun:
             except Exception as error:
                 result = {"error": self.view.text(str(error))}
             self.trace.append({"role": "tool", "tool_call_id": call["id"], "content": dump(result)})
-            self.save()
+            await run_io(self.save)
             self.event("tool_finished", {"tool": name, "call_id": call["id"], "result": result})
         self.pending = None
-        self.save()
+        await run_io(self.save)
 
     def reply(self):
         """Prose from every response of this consultation, in order; tools may sit between."""
@@ -825,7 +828,7 @@ class AdvisorRun:
             trace[-1]["web_activity"] = copy.deepcopy(self.web_events)
         if trace and self.web_sources:
             trace[-1]["web_sources"] = copy.deepcopy(self.web_sources)
-        with self.store.connection() as db:
+        with self.store.publishing(self.rid) as db:
             db.execute("BEGIN IMMEDIATE")
             self.data.ensure(db, self.sid)
             if self.preference is not None:
@@ -865,7 +868,7 @@ class AdvisorRun:
             )
 
     async def run(self, provider):
-        configure_operation(provider, self.request_context, self.event, "advisor")
+        configure_operation(provider, self.request_context, self.stream_event, "advisor")
         self.event("started", {})
         previous_through = self.context.get("through")
         previous_purpose = getattr(provider, "operation_purpose", "advisor")
@@ -875,7 +878,8 @@ class AdvisorRun:
         finally:
             provider.operation_purpose = previous_purpose
         if self.request.get("compact"):
-            self.commit(
+            await run_commit(
+                self.commit,
                 "咨询上下文整理完成。"
                 if self.context.get("through") != previous_through
                 else "当前没有可退出的旧咨询，原文保持完整。",
@@ -889,7 +893,7 @@ class AdvisorRun:
         # already the request. Each later projection serves both stats and
         # the next call, with no await between compilation and reuse.
         if compiled is None:
-            compiled = self.compiled()
+            compiled = await run_io(self.compiled)
         self.report_context(compiled)
         for _ in range(max(0, self.config.max_steps - self.calls)):
             if exceeds(compiled["context_usage"], self.cfg.context_tokens):
@@ -897,7 +901,7 @@ class AdvisorRun:
                     "context_warning",
                     {"message": "上次实测输入超过窗口上限；新增内容尚未计量，仍完整发送已选资料。"},
                 )
-            self.save()
+            await run_io(self.save)
             self.event("response_started", {"reply": self.view.restore(self.reply())})
             self.request_slot()
             chunks = self.web_session.chat(
@@ -905,7 +909,7 @@ class AdvisorRun:
                 provider_messages(provider, compiled["runtime_messages"], self.cfg),
                 self.base_definitions,
                 extra_body={"parallel_tool_calls": self.story["advisor_window"]["parallel_tool_calls"]},
-                on_fallback=lambda: self.web_fallback(provider),
+                on_fallback=lambda: run_io(self.web_fallback, provider),
             )
             text = await self.reply_text.collect(chunks)
             calls = getattr(provider, "last_tool_calls", []) or []
@@ -944,11 +948,11 @@ class AdvisorRun:
             self.pending = assistant if calls else None
             # Preserve complete text-only answers too. If the commit fails,
             # an explicit resume can retry locally without paying for a rewrite.
-            self.save()
+            await run_io(self.save)
             if calls:
                 await self.execute_pending()
-            compiled = self.compiled()
+            compiled = await run_io(self.compiled)
             self.report_context(compiled)
             if ended:
-                return self.finish()
+                return await run_commit(self.finish)
         raise ValueError("本次调用额度已用完，可继续咨询；待保存偏好尚未生效")

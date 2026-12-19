@@ -87,6 +87,7 @@ import {
   createSessionController,
   createStoryComposer,
   createTurnControls,
+  savedSession,
   StaleView,
   storyEditsKey,
   useStoryEdits,
@@ -203,12 +204,14 @@ const settingsChannel = ref<Channel>();
 async function classifyChannel(channel: Channel) {
   const sid = session.value?.id;
   try {
-    const updated = await api(
-      `/sessions/${sid}/channel-origin`,
+    const token = viewScope.current();
+    const saved = await viewApi(
+      `/sessions/${sid}/channel-origin?changes_only=true`,
       { channel_origin: channel, expected_revision: openStory().revision },
       'PUT',
     );
-    applyFullSession(updated);
+    const updated = await savedSession(openStory(), saved);
+    if (viewScope.owns(token)) applyFullSession(updated);
     await refreshSessions();
   } catch (e: any) {
     notify(e.message);
@@ -293,13 +296,13 @@ async function selectStoryModel(selection: ConversationModelSelection) {
   modelSaving.value = true;
   try {
     const result = await viewApi(
-      `/sessions/${sid}/model`,
+      `/sessions/${sid}/model?changes_only=true`,
       { expected_revision: openStory().revision, selection },
       'PUT',
     );
     if (viewScope.owns(token) && session.value?.id === sid) {
-      session.value = result;
-      await refreshContextStats();
+      const updated = await savedSession(session.value, result, 0);
+      if (viewScope.owns(token)) applyFullSession(updated);
     }
   } catch (e: any) {
     if (viewScope.owns(token)) error.value = e.message;
@@ -2315,6 +2318,7 @@ useTimedError(error);
           />
           <SceneInspector
             v-show="inspectorTab === 'scene'"
+            :active="inspectorTab === 'scene' && !layout.rightCollapsed && !panel"
             :session="session"
             :locked="notesLocked"
             :lore-disabled="busy || activeTurn?.status === 'awaiting_review'"

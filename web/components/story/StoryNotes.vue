@@ -9,7 +9,7 @@ import ContextStrategyControls from './ContextStrategyControls.vue';
 import StoryPlot from './StoryPlot.vue';
 import { historyRefLabel } from '../../lib/storyHistory';
 
-const props = defineProps<{ session: Session; disabled: boolean }>();
+const props = defineProps<{ session: Session; disabled: boolean; active?: boolean }>();
 const edits = inject(storyEditsKey)!;
 const records = ref<any>(null);
 const loadedRevision = ref<number | null>(null);
@@ -47,7 +47,14 @@ async function refreshNotes() {
 const notes = computed(() =>
   (records.value?.notes || []).filter((n: any) => showArchived.value || n.status === 'active'),
 );
-watch(() => [props.session.id, props.session.revision], refreshNotes, { immediate: true });
+watch(
+  [() => props.session.id, () => props.session.revision, () => props.active],
+  ([id, revision, active]) => {
+    if (active !== false && (displayedSession !== id || loadedRevision.value !== revision))
+      void refreshNotes();
+  },
+  { immediate: true },
+);
 // Keep the previous view while refreshing, but only act on a successfully read revision.
 const canSwitch = computed(
   () =>

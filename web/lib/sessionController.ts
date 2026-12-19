@@ -76,9 +76,32 @@ type StoryEdit =
   | { kind: 'plot'; enabled?: boolean; content?: string }
   | { kind: 'new-context'; keep_recent: number };
 
+type SessionChange = Pick<Session, 'id' | 'revision'> &
+  Partial<Session> & {
+    plot?: Session['snapshot']['plot'];
+    window?: Session['snapshot']['window'];
+  };
+
+/** Another tab can advance the story between saving and reading settings.
+ * Only patch a known revision. Otherwise reload the matching branch too. */
+export async function savedSession(current: Session, saved: SessionChange, advance = 1): Promise<Session> {
+  if (current.id !== saved.id) throw new StaleView('已切换对话，操作结果保留在原对话。');
+  if (saved.messages) return saved as Session;
+  if (current.revision + advance !== saved.revision) return api(`/sessions/${current.id}?reader=true`);
+  const { plot, window, ...fields } = saved;
+  const result = { ...current, ...fields };
+  if (plot || window) {
+    const story = { ...current.snapshot.story };
+    if (plot) story.plot = plot;
+    if (window) story.window = window;
+    result.snapshot = { ...current.snapshot, story };
+  }
+  return result;
+}
+
 /** The story owns the write, even if its inspector or dialog closes before the response. */
 export function useStoryEdits(
-  session: () => Pick<Session, 'id' | 'revision'> | null,
+  session: () => Session | null,
   view: ReturnType<typeof createSessionController>,
   apply: (value: Session) => void,
   report: (message: string) => void,
@@ -97,11 +120,14 @@ export function useStoryEdits(
     const token = view.current();
     saving.value = true;
     try {
-      const updated: Session = await view.request(
-        `/sessions/${sid}/story/${kind}`,
+      const saved = await view.request(
+        `/sessions/${sid}/story/${kind}?changes_only=true`,
         { expected_revision: revision, ...change },
         kind === 'new-context' ? 'POST' : 'PUT',
       );
+      const current = session();
+      if (!current || !view.owns(token)) throw new StaleView('已切换对话。');
+      const updated = await savedSession(current, saved);
       if (view.owns(token)) apply(updated);
       return updated;
     } catch (error) {

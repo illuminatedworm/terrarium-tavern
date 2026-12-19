@@ -14,6 +14,7 @@ import {
   type ModelKey,
 } from '../../lib/media';
 import type { Session } from '../../lib/types';
+import { savedSession } from '../../lib/sessionController';
 import Icon from '../common/Icon.vue';
 import MediaGenerationFields from '../settings/MediaGenerationFields.vue';
 import RoleVoiceTable from './RoleVoiceTable.vue';
@@ -149,7 +150,9 @@ async function saveRequest(path: string, body: unknown, method = 'POST') {
   busy.value = true;
   error.value = '';
   try {
-    const updated: Session = await api('/sessions/' + props.session.id + '/media' + path, body, method);
+    const saved = await api(`/sessions/${props.session.id}/media${path}?changes_only=true`, body, method);
+    if (disposed) return false;
+    const updated = await savedSession(props.session, saved);
     if (disposed) return false;
     emit('saved', updated);
     if (!path) {

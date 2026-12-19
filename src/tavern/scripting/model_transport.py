@@ -5,13 +5,14 @@ import copy
 import hashlib
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 
 import httpx
 from kohakuterrarium.llm.base import BaseLLMProvider, ChatResponse, LLMConfig, NativeToolCall
 from openai import AsyncOpenAI
 
+from tavern.core.async_io import call_hook, run_io, settled_call
 from tavern.core.cache_policy import (
     effective_retention,
     endpoint,
@@ -59,23 +60,6 @@ from tavern.scripting.sent_breakpoints import APIS, FIELD, SentBreakpoints, mark
 from tavern.scripting.sse import stream_events
 
 
-async def _meter_write(operation, *args, **kwargs):
-    """Finish one worker-owned transaction before propagating cancellation.
-
-    Cancelling to_thread cannot stop its SQLite transaction. The caller must
-    install the returned sequence or clear its completed sample before raising
-    the deferred cancellation, including when stop is requested more than once.
-    """
-    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
-    cancelled = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as error:
-            cancelled = error
-    return task.result(), cancelled
-
-
 class ModelTransport(BaseLLMProvider):
     def __init__(self, settings, key, capture=None, *, http_client=None, request_context=None):
         super().__init__(
@@ -109,7 +93,7 @@ class ModelTransport(BaseLLMProvider):
         self._request_count = 0
         self.last_response_record = {}
         self.response_capture = None
-        self.failed_usage_capture: Callable[[dict], None] | None = None
+        self.failed_usage_capture: Callable[[dict], Awaitable[None] | None] | None = None
         self._prepare_story_preview({})
         self.request_observer: Callable[[httpx.Request], None] | None = None
         self._response_headers = {}
@@ -163,7 +147,7 @@ class ModelTransport(BaseLLMProvider):
             meter, current, lane, sequence = sample
             # A definite size rejection stays usable as window pressure;
             # cancellation and other failures restore the previous record.
-            _, cancellation = await _meter_write(
+            _, cancellation = await settled_call(
                 meter.fail,
                 current,
                 lane,
@@ -507,7 +491,7 @@ class ModelTransport(BaseLLMProvider):
         return body, diagnostic, resource
 
     async def _capture(self, messages, tools, body, diagnostic, url, request=None):
-        from tavern.core.context_usage import describe, exceeds, meter_lane
+        from tavern.core.context_usage import describe, meter_lane
 
         meter = self.settings._context_meter
         request_usage = None
@@ -559,15 +543,22 @@ class ModelTransport(BaseLLMProvider):
             lane = meter_lane(self.settings, purpose)
             # One short transaction per request: begin() also reports the
             # observation it replaces, so no separate read precedes the send.
-            (sequence, request_usage), cancellation = await _meter_write(meter.begin, sample, lane)
+            (sequence, request_usage), cancellation = await settled_call(meter.begin, sample, lane)
             self._context_sample = (meter, sample, lane, sequence)
             if cancellation is not None:
                 raise cancellation
         self._request_count += 1
         if request is not None and self.request_observer is not None:
             self.request_observer(request)
-        if not self.capture:
-            return
+        if self.capture:
+            # Large native continuations require a full redacted, detached log record.
+            # Build it off the event loop and publish it before sending any request.
+            payload = await run_io(self._request_log, tools, body, diagnostic, url, request, request_usage)
+            await call_hook(self.capture, payload)
+
+    def _request_log(self, tools, body, diagnostic, url, request, request_usage) -> dict:
+        from tavern.core.context_usage import exceeds
+
         cfg = self.settings
         wire = request_preview(body)
         wire_messages = wire.get("messages", wire.get("input", wire.get("contents", [])))
@@ -597,7 +588,7 @@ class ModelTransport(BaseLLMProvider):
         serialized = json.dumps(payload, ensure_ascii=False)
         if len(self.key) >= 8:
             serialized = serialized.replace(self.key, "[REDACTED]")
-        self.capture(json.loads(serialized))
+        return json.loads(serialized)
 
     async def _send(self, messages, tools, stream, kwargs):
         cfg, api = self.settings, self.settings.api_mode
@@ -850,7 +841,7 @@ class ModelTransport(BaseLLMProvider):
         self.last_context_identity = None
         if sample:
             meter, current, lane, sequence = sample
-            observation, cancellation = await _meter_write(
+            observation, cancellation = await settled_call(
                 meter.finish, current, lane, sequence, self._last_usage, payload
             )
             self._context_sample = None
@@ -882,7 +873,7 @@ class ModelTransport(BaseLLMProvider):
             "completion": {"action": self.last_completion.action, "reason": self.last_completion.reason},
         }
         if self.response_capture:
-            self.response_capture(copy.deepcopy(self.last_response_record))
+            await call_hook(self.response_capture, copy.deepcopy(self.last_response_record))
         if cancellation is not None:
             # The provider already returned this usage. Keep its accounting
             # even when cancellation arrived while persisting the observation.
@@ -892,7 +883,7 @@ class ModelTransport(BaseLLMProvider):
     async def chat_complete_with_preview(
         self,
         messages,
-        on_text: Callable[[str], None] | None,
+        on_text: Callable[[str], Awaitable[None] | None] | None,
         *,
         on_usage: Callable[[int, dict, dict, str | None], None] | None = None,
         **kwargs,
@@ -928,7 +919,7 @@ class ModelTransport(BaseLLMProvider):
             async with aclosing(self._consume_stream(messages, **kwargs)) as chunks:
                 async for chunk in chunks:
                     if on_text:
-                        on_text(chunk)
+                        await call_hook(on_text, chunk)
             return self._completed_response
         return await self._complete_request(messages, **kwargs)
 

@@ -365,20 +365,31 @@ async def test_plot_regeneration_fork_export_and_legacy_import(story, tmp_path):
         await service.close()
 
 
-async def test_plot_api_edits_pause_clear_catalog_and_conflicts(story):
+async def test_plot_api_edits_pause_clear_catalog_and_conflicts(story, monkeypatch):
     store, session = story
     app = create_app(store.root)
     path = f"/api/sessions/{session['id']}/story"
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-            state = (await client.get(path)).json()
+            # Opening these side panels and updating an outline must not expand every frozen card.
+            with monkeypatch.context() as patch:
+                patch.setattr(app.state.store, "session", lambda *a, **kw: pytest.fail("loaded full history"))
+                state = (await client.get(path)).json()
+                assert (await client.get(path + "/tools")).is_success
+                response = await client.put(
+                    path + "/plot?changes_only=true",
+                    json={"expected_revision": 0, "enabled": True, "content": "玩家大纲"},
+                )
             assert not state["plot_enabled"] and state["plot"] == {"text": "", "revision": 0}
             assert state["plot_tokens"] == store.settings().story_config.plot_tokens
-            response = await client.put(
-                path + "/plot", json={"expected_revision": 0, "enabled": True, "content": "玩家大纲"}
-            )
             assert response.status_code == 200, response.text
             current = response.json()
+            assert current == {
+                "id": session["id"],
+                "revision": 1,
+                "plot_enabled": True,
+                "plot": {"text": "玩家大纲", "revision": 1},
+            }
             catalog = (await client.get(path + "/tools")).json()["tools"]
             tool = next(t for t in catalog if t["name"] == "write_plot")
             assert tool["enabled"] and tool["available"] and tool["controlled_by"] == "plot_enabled"

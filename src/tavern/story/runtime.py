@@ -6,6 +6,7 @@ import copy
 from tavern.character.cards import regex_scripts
 from tavern.conversation.regeneration import turn_start
 from tavern.conversation.update_review import finish_turn
+from tavern.core.async_io import run_commit, run_io
 from tavern.core.cache_policy import fingerprint
 from tavern.core.errors import NotFound
 from tavern.core.model_view import STATE_METADATA
@@ -14,6 +15,7 @@ from tavern.core.provider import require_model_connection
 from tavern.core.story_segments import split_segments
 from tavern.scripting.runtime import ScriptRuntime
 from tavern.scripting.story_display import transform_display
+from tavern.storage.snapshot_documents import SnapshotDocuments
 from tavern.storage.store import dump, uid
 from tavern.story.agent import StoryAgent
 from tavern.story.delivery import StoryFormat
@@ -36,6 +38,9 @@ class StoryRuntime:
         self.novel = NovelService(store)
 
     def submit(self, sid, request):
+        return self.start(self.accept(sid, request))
+
+    def accept(self, sid: str, request: TurnRequest) -> tuple[dict, StoryFormat | None]:
         # The worker freezes the branch after admission. Model preflight only
         # needs the conversation's routing, tool permissions and delivery format.
         session = self.store.model_session(sid)
@@ -48,8 +53,13 @@ class StoryRuntime:
         if self.provider_factory is None and not (resumed or {}).get("model_completed"):
             require_model_connection(settings)
         tid, created = self.store.create_turn(sid, request)
-        if created:
-            self.tasks[tid] = asyncio.create_task(self.run(tid, new_story_format(session, settings)))
+        return self.store.turn(tid), new_story_format(session, settings) if created else None
+
+    def start(self, accepted: tuple[dict, StoryFormat | None]) -> dict:
+        record, story_format = accepted
+        tid = record["id"]
+        if story_format is not None:
+            self.tasks[tid] = asyncio.create_task(self.run(tid, story_format))
 
             def completed(task):
                 if task.cancelled():
@@ -60,7 +70,7 @@ class StoryRuntime:
                     self.tasks.pop(key, None)
 
             self.tasks[tid].add_done_callback(completed)
-        return self.store.turn(tid)
+        return record
 
     async def close(self):
         for task in self.tasks.values():
@@ -72,12 +82,17 @@ class StoryRuntime:
         self.prefix_debug.clear()
 
     async def cancel(self, tid):
+        if tid not in self.tasks:
+            # A second client can stop a just-admitted turn before start() installs
+            # its task. If the worker claimed it first, cancel that task below.
+            await run_io(self.store.stop_turn, tid, "cancelled", "用户取消，草稿未提交", {}, queued_only=True)
         task = self.tasks.get(tid)
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if self.store.turn_status(tid) == "awaiting_review":
-            self.store.reject_review(tid)
+        status = await asyncio.to_thread(self.store.turn_status, tid)
+        if status == "awaiting_review":
+            await run_io(self.store.reject_review, tid)
 
     async def initialize_session(self, sid):
         from tavern.scripting.opening import prepare_opening
@@ -93,7 +108,12 @@ class StoryRuntime:
         with self.store.connection() as db:
             db.execute(
                 "UPDATE messages SET snapshot=?,model=?,display=? WHERE id=?",
-                (dump(greeting["snapshot"]), greeting["model"], greeting["display"], greeting["id"]),
+                (
+                    SnapshotDocuments(db, sid).encode(greeting["snapshot"]),
+                    greeting["model"],
+                    greeting["display"],
+                    greeting["id"],
+                ),
             )
             if new_opening and not has_variables:
                 # Publish the defaults with the initialized opening, preserving any newer user settings.
@@ -143,7 +163,11 @@ class StoryRuntime:
                 start = turn_start(session, request)
                 history, reused, before = start.history, start.reused_user, start.snapshot
                 request.text, request.ooc = start.text, start.ooc
-                progress = self.store.story_progress(tid)
+                progress = (
+                    await asyncio.to_thread(self.store.story_progress, tid)
+                    if request.resume_turn_id
+                    else None
+                )
                 snapshot = copy.deepcopy(progress["snapshot"] if progress else before)
                 card = session["card_data"]
                 document = copy.deepcopy(
@@ -151,11 +175,17 @@ class StoryRuntime:
                     if progress
                     else (snapshot.get("content") or {}).get("document", card["document"])
                 )
-                self.store.set_turn(tid, status="running")
-                self.store.story_cache.begin(
-                    session["id"], tid, settings, session["snapshot"], resume=request.resume_turn_id
+                if not await run_io(self.store.begin_run, "turns", tid):
+                    return
+                await run_io(
+                    self.store.story_cache.begin,
+                    session["id"],
+                    tid,
+                    settings,
+                    session["snapshot"],
+                    resume=request.resume_turn_id,
                 )
-                self.store.event(tid, "started", {"purpose": "story"})
+                await run_io(self.store.event, tid, "started", {"purpose": "story"})
                 script_card = {**card, "document": document}
                 manifest = await self.dependencies.resolve(script_card) if card["permission"] else None
 
@@ -164,7 +194,7 @@ class StoryRuntime:
 
                 async def host(method, args):
                     if method == "log":
-                        self.store.event(tid, "script_log", args)
+                        await run_io(self.store.event, tid, "script_log", args)
                         return None
                     if method == "cancel":
                         return False
@@ -344,11 +374,11 @@ class StoryRuntime:
                     "story_trace": agent.new_trace,
                     "media": agent.media.saved(),
                 }
-                agent.preview.replace(text, breaks=raw_breaks)
-                finish_turn(self.store, tid, session, pending, snapshot)
+                await agent.preview.replace(text, breaks=raw_breaks)
+                await run_commit(finish_turn, self.store, tid, session, pending, snapshot)
         except asyncio.CancelledError as error:
             message = "\n".join(["用户取消，草稿未提交", *getattr(error, "__notes__", [])])
-            self.store.stop_turn(tid, "cancelled", message, {})
+            await run_io(self.store.stop_turn, tid, "cancelled", message, {})
         except Exception as error:
             if isinstance(error, TimeoutError) and deadline.expired():
                 error = TurnError(
@@ -356,7 +386,8 @@ class StoryRuntime:
                     f"本次运行达到 {settings.story_config.max_duration_seconds} 秒总时限；草稿未提交，可显式继续。",
                 )
             message = "\n".join([str(error) or type(error).__name__, *getattr(error, "__notes__", [])])
-            self.store.stop_turn(
+            await run_io(
+                self.store.stop_turn,
                 tid,
                 "error",
                 message,

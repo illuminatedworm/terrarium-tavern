@@ -1,11 +1,11 @@
 """User-visible handoff/notes and explicit recovery from a full window."""
 
-import copy
 from typing import Literal
 
 from fastapi import Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from tavern.conversation.cache_breakpoint import breakpoint_reason, effective_message_id
 from tavern.core.history_refs import message_positions
 from tavern.core.tokens import count_text
 from tavern.media.config import SPECS as MEDIA_SPECS
@@ -56,7 +56,7 @@ class PlotEdit(BaseModel):
 
 def register_story_routes(app, store, context_operations=None):
     @app.put("/api/sessions/{sid}/channel-origin")
-    def classify_legacy(sid: str, edit: dict):
+    def classify_legacy(sid: str, edit: dict, changes_only: bool = False):
         from tavern.core.channels import CHANNELS
 
         if edit.get("channel_origin") not in CHANNELS:
@@ -74,12 +74,13 @@ def register_story_routes(app, store, context_operations=None):
             )
             if result.rowcount != 1:
                 raise Conflict("渠道归属已经确定或会话已改变，不能跨渠道修改")
-        return store.session(sid)
+        return store.session_controls(sid) if changes_only else store.session(sid)
 
     @app.get("/api/sessions/{sid}/story/tools")
     def list_tools(sid: str, update_variables: bool = False, allow_content_edit: bool = False):
-        session = store.session(sid)
-        settings = store.session_settings(session).for_role("story")
+        document = store.settings_document()
+        session = store.session_controls(sid, settings_document=document)
+        settings = store.session_settings(session, document=document).for_role("story")
         active = tool_definitions(session, settings.story_config, settings=settings)
         defined_tools = {tool_spec(t)["name"] for t in active}
         # Authorization only affects UI execution indicators, never the catalog.
@@ -127,8 +128,7 @@ def register_story_routes(app, store, context_operations=None):
         }
 
     @app.put("/api/sessions/{sid}/story/tools")
-    def save_tools(sid: str, edit: ToolSettings):
-        session = store.session(sid)
+    def save_tools(sid: str, edit: ToolSettings, changes_only: bool = False):
         if "write_story" in edit.disabled_tools:
             raise ValueError("write_story 是正文交付工具，不能关闭")
         if set(edit.disabled_tools) - set(SPECS):
@@ -145,13 +145,10 @@ def register_story_routes(app, store, context_operations=None):
             raise ValueError("资料调查工具由「调查」页的总开关统一控制")
         if set(edit.disabled_tools) & MEDIA_SPECS.keys():
             raise ValueError("媒体工具由会话设置的配音与生图开关统一控制")
-        options = (
-            session["tool_result_options"] if edit.tool_result_options is None else edit.tool_result_options
-        )
-        options = dict(options)
+        options = edit.tool_result_options
         if any(
             name not in RESULT_FIELDS or set(fields) - set(RESULT_FIELDS[name])
-            for name, fields in options.items()
+            for name, fields in (options or {}).items()
         ):
             raise ValueError("未知的工具返回选项")
         with store.connection() as db:
@@ -166,12 +163,12 @@ def register_story_routes(app, store, context_operations=None):
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
             result = db.execute(
-                "UPDATE sessions SET disabled_tools=?,tool_result_options=?,"
+                "UPDATE sessions SET disabled_tools=?,tool_result_options=coalesce(?,tool_result_options),"
                 "unicode_story=COALESCE(?,unicode_story),revision=revision+1 "
                 "WHERE id=? AND revision=?",
                 (
                     dump(sorted(set(edit.disabled_tools))),
-                    dump(options),
+                    dump(options) if options is not None else None,
                     edit.unicode_story,
                     sid,
                     edit.expected_revision,
@@ -179,6 +176,14 @@ def register_story_routes(app, store, context_operations=None):
             )
             if result.rowcount != 1:
                 raise Conflict("会话已改变，请刷新后重试")
+        if changes_only:
+            return {
+                "id": sid,
+                "revision": edit.expected_revision + 1,
+                "disabled_tools": sorted(set(edit.disabled_tools)),
+                **({"unicode_story": edit.unicode_story} if edit.unicode_story is not None else {}),
+                **({"tool_result_options": options} if options is not None else {}),
+            }
         return store.session(sid)
 
     @app.post("/api/sessions/{sid}/story/activity")
@@ -217,7 +222,7 @@ def register_story_routes(app, store, context_operations=None):
 
     @app.get("/api/sessions/{sid}/story")
     def story_details(sid: str):
-        session = store.session(sid)
+        session = store.story_outline(sid)
         state = story_state(session["snapshot"])
         tools = store.settings_document().story.tools
         positions = message_positions(session["messages"]) if state["notes"] else {}
@@ -239,9 +244,9 @@ def register_story_routes(app, store, context_operations=None):
         }
 
     @app.put("/api/sessions/{sid}/story/plot")
-    def edit_plot(sid: str, edit: PlotEdit):
-        session = store.session(sid)
-        snapshot = copy.deepcopy(session["snapshot"])
+    def edit_plot(sid: str, edit: PlotEdit, changes_only: bool = False):
+        session = store.story_outline(sid)
+        snapshot = session["snapshot"]
         if edit.content is not None:
             if not session["head"]:
                 raise ValueError("空白故事尚无可保存规划的剧情节点；可以先开启功能，再发送一条消息")
@@ -273,19 +278,26 @@ def register_story_routes(app, store, context_operations=None):
                 raise Conflict("会话已改变，请刷新后重试；未提交的规划仍可保留")
             if edit.content is not None:
                 db.execute(
-                    "UPDATE messages SET snapshot=? WHERE id=? AND session=?",
-                    (dump(snapshot), session["head"], sid),
+                    "UPDATE messages SET snapshot=json_set(snapshot,'$.story',json(?)) WHERE id=? AND session=?",
+                    (dump(state), session["head"], sid),
                 )
+        if changes_only:
+            return {
+                "id": sid,
+                "revision": edit.expected_revision + 1,
+                "plot_enabled": enabled,
+                **({"plot": state["plot"]} if edit.content is not None else {}),
+            }
         return store.session(sid)
 
     @app.post("/api/sessions/{sid}/story/new-context")
-    def new_context(sid: str, request: ContextRollover):
-        session = store.session(sid)
+    def new_context(sid: str, request: ContextRollover, changes_only: bool = False):
+        session = store.story_outline(sid)
         if not session["head"]:
             raise ValueError("空白故事还没有可换窗的剧情节点；请先发送一条消息")
         if session["context_strategy"] == "openai_compact":
             raise ValueError("云端 compact 模式不使用 handoff；请先切回本地换窗")
-        snapshot = copy.deepcopy(session["snapshot"])
+        snapshot = session["snapshot"]
         state = story_state(snapshot)
         history = session["messages"]
         require_coverage(state["handoff"], history, rollover_start(state, history, request.keep_recent))
@@ -308,8 +320,17 @@ def register_story_routes(app, store, context_operations=None):
             if result.rowcount != 1 or request.expected_revision != session["revision"]:
                 raise Conflict("会话已改变，请刷新后重试")
             db.execute(
-                "UPDATE messages SET snapshot=? WHERE id=? AND session=?",
-                (dump(snapshot), session["head"], sid),
+                "UPDATE messages SET snapshot=json_set(snapshot,'$.story',json(?)) WHERE id=? AND session=?",
+                (dump(state), session["head"], sid),
             )
             store.story_cache.reset(db, sid)
+        if changes_only:
+            effective = effective_message_id(session)
+            return {
+                "id": sid,
+                "revision": request.expected_revision + 1,
+                "window": state["window"],
+                "cache_breakpoint_effective_id": effective,
+                "cache_breakpoint_reason": breakpoint_reason(session, effective),
+            }
         return store.session(sid)

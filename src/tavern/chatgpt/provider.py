@@ -8,6 +8,7 @@ import httpx
 
 from tavern.chatgpt import API_ROOT
 from tavern.chatgpt.errors import ChatGPTError, redact, response_error
+from tavern.core.async_io import call_hook
 from tavern.core.cache_policy import endpoint, validate_openai_cache
 from tavern.core.message_adapter import adapt_messages, adapter_snapshot
 from tavern.core.usage import observed_usage
@@ -284,7 +285,7 @@ class ChatGPTProvider(ModelTransport):
     def _request_id(self):
         return self._response_headers.get("x-request-id") or self._response_headers.get("request-id")
 
-    def _record_error(self, error, terminal=None):
+    async def _record_error(self, error, terminal=None):
         if not self.subscription:
             error.usage_url = "https://platform.openai.com/usage"
         self.last_response_record = {
@@ -326,16 +327,17 @@ class ChatGPTProvider(ModelTransport):
                     completion={"action": "incomplete", "reason": payload.get("status", "failed")},
                 )
                 if self.failed_usage_capture:
-                    self.failed_usage_capture(
+                    await call_hook(
+                        self.failed_usage_capture,
                         {
                             "usage": copy.deepcopy(billed),
                             "calls": 1,
                             "status": "failed",
                             "reason": str(error),
-                        }
+                        },
                     )
         if self.response_capture:
-            self.response_capture(copy.deepcopy(self.last_response_record))
+            await call_hook(self.response_capture, copy.deepcopy(self.last_response_record))
 
     async def _finish(self, payload):
         if self.subscription:
@@ -413,7 +415,8 @@ class ChatGPTProvider(ModelTransport):
                     "response.web_search_call.searching",
                     "response.web_search_call.completed",
                 }:
-                    event_sink(
+                    await call_hook(
+                        event_sink,
                         "web_activity",
                         {
                             "service": "openai",
@@ -461,9 +464,11 @@ class ChatGPTProvider(ModelTransport):
                 raise ChatGPTError(str(error), code="invalid_stream", request_id=self._request_id()) from None
             self._completed_response = await self._finish(payload)
             if self._last_assistant_extra_fields.get("web_sources"):
-                event_sink("web_sources", {"sources": self._last_assistant_extra_fields["web_sources"]})
+                await call_hook(
+                    event_sink, "web_sources", {"sources": self._last_assistant_extra_fields["web_sources"]}
+                )
         except ChatGPTError as error:
-            self._record_error(error, terminal)
+            await self._record_error(error, terminal)
             if self._cloud_search and search_failure(error):
                 raise WebSearchUnavailable(str(error)) from None
             raise
@@ -473,7 +478,7 @@ class ChatGPTProvider(ModelTransport):
                 code="stream_interrupted",
                 request_id=self._request_id(),
             )
-            self._record_error(error, terminal)
+            await self._record_error(error, terminal)
             raise error from None
         finally:
             if response is not None:
@@ -484,7 +489,7 @@ class ChatGPTProvider(ModelTransport):
         async with aclosing(self._consume(messages, tools, kwargs)) as chunks:
             async for chunk in chunks:
                 if on_text:
-                    on_text(chunk)
+                    await call_hook(on_text, chunk)
         return self._completed_response
 
     async def _stream_chat(self, messages, *, tools=None, **kwargs):

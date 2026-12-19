@@ -21,8 +21,10 @@ def register_context_routes(app, store, context_operations):
         return await context_operations.cancel(oid) if action == "cancel" else context_operations.resume(oid)
 
     @app.put("/api/sessions/{sid}/compact-auto")
-    def compact_auto(sid: str, edit: dict):
-        session = store.session(sid)
+    def compact_auto(sid: str, edit: dict, changes_only: bool = False):
+        session = store.model_session(sid)
         if session["channel_origin"] != "chatgpt" or type(edit.get("enabled")) is not bool:
             raise ValueError("自动压缩仅适用于官方渠道，请提供有效开关")
-        return store.update_session(sid, edit.get("expected_revision"), compact_auto=int(edit["enabled"]))
+        return store.update_session(
+            sid, edit.get("expected_revision"), compact_auto=edit["enabled"], changes_only=changes_only
+        )

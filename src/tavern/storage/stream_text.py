@@ -1,12 +1,13 @@
 """Coalesce model deltas before publishing durable, ordered reader events."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
 
-# The SSE endpoints check for events every 150 ms. Publish the first fragment
-# immediately, then bound both the delay on a quiet connection and the number
-# of tiny deltas accumulated in one loop tick from an already buffered response.
+from tavern.core.async_io import run_io
+
+# Publish the first fragment immediately, then bound the delay on a quiet connection
+# and the number of tiny deltas accumulated from an already buffered response.
 PREVIEW_INTERVAL = 0.05
 MAX_PENDING_DELTAS = 256
 
@@ -16,25 +17,34 @@ class TextStream:
         self._publish = publish
         self._pending: list[str] = []
         self._first = True
+        self._writing = asyncio.Lock()
 
-    def flush(self) -> None:
+    async def flush(self) -> None:
         """Preserve event order when a tool, search or response boundary arrives."""
-        if self._pending:
+        # A timer flush and the producer can overlap. Wait for the older transaction
+        # even with no pending text so a tool or reset cannot overtake it.
+        async with self._writing:
+            if not self._pending:
+                return
             text = "".join(self._pending)
             self._pending.clear()
-            self._publish(text, self._first)
-            self._first = False
+            first, self._first = self._first, False
+            await run_io(self._publish, text, first)
 
     @asynccontextmanager
-    async def batches(self, *, wait_for_prose: bool = False) -> AsyncIterator[Callable[[str], None]]:
+    async def batches(
+        self, *, wait_for_prose: bool = False
+    ) -> AsyncIterator[Callable[[str], Awaitable[None]]]:
         self._first = True
         timer: asyncio.Task[None] | None = None
 
         async def flush_later() -> None:
-            await asyncio.sleep(PREVIEW_INTERVAL)
-            self.flush()
+            # At most one timer and one producer can wait on a contended writer.
+            while self._pending:
+                await asyncio.sleep(PREVIEW_INTERVAL)
+                await self.flush()
 
-        def receive(text: str) -> None:
+        async def receive(text: str) -> None:
             nonlocal timer
             if not text:
                 return
@@ -42,7 +52,7 @@ class TextStream:
             if self._first and wait_for_prose and not text.strip():
                 return
             if self._first or len(self._pending) >= MAX_PENDING_DELTAS:
-                self.flush()
+                await self.flush()
             elif timer is None or timer.done():
                 timer = tasks.create_task(flush_later())
 
@@ -56,7 +66,7 @@ class TextStream:
                     if timer is not None:
                         timer.cancel()
             if not self._first:
-                self.flush()
+                await self.flush()
         except ExceptionGroup as errors:
             if len(errors.exceptions) == 1:
                 raise errors.exceptions[0] from None
@@ -78,7 +88,7 @@ class TextStream:
                         self._first = True
                     elif chunk:
                         parts.append(chunk)
-                        receive(chunk)
+                        await receive(chunk)
             finally:
-                self.flush()
+                await self.flush()
         return "".join(parts)

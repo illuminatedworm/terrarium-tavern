@@ -85,7 +85,7 @@ class EditorStore(Conversations):
 
     def event(self, rid, kind, payload, *, db=None):
         if db is None:
-            with self.store.connection() as connection:
+            with self.store.publishing(rid) as connection:
                 return self.event(rid, kind, payload, db=connection)
         db.execute(
             "INSERT INTO card_edit_events(run,kind,payload,created) VALUES (?,?,?,?)",
@@ -94,7 +94,7 @@ class EditorStore(Conversations):
 
     def stop_run(self, rid: str, status: str, error: str) -> None:
         """Publish a terminal state and its final SSE event as one fact."""
-        with self.store.connection() as db:
+        with self.store.publishing(rid) as db:
             changed = db.execute(
                 "UPDATE card_edit_runs SET status=?,error=? WHERE id=? AND status IN ('queued','running')",
                 (status, error, rid),

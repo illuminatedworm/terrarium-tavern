@@ -28,6 +28,7 @@ from tavern.search.retrieval_config import ModelProfile
 from tavern.storage.legacy_lore import upgrade_card_record, upgrade_snapshot
 from tavern.storage.legacy_story import OLD_SESSION_FIELDS, supported_package_story, upgrade_package_story
 from tavern.storage.message_copy import copy_snapshot, copy_trace
+from tavern.storage.snapshot_documents import SnapshotDocuments, pack_history, unpack_history
 from tavern.storage.store import Conflict, dump, insert_row, uid, write_blob
 from tavern.storage.worldbooks import read_defaults, write_defaults
 
@@ -36,7 +37,7 @@ MAX_UNPACKED = 512 * 1024 * 1024
 MAX_DATASET = 64 * 1024 * 1024
 MAX_FILES = 20000
 FORMAT = "terrarium-tavern-personal-data"
-PACKAGE_VERSION = 28
+PACKAGE_VERSION = 29
 JSON_FIELDS = {
     "worldbooks": {"book"},
     "cards": {"resources", "document", "report"},
@@ -280,7 +281,10 @@ def export_package(store, selection):
                         (identity,),
                     ).fetchone()
                     bundle["adapter"] = decoded("message_adapter_configs", adapter) if adapter else None
-                    package[table].append(bundle)
+                    documents = SnapshotDocuments(db, identity)
+                    for message in bundle["messages"]:
+                        documents.resolve(message["snapshot"])
+                    package[table].append(pack_history(bundle))
     resources = blobs | novel_files.keys()
     if len(resources) + 1 > MAX_FILES:
         raise ValueError("数据包文件数量超过 20000 个，请分批导出")
@@ -640,6 +644,7 @@ def validate_package(store, package, blobs):
             ):
                 raise ValueError("对话用户角色无效")
             messages = bundle["messages"]
+            validated_documents = set()
             by_id = {}
             for message in messages:
                 if package["version"] < 9:
@@ -697,7 +702,11 @@ def validate_package(store, package, blobs):
                 if snapshot.get("content"):
                     if package["version"] < 16:
                         upgrade_snapshot(snapshot)
-                    validate_document(snapshot["content"]["document"])
+                    document = snapshot["content"]["document"]
+                    # The decoder shares the same immutable version across all its owners.
+                    if id(document) not in validated_documents:
+                        validate_document(document)
+                        validated_documents.add(id(document))
                 for item in snapshot.get(REGISTRY, []):
                     if (
                         set(item) != {"id", "name", "revision", "entries"}
@@ -850,6 +859,11 @@ def read_package(content, store=None):
         raise ValueError("无法读取数据包，请选择完整的个人数据 ZIP") from None
     if not isinstance(package, dict):
         raise ValueError("数据包清单无效")
+    if package.get("version") == 29:
+        if not isinstance(package.get("sessions"), list):
+            raise ValueError("数据包对话清单无效")
+        for bundle in package["sessions"]:
+            unpack_history(bundle)
     if store:
         validate_package(store, package, blobs)
     return package, blobs
@@ -1018,12 +1032,11 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
                         "INSERT INTO media_sequences(session,media_sequence) VALUES (?,?)",
                         (row["id"], media_sequence),
                     )
+                documents = SnapshotDocuments(db, row["id"])
                 for message in bundle["messages"]:
-                    insert(
-                        db,
-                        "messages",
-                        imported_message(message, row["id"], message_ids, library["worldbooks"]),
-                    )
+                    copied = imported_message(message, row["id"], message_ids, library["worldbooks"])
+                    copied["snapshot"] = documents.pack(copied["snapshot"])
+                    insert(db, "messages", copied)
                 for trace in bundle.get("story_trace", []):
                     cloned = {
                         **trace,

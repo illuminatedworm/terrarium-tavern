@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from typing import Any, Literal
 
+from anyio import from_thread
 from fastapi import File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -91,7 +92,7 @@ def register_conversation_routes(app, editor):
         return editor.edits.conversations()
 
     @app.post(base)
-    async def create_conversation(payload: Create):
+    def create_conversation(payload: Create):
         return editor.edits.create_conversation(payload.title)
 
     @app.get(base + "/{wid}")
@@ -99,11 +100,11 @@ def register_conversation_routes(app, editor):
         return workspace_view(editor.edits.conversation(wid), reader)
 
     @app.put(base + "/{wid}")
-    async def rename(wid: str, payload: Title, reader: bool = False):
+    def rename(wid: str, payload: Title, reader: bool = False):
         return workspace_view(editor.edits.title(wid, payload.title, payload.expected_revision), reader)
 
     @app.put(base + "/{wid}/cache-follow")
-    async def save_cache_follow(wid: str, payload: CacheFollow, reader: bool = False):
+    def save_cache_follow(wid: str, payload: CacheFollow, reader: bool = False):
         if not follows_replies(editor_runtime_config(editor.store, wid, {})):
             raise ValueError("当前制卡模型或缓存方式不支持按回复设置断点")
         return workspace_view(
@@ -119,12 +120,12 @@ def register_conversation_routes(app, editor):
         )
 
     @app.delete(base + "/{wid}")
-    async def delete(wid: str, payload: Revision):
+    def delete(wid: str, payload: Revision):
         editor.edits.delete(wid, payload.expected_revision)
         return {"deleted": True}
 
     @app.post(base + "/{wid}/references")
-    async def attach(wid: str, payload: Reference, reader: bool = False):
+    def attach(wid: str, payload: Reference, reader: bool = False):
         return workspace_view(
             editor.edits.attach(
                 wid,
@@ -161,17 +162,17 @@ def register_conversation_routes(app, editor):
             await file.close()
 
     @app.delete(base + "/{wid}/files/{ref}")
-    async def remove_file(wid: str, ref: str, payload: Revision, reader: bool = False):
+    def remove_file(wid: str, ref: str, payload: Revision, reader: bool = False):
         from tavern.character.editor_attachments import detach_file
 
         return workspace_view(detach_file(editor.edits, wid, payload.expected_revision, ref), reader)
 
     @app.delete(base + "/{wid}/references/{ref}")
-    async def detach(wid: str, ref: str, payload: Revision, reader: bool = False):
+    def detach(wid: str, ref: str, payload: Revision, reader: bool = False):
         return workspace_view(editor.edits.remove_card(wid, ref, payload.expected_revision), reader)
 
     @app.post(base + "/{wid}/persona-references")
-    async def attach_persona(wid: str, payload: PersonaReference, reader: bool = False):
+    def attach_persona(wid: str, payload: PersonaReference, reader: bool = False):
         return workspace_view(
             editor.edits.attach_persona(
                 wid, payload.persona_id, payload.expected_revision, payload.expected_persona_version
@@ -180,7 +181,7 @@ def register_conversation_routes(app, editor):
         )
 
     @app.post(base + "/{wid}/worldbook-references")
-    async def attach_worldbook(wid: str, payload: WorldbookReference, reader: bool = False):
+    def attach_worldbook(wid: str, payload: WorldbookReference, reader: bool = False):
         return workspace_view(
             editor.edits.attach_worldbook(
                 wid, payload.worldbook_id, payload.expected_revision, payload.expected_worldbook_revision
@@ -189,11 +190,11 @@ def register_conversation_routes(app, editor):
         )
 
     @app.delete(base + "/{wid}/persona-references/{ref}")
-    async def detach_persona(wid: str, ref: str, payload: Revision, reader: bool = False):
+    def detach_persona(wid: str, ref: str, payload: Revision, reader: bool = False):
         return workspace_view(editor.edits.detach_persona(wid, ref, payload.expected_revision), reader)
 
     @app.put(base + "/{wid}/drafts/{ref}")
-    async def edit(wid: str, ref: str, payload: Document, reader: bool = False):
+    def edit(wid: str, ref: str, payload: Document, reader: bool = False):
         return workspace_view(
             editor.edits.update_card(wid, ref, payload.document, payload.expected_revision), reader
         )
@@ -206,24 +207,24 @@ def register_conversation_routes(app, editor):
         return workspace_view(editor.edits.conversation(wid), True) if reader else saved
 
     @app.put(base + "/{wid}/drafts/{ref}/portrait")
-    async def set_portrait(wid: str, ref: str, payload: PortraitChoice, reader: bool = False):
+    def set_portrait(wid: str, ref: str, payload: PortraitChoice, reader: bool = False):
         return workspace_view(
             editor.edits.set_portrait(wid, ref, payload.file_ref, payload.expected_revision), reader
         )
 
     @app.get(base + "/{wid}/portraits/{digest}")
-    async def portrait(wid: str, digest: str):
+    def portrait(wid: str, digest: str):
         path = editor.edits.portrait(wid, digest)
         if not path.is_file():
             raise HTTPException(404, "头像文件不存在")
         return FileResponse(path, media_type="image/png")
 
     @app.post(base + "/{wid}/drafts/{ref}/undo")
-    async def undo(wid: str, ref: str, payload: Revision, reader: bool = False):
+    def undo(wid: str, ref: str, payload: Revision, reader: bool = False):
         return workspace_view(editor.edits.undo_card(wid, ref, payload.expected_revision), reader)
 
     @app.post(base + "/{wid}/drafts/{ref}/reload")
-    async def reload(wid: str, ref: str, payload: Revision, reader: bool = False):
+    def reload(wid: str, ref: str, payload: Revision, reader: bool = False):
         return workspace_view(editor.edits.reload_card(wid, ref, payload.expected_revision), reader)
 
     @app.post(base + "/{wid}/drafts/{ref}/test")
@@ -235,11 +236,11 @@ def register_conversation_routes(app, editor):
         return await test_card(editor.store, item, payload.index, payload.samples)
 
     @app.post(base + "/{wid}/runs")
-    async def run(wid: str, payload: CardAuthorRequest):
-        return editor.submit(wid, payload, legacy=False)
+    def run(wid: str, payload: CardAuthorRequest):
+        return from_thread.run_sync(editor.start, editor.accept(wid, payload, legacy=False))
 
     @app.delete(base + "/{wid}/progress")
-    async def discard(wid: str, payload: Revision, reader: bool = False):
+    def discard(wid: str, payload: Revision, reader: bool = False):
         return workspace_view(editor.edits.discard(wid, payload.expected_revision), reader)
 
     @app.get(base + "/{wid}/pending-drafts")

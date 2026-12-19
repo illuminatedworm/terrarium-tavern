@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import { marked } from 'marked';
-import { parseStoryMarkdown } from '../../web/lib/storyMarkdown';
+import { parseStoryMarkdown, stableDraftEnd } from '../../web/lib/storyMarkdown';
+
+it('retains only complete draft paragraphs without changing later Markdown interpretation', () => {
+  const prefix = '中文**“引号”**。\n\n第二段。\n\n';
+  const source = prefix + '[脚注][1]\n\n[1]: https://example.org\n\n\x60\x60\x60\n未闭合\n\n正文';
+  const first = stableDraftEnd(source.slice(0, prefix.indexOf('第二段') + 1), 0);
+  const second = stableDraftEnd(source, first);
+  expect(first).toBe(prefix.indexOf('第二段'));
+  expect(second).toBe(prefix.length);
+  const parts = [source.slice(0, first), source.slice(first, second), source.slice(second)];
+  expect(parts.map((part) => parseStoryMarkdown(part)).join('')).toBe(parseStoryMarkdown(source));
+});
 
 describe('story Markdown East Asian emphasis', () => {
   it('renders quoted names next to Chinese prose without swallowing later bold spans', () => {

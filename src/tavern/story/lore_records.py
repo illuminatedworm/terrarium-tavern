@@ -8,6 +8,7 @@ from tavern.conversation.context import macros
 from tavern.core.errors import Gone, NotFound
 from tavern.core.model_view import ModelView
 from tavern.storage.lore_admissions import save_admissions, turn_directory
+from tavern.storage.snapshot_documents import SnapshotDocuments
 from tavern.story.content import entry_rows
 from tavern.story.lore import RUNTIME_LORE_SOURCE, injection_references, lore_match
 
@@ -65,7 +66,7 @@ def freeze_admissions(
 def publish_input_ready(store, tid, message, active, admissions):
     # A failed first model connection may have no progress. Save the presentation
     # and its SSE directory in one transaction before an observer can see either.
-    with store.connection() as db:
+    with store.publishing(tid) as db:
         save_admissions(db, admissions, turn=tid)
         event = {"message": message, "lore_injections": active, "lore_admissions": turn_directory(db, tid)}
         db.execute(
@@ -119,7 +120,7 @@ def message_lore_previews(store, sid: str, mid: str, anchor_id: str, *, payload:
         if not records:
             # Imported stories and old messages whose input_ready expired only have the snapshot.
             row = db.execute("SELECT snapshot FROM messages WHERE id=?", (mid,)).fetchone()
-            snapshot = json.loads(row[0])
+            snapshot = SnapshotDocuments(db, sid).decode(row[0])
             selected = [
                 r
                 for r in snapshot.get("lore_injections", ())

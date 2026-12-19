@@ -25,7 +25,7 @@ class ChannelEdit(BaseModel):
 
 def register_model_selection_routes(app, store, editor):
     @app.put("/api/sessions/{sid}/model")
-    def select_story(sid: str, edit: SelectionEdit):
+    def select_story(sid: str, edit: SelectionEdit, changes_only: bool = False):
         with store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -55,7 +55,7 @@ def register_model_selection_routes(app, store, editor):
                 (selection.model_dump_json(exclude_defaults=True), sid),
             )
             store.story_cache.change_origin(db, sid, after)
-        return store.session(sid)
+        return store.session_controls(sid) if changes_only else store.session(sid)
 
     @app.put("/api/card-author/conversations/{wid}/model")
     def select_editor(wid: str, edit: SelectionEdit, reader: bool = False):

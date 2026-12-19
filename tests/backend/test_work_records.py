@@ -1,4 +1,6 @@
+import asyncio
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from tavern.application.api import create_app
 from tavern.core.models import SessionCreate, TurnRequest
 from tavern.storage.store import uid
+from tavern.story.preview import TurnPreview
 
 
 def story(tmp_path):
@@ -95,12 +98,20 @@ async def test_event_stream_delivers_commit_that_arrives_while_sending_a_batch(t
     store = app.state.store
     tid, _ = store.create_turn(session["id"], TurnRequest(operation_id="stream", expected_revision=0))
     store.set_turn(tid, status="running")
-    store.write_turn_draft(tid, "reply")
+    thread, original = threading.get_ident(), store.write_turn_draft
+
+    def write(*args, **kwargs):
+        # A contended SQLite writer must not stall idle SSE observers or cancellation.
+        assert threading.get_ident() != thread
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "write_turn_draft", write)
+    async with TurnPreview(store, tid).segment(True) as receive:
+        await receive("reply")
     diagnostic = {"purpose": "story", "cache": {"status": "sent"}, "wire": {"input": "raw diagnostic"}}
     recorded = store.event(tid, "provider_request", diagnostic)
     endpoint = next(route.endpoint for route in app.routes if route.path == "/api/turns/{tid}/events")
     request = SimpleNamespace(headers={}, is_disconnected=AsyncMock(return_value=False))
-    monkeypatch.setattr("tavern.application.api.asyncio.sleep", AsyncMock())
     response = await endpoint(tid, request, after=0, reader=True)
     first = await anext(response.body_iterator)
     assert '"kind": "text"' in first
@@ -120,7 +131,9 @@ async def test_event_stream_delivers_commit_that_arrives_while_sending_a_batch(t
         }
         messages.append(message)
         parent = message["id"]
-    store.commit_turn(tid, {"before": session["snapshot"], "messages": messages})
+    with store.watch_events(tid) as changed:
+        await asyncio.to_thread(store.commit_turn, tid, {"before": session["snapshot"], "messages": messages})
+        await asyncio.wait_for(changed.wait(), 0.1)
     tail = [frame async for frame in response.body_iterator]
     observed = json.loads(next(frame.split("data: ", 1)[1] for frame in tail if f"id: {recorded}\n" in frame))
     assert observed["payload"] == {"purpose": "story", "cache": {"status": "sent"}}

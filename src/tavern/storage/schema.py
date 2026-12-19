@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 # Persistent database format; bump together with docs/guides/maintenance.md.
 # v47 separates frequently updated progress and counters from frozen stories and cards.
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 SETTINGS_VERSIONS = range(2, 31)
 # Columns added to sessions after schema 1, in introduction order. Missing ones are
 # appended on open; fresh databases get the original CREATE TABLE plus these.
@@ -160,6 +160,12 @@ def initialize_database(store: "Store") -> None:
                             WHERE json_type(options,'$.recent_exchanges') IS NOT NULL""")
                     else:
                         upgrade_advisor_reads(db)
+                if previous_schema < 48:
+                    from tavern.storage.snapshot_documents import migrate_documents
+
+                    # Older migrations need the inline originals, so intern documents last.
+                    migrate_documents(db)
+                    db.execute("DROP INDEX IF EXISTS messages_session")
             db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version',?)", (str(SCHEMA_VERSION),))
     store.initialize_message_adapters()
 
@@ -188,7 +194,7 @@ def _initialize_core_tables(store: "Store") -> None:
                 parent TEXT, role TEXT NOT NULL, raw TEXT NOT NULL, model TEXT NOT NULL,
                 display TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL NOT NULL,
                 retrieval_query TEXT NOT NULL DEFAULT '');
-            CREATE INDEX IF NOT EXISTS messages_session ON messages(session);
+            CREATE INDEX IF NOT EXISTS messages_timeline ON messages(session,created);
             CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY, session TEXT NOT NULL,
                 operation TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL,
                 draft TEXT NOT NULL DEFAULT '', error TEXT, pending TEXT,
@@ -237,6 +243,10 @@ def _initialize_core_tables(store: "Store") -> None:
 
 
 def _initialize_story_tables(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS story_documents (
+        session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        ref INTEGER NOT NULL CHECK(ref>0), digest TEXT NOT NULL, document TEXT NOT NULL,
+        PRIMARY KEY(session,ref), UNIQUE(session,digest))""")
     db.execute("""CREATE TABLE IF NOT EXISTS turn_previews (
         turn TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
         payload TEXT NOT NULL)""")

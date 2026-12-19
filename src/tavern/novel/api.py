@@ -212,10 +212,13 @@ def register_routes(app, service, main_runtime):
 
     @app.post("/api/sessions/{sid}/novel/stop-all")
     async def stop_all(sid: str):
-        session = store.session(sid)
-        for turn in session["turns"]:
-            if turn["status"] in {"queued", "running", "awaiting_review"}:
-                await main_runtime.cancel(turn["id"])
+        with store.connection() as db:
+            turns = db.execute(
+                "SELECT id FROM turns WHERE session=? AND status IN ('queued','running','awaiting_review')",
+                (sid,),
+            ).fetchall()
+        for turn in turns:
+            await main_runtime.cancel(turn["id"])
         for job in data.jobs(sid):
             if job["status"] == "running":
                 await service.pause(job["id"])

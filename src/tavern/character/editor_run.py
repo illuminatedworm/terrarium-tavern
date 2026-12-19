@@ -11,6 +11,7 @@ from tavern.character.editor_images import materialize_images, portrait_digest
 from tavern.character.editor_personas import apply_persona_scope
 from tavern.character.editor_tools import WRITE_TOOLS, EditorTools, tool_definitions
 from tavern.character.editor_worldbook import is_worldbook, validate_worldbook_document
+from tavern.core.async_io import run_commit, run_io
 from tavern.core.json_values import same_json
 from tavern.core.message_adapter import provider_messages
 from tavern.scripting.native_response import completion_message, message_digest
@@ -54,7 +55,7 @@ class EditorRun:
             self.cfg.card_author_config.web.mode,
             self.cfg,
             "card_author",
-            self.event,
+            self.stream_event,
             failed=bool(progress and progress.get("web_fallback")),
         )
         self.base_tools = tool_definitions(request.get("persona_access", "off"), settings=self.cfg)
@@ -86,8 +87,11 @@ class EditorRun:
         self.request_context.diagnostics = {"rebuild_reason": self.context.reason}
         self.cfg.cache_scope, self.cfg.cache_window = self.wid, self.context.epoch
 
+    async def stream_event(self, kind, payload):
+        await self.reply_text.flush()
+        await run_io(self.event, kind, payload)
+
     def event(self, kind, payload):
-        self.reply_text.flush()
         self.edits.event(self.rid, kind, payload)
 
     @staticmethod
@@ -198,7 +202,7 @@ class EditorRun:
             self.context.messages.append(result_message)
             self.trace.append(result_message)
             # State plus paired result are one persisted fact; resumes skip it.
-            self.save()
+            await run_io(self.save)
             self.event(
                 "tool_finished",
                 {
@@ -221,7 +225,7 @@ class EditorRun:
             self.request_context.window_id = self.context.epoch
             self.cfg.cache_window = self.context.epoch
             self.event("context_rollover", {"window": self.working["state"].get("window", 0)})
-        self.save()
+        await run_io(self.save)
         return batch["results"]
 
     def archived_trace(self):
@@ -258,7 +262,7 @@ class EditorRun:
             "context_stats",
             self.context.request_stats(self.context.usage()),
         )
-        with self.store.connection() as db:
+        with self.store.publishing(self.rid) as db:
             db.execute("BEGIN IMMEDIATE")
             workspace = self.edits.check(db, self.wid, self.request["expected_revision"], idle=False)
             self.tools.commit_personas(db)
@@ -315,7 +319,7 @@ class EditorRun:
             )
 
     async def run(self, provider):
-        configure_operation(provider, self.request_context, self.event, "card_author")
+        configure_operation(provider, self.request_context, self.stream_event, "card_author")
         self.event("started", {})
         if self.context.reason:
             self.event("context_baseline", self.request_context.audit())
@@ -328,10 +332,10 @@ class EditorRun:
                 break
             self.calls += 1
             self.requests += 1
-            messages = self.context.prepare()
+            messages = await run_io(self.context.prepare)
             if self.context.must_rollover:
                 self.event("context_warning", {"message": "编辑上下文达到窗口上限，要求换窗；原文仍完整保留"})
-            self.save()
+            await run_io(self.save)
             self.event("model_call", {"call": self.requests, "model": self.cfg.model})
             stats = self.context.request_stats(self.context.last_usage)
             self.event("context_stats", stats)
@@ -348,7 +352,7 @@ class EditorRun:
                 provider_messages(provider, outbound, self.cfg),
                 self.context.request_tools() if self.context.must_rollover else self.base_tools,
                 extra_body=options,
-                on_fallback=self.web_fallback,
+                on_fallback=lambda: run_io(self.web_fallback),
             )
             text = await self.reply_text.collect(chunks)
             self.event(
@@ -390,12 +394,12 @@ class EditorRun:
                     continue
                 if not text.strip():
                     raise ValueError("模型没有返回完整说明，本轮进度保留")
-                self.commit(provider, text, assistant)
+                await run_commit(self.commit, provider, text, assistant)
                 return
             self.context.messages.append(assistant)
             self.trace.append(assistant)
             self.pending_calls = {"assistant": assistant, "results": [], "forced": self.context.must_rollover}
-            self.save()
+            await run_io(self.save)
             results = await self.execute_pending()
             if ended:
                 errors = {
@@ -423,6 +427,6 @@ class EditorRun:
                 # For the workspace, even an end signal with calls needs a
                 # follow-up. Never commit a guess about the last tool result.
                 if self.legacy and text.strip() and all(c.name in WRITE_TOOLS for c in calls):
-                    self.commit(provider, text)
+                    await run_commit(self.commit, provider, text)
                     return
         raise ValueError("本次模型调用额度已用完，进度已保留；可继续或补充要求")

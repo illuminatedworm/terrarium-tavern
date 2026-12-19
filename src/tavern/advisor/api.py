@@ -1,15 +1,13 @@
 """Advisor API and reconnectable event observation."""
 
-import asyncio
-
 from anyio import from_thread
 from fastapi import Query, Request
-from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from tavern.advisor.presentation import exchange_trace, preview_view
 from tavern.advisor.runtime import AdvisorRevisionRequest, ConsultationRequest, OptionsRequest
+from tavern.application.event_stream import event_response
 from tavern.core.errors import NotFound
-from tavern.storage.store import dump
 
 
 def register_routes(app, advisor):
@@ -62,29 +60,13 @@ def register_routes(app, advisor):
 
     @app.get("/api/advisor-runs/{rid}/events")
     async def events(rid: str, request: Request, after: int = Query(0, ge=0), reader: bool = False):
-        advisor.data.run_status(rid)
+        await run_in_threadpool(advisor.data.run_status, rid)
 
-        async def stream():
-            cursor = max(after, int(request.headers.get("last-event-id", "0")))
-            while True:
-                # A terminal state read before the batch includes its final
-                # event even when the producer finishes during a previous yield.
-                try:
-                    active = advisor.data.run_status(rid) in ("queued", "running")
-                except NotFound:
-                    active = False  # Another tab may have cleared the consultation.
-                batch = advisor.data.events(rid, cursor, reader=reader)
-                for event in batch:
-                    cursor = event["seq"]
-                    yield f"id: {cursor}\ndata: {dump(event)}\n\n"
-                if len(batch) < 200 and not active:
-                    yield "event: end\ndata: {}\n\n"
-                    return
-                if await request.is_disconnected():
-                    return
-                if len(batch) < 200:
-                    await asyncio.sleep(0.15)
+        def read(cursor: int):
+            try:
+                active = advisor.data.run_status(rid) in ("queued", "running")
+            except NotFound:
+                active = False  # Another tab may have cleared the consultation.
+            return active, advisor.data.events(rid, cursor, reader=reader)
 
-        return StreamingResponse(
-            stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
-        )
+        return event_response(advisor.store, rid, request, after, read)

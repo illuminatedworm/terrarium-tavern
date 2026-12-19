@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime, timezone
 
+from tavern.core.async_io import settled_call
 from tavern.core.channels import require_channel
 from tavern.core.context_usage import bind_meter
 from tavern.core.model_view import HANDLE
@@ -537,9 +538,15 @@ class NovelService:
                 },
                 owner.state["window"]["id"],
             )
-        # The caller already has the script snapshot. There is no suspension between
-        # selecting mail and claiming it in the transaction that saves progress.
-        destroyed = await owner.save_progress(script_mirror=script_mirror)
+        # Mail can be revoked while the worker waits for SQLite. Only publish a
+        # checkpoint that claimed all newly appended packets. Settle auto-destruction
+        # before propagating a stop received while the transaction was in flight.
+        destroyed, cancelled = await settled_call(
+            self.store.save_story_progress,
+            owner.tid,
+            owner.progress_record(script_mirror),
+            required_mail={packet["seq"] for packet in packets},
+        )
         # Revoke in SQLite before cancelling any follow-up still using this job.
         for job_id in destroyed:
             self.restart_requested.discard(job_id)
@@ -548,4 +555,6 @@ class NovelService:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         self.notify()
+        if cancelled is not None:
+            raise cancelled
         return True

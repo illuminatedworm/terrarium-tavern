@@ -119,11 +119,11 @@ export function useContextOperations(session: () => any, updated: (value: any) =
     error.value = '';
     try {
       const value = await api(
-        `/sessions/${sid}/compact-auto`,
+        `/sessions/${sid}/compact-auto?changes_only=true`,
         { enabled, expected_revision: session().revision },
         'PUT',
       );
-      if (ticket === generation) updated(value);
+      if (ticket === generation && value.revision >= session().revision) updated({ ...session(), ...value });
     } catch (e: any) {
       if (ticket === generation) error.value = e.message;
     } finally {

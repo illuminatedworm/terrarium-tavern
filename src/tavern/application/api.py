@@ -6,12 +6,14 @@ from pathlib import Path
 from typing import Literal, get_args
 from urllib.parse import quote
 
+from anyio import from_thread
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from tavern.android.platform import is_android
+from tavern.application.event_stream import event_response
 from tavern.application.service import StoryService
 from tavern.character.cards import MAX_BYTES, card_view, export_card
 from tavern.core.errors import Gone, NotFound
@@ -133,8 +135,7 @@ def create_app(data_dir=None):
                 ):
                     try:
                         await run_in_threadpool(cleanup, store)
-                        service.retrieval.cache.clear()
-                        service.retrieval.dense_cache.clear()
+                        await service.retrieval.clear_caches()
                     except (OSError, Conflict):
                         pass  # In-use files are retried at the next idle pass.
                 await asyncio.sleep(3600)
@@ -279,8 +280,7 @@ def create_app(data_dir=None):
         if any(not t.done() for t in service.local_models.tasks.values()):
             raise Conflict("请先结束本地模型或索引任务")
         await run_in_threadpool(cleanup, store, vacuum=payload.get("vacuum") is True)
-        service.retrieval.cache.clear()
-        service.retrieval.dense_cache.clear()
+        await service.retrieval.clear_caches()
         return await storage()
 
     from tavern.application.settings_api import register_settings_routes
@@ -599,8 +599,15 @@ def create_app(data_dir=None):
         return await service.edit_opening(sid, edit)
 
     @app.get("/api/sessions/{sid}")
-    async def session(sid: str, reader: bool = False):
-        result = await run_in_threadpool(store.session, sid, view="reader" if reader else "full")
+    async def session(
+        sid: str, reader: bool = False, after_message: str | None = None, base_revision: int | None = None
+    ):
+        base = (
+            (after_message, base_revision) if reader and after_message and base_revision is not None else None
+        )
+        result = await run_in_threadpool(
+            store.session, sid, view="reader" if reader else "full", reader_base=base
+        )
         card = result["card_data"]
         if card["permission"] and any("<" in message.get("display", "") for message in result["messages"]):
             manifest = await service.dependencies.resolve(card)
@@ -825,8 +832,8 @@ def create_app(data_dir=None):
         return result["messages"]
 
     @app.post("/api/sessions/{sid}/turns", status_code=202)
-    async def submit(sid: str, req: TurnRequest):
-        return service.story.submit(sid, req)
+    def submit(sid: str, req: TurnRequest):
+        return from_thread.run_sync(service.story.start, service.story.accept(sid, req))
 
     @app.get("/api/turns/{tid}")
     def turn(tid: str, include_input: bool = False, reader: bool = False):
@@ -862,27 +869,13 @@ def create_app(data_dir=None):
     async def event_stream(tid: str, request: Request, after: int = 0, reader: bool = False):
         await run_in_threadpool(store.turn_status, tid)
 
-        async def stream():
-            cursor = max(after, int(request.headers.get("last-event-id", "0")))
-            while True:
-                # Read terminal state before the batch: yielding its frames can
-                # let the producer commit a final event that needs another read.
-                active = await run_in_threadpool(store.turn_status, tid) in ("queued", "running")
-                batch = await run_in_threadpool(store.events, tid, cursor, reader=reader, limit=200)
-                for event in batch:
-                    cursor = event["seq"]
-                    yield f"id: {cursor}\ndata: {dump(event)}\n\n"
-                if len(batch) < 200 and not active:
-                    yield "event: end\ndata: {}\n\n"
-                    return
-                if await request.is_disconnected():
-                    return  # Disconnecting the observer never cancels the producer.
-                if len(batch) < 200:
-                    await asyncio.sleep(0.15)
+        def read(cursor: int):
+            # State first, then events. A concurrent terminal commit must be
+            # included in this batch or cause a subsequent read.
+            active = store.turn_status(tid) in ("queued", "running")
+            return active, store.events(tid, cursor, reader=reader, limit=200)
 
-        return StreamingResponse(
-            stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
-        )
+        return event_response(store, tid, request, after, read)
 
     static = Path(__file__).parents[1] / "static"
     static.mkdir(exist_ok=True)

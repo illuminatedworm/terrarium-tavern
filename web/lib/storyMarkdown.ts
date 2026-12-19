@@ -58,6 +58,22 @@ const storyMarkdown = new Marked({
   },
 });
 
+/**
+ * Only seal complete, independent prose paragraphs. A later definition can resolve
+ * an earlier link. HTML, lists and fences can span blank lines. Leave the first
+ * ambiguous block and everything following it to the normal whole-text parser.
+ */
+export function stableDraftEnd(text: string, start: number) {
+  let end = start;
+  while (true) {
+    const separator = text.indexOf('\n\n', end);
+    if (separator < 0) return end;
+    const paragraph = text.slice(end, separator);
+    if (!paragraph || /[<\x60\r\[\]|]|^(?:[\s>#*+~_=-]|\d+[.)])/mu.test(paragraph)) return end;
+    end = separator + 2;
+  }
+}
+
 export function parseStoryMarkdown(source: string, breaks = false): string {
   return storyMarkdown.parse(source, { async: false, gfm: true, breaks });
 }

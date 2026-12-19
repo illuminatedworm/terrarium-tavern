@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import Field
 
 from tavern.character.editor_images import image_metadata
+from tavern.core.async_io import run_io
 from tavern.core.channels import Channel, provider_channel
 from tavern.core.errors import NotFound
 from tavern.media import storage
@@ -229,14 +230,19 @@ def register_routes(app, service):
         }
 
     @app.put("/api/sessions/{sid}/media")
-    async def save(sid: str, edit: ConfigEdit):
-        selection = storage.save_config(
-            store, sid, edit.expected_revision, edit.config, expected_selection=edit.expected_selection
+    async def save(sid: str, edit: ConfigEdit, changes_only: bool = False):
+        selection = await run_io(
+            storage.save_config,
+            store,
+            sid,
+            edit.expected_revision,
+            edit.config,
+            expected_selection=edit.expected_selection,
         )
         disabled = tuple(kind for kind in ("speech", "image") if not getattr(selection, kind).enabled)
         if disabled:
             await service.cancel_running(sid, disabled)
-        return store.session(sid)
+        return await asyncio.to_thread(store.session_controls if changes_only else store.session, sid)
 
     @app.post("/api/sessions/{sid}/media/jobs")
     def list_jobs(sid: str, query: MessageQuery):
@@ -269,17 +275,18 @@ def register_routes(app, service):
         )
 
     @app.post("/api/sessions/{sid}/media/references")
-    async def upload(
+    def upload(
         sid: str,
         file: UploadFile = File(...),
         expected_revision: int = Form(...),
         name: str = Form(..., min_length=1, max_length=120),
         description: str = Form(""),
+        changes_only: bool = False,
     ):
-        data = await file.read(MAX_IMAGE_BYTES + 1)
+        data = file.file.read(MAX_IMAGE_BYTES + 1)
         if len(data) > MAX_IMAGE_BYTES:
             raise ValueError("参考图不能超过 32 MiB")
-        metadata = await asyncio.to_thread(image_metadata, Path(file.filename or "").suffix.lower(), data)
+        metadata = image_metadata(Path(file.filename or "").suffix.lower(), data)
         with store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             storage.editable(db, sid, expected_revision)
@@ -296,10 +303,10 @@ def register_routes(app, service):
             )
             storage.next_sequence(db, sid)
         store.notify_media(sid)
-        return store.session(sid)
+        return store.session_controls(sid) if changes_only else store.session(sid)
 
     @app.post("/api/sessions/{sid}/media/card-reference")
-    def select_card_image(sid: str, edit: CardReference):
+    def select_card_image(sid: str, edit: CardReference, changes_only: bool = False):
         images = card_images(store, sid)
         if edit.key not in images:
             raise ValueError("图片不属于此对话的角色卡")
@@ -325,10 +332,10 @@ def register_routes(app, service):
             )
             storage.next_sequence(db, sid)
         store.notify_media(sid)
-        return store.session(sid)
+        return store.session_controls(sid) if changes_only else store.session(sid)
 
     @app.put("/api/sessions/{sid}/media/references/{aid}")
-    def edit_reference(sid: str, aid: str, edit: ReferenceEdit):
+    def edit_reference(sid: str, aid: str, edit: ReferenceEdit, changes_only: bool = False):
         with store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             storage.editable(db, sid, edit.expected_revision)
@@ -340,7 +347,7 @@ def register_routes(app, service):
                 raise NotFound("图片不存在")
             storage.next_sequence(db, sid)
         store.notify_media(sid)
-        return store.session(sid)
+        return store.session_controls(sid) if changes_only else store.session(sid)
 
     @app.get("/api/sessions/{sid}/media/events")
     async def events(sid: str, request: Request):

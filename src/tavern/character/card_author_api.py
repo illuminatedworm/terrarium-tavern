@@ -1,8 +1,8 @@
-import asyncio
-
+from anyio import from_thread
 from fastapi import Query, Request
-from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
+from tavern.application.event_stream import event_response
 from tavern.core.models import (
     CardAuthorCreate,
     CardAuthorRequest,
@@ -10,7 +10,6 @@ from tavern.core.models import (
     CardAuthorSave,
     ContentEdit,
 )
-from tavern.storage.store import dump
 
 
 def register_editor_routes(app, editor):
@@ -19,7 +18,7 @@ def register_editor_routes(app, editor):
     register_conversation_routes(app, editor)
 
     @app.get("/api/card-edits")
-    async def orphan_edits():
+    def orphan_edits():
         with editor.store.connection() as db:
             return [
                 dict(row)
@@ -32,50 +31,50 @@ def register_editor_routes(app, editor):
             ]
 
     @app.get("/api/cards/{cid}/edits")
-    async def list_edits(cid: str):
+    def list_edits(cid: str):
         return editor.edits.list(cid)
 
     @app.post("/api/cards/{cid}/edits")
-    async def create(cid: str, payload: CardAuthorCreate):
+    def create(cid: str, payload: CardAuthorCreate):
         return editor.edits.create(cid, payload.document, payload.expected_revision)
 
     @app.get("/api/card-edits/{wid}")
-    async def get(wid: str):
+    def get(wid: str):
         return editor.edits.get(wid)
 
     @app.post("/api/card-edits/{wid}/new-context")
-    async def new_context(wid: str, payload: CardAuthorRevision):
+    def new_context(wid: str, payload: CardAuthorRevision):
         return editor.edits.new_context(wid, payload.expected_revision)
 
     @app.put("/api/card-edits/{wid}")
-    async def update(wid: str, payload: ContentEdit):
+    def update(wid: str, payload: ContentEdit):
         if payload.expected_revision is None:
             raise ValueError("缺少草稿版本")
         return editor.edits.update(wid, payload.document, payload.expected_revision)
 
     @app.delete("/api/card-edits/{wid}")
-    async def discard(wid: str, payload: CardAuthorRevision):
+    def discard(wid: str, payload: CardAuthorRevision):
         editor.edits.delete(wid, payload.expected_revision)
         return {"deleted": True}
 
     @app.post("/api/card-edits/{wid}/undo")
-    async def undo(wid: str, payload: CardAuthorRevision):
+    def undo(wid: str, payload: CardAuthorRevision):
         return editor.edits.undo(wid, payload.expected_revision)
 
     @app.post("/api/card-edits/{wid}/reload")
-    async def reload(wid: str, payload: CardAuthorRevision):
+    def reload(wid: str, payload: CardAuthorRevision):
         return editor.edits.reload(wid, payload.expected_revision)
 
     @app.post("/api/card-edits/{wid}/save")
-    async def save(wid: str, payload: CardAuthorSave):
+    def save(wid: str, payload: CardAuthorSave):
         return editor.edits.save(wid, payload.expected_revision, payload.mode, payload.operation_id)
 
     @app.post("/api/card-edits/{wid}/runs")
-    async def submit(wid: str, payload: CardAuthorRequest):
-        return editor.submit(wid, payload)
+    def submit(wid: str, payload: CardAuthorRequest):
+        return from_thread.run_sync(editor.start, editor.accept(wid, payload))
 
     @app.get("/api/card-edit-runs/{rid}")
-    async def get_run(rid: str):
+    def get_run(rid: str):
         return editor.edits.run(rid)
 
     @app.post("/api/card-edit-runs/{rid}/cancel")
@@ -89,36 +88,16 @@ def register_editor_routes(app, editor):
 
     @app.get("/api/card-edit-runs/{rid}/events")
     async def events(rid: str, request: Request, after: int = Query(0, ge=0), reader: bool = False):
-        run = editor.edits.stream_state(rid)
+        run = await run_in_threadpool(editor.edits.stream_state, rid)
 
-        async def stream():
-            cursor = max(after, int(request.headers.get("last-event-id", "0")))
-            while True:
-                # Do not end on a status that changed while yielding this batch;
-                # its newly committed terminal event still needs to be read.
-                active = editor.edits.stream_state(rid)["status"] in ("queued", "running")
-                batch = editor.edits.events(rid, cursor, reader=reader)
-                cache_usage = (
-                    editor.edits.conversation_cache_usage(run["workspace"])
-                    if not reader and any(e["kind"] == "context_stats" for e in batch)
-                    else None
-                )
+        def read(cursor: int):
+            active = editor.edits.stream_state(rid)["status"] in ("queued", "running")
+            batch = editor.edits.events(rid, cursor, reader=reader)
+            if not reader and any(e["kind"] == "context_stats" for e in batch):
+                usage = editor.edits.conversation_cache_usage(run["workspace"])
                 for event in batch:
-                    cursor = event["seq"]
-                    if not reader and event["kind"] == "context_stats":
-                        event["payload"]["cache_usage"] = cache_usage
-                    yield f"id: {cursor}\ndata: {dump(event)}\n\n"
-                if len(batch) == 200:
-                    if await request.is_disconnected():
-                        return
-                    continue
-                if not active:
-                    yield "event: end\ndata: {}\n\n"
-                    return
-                if await request.is_disconnected():
-                    return
-                await asyncio.sleep(0.15)
+                    if event["kind"] == "context_stats":
+                        event["payload"]["cache_usage"] = usage
+            return active, batch
 
-        return StreamingResponse(
-            stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
-        )
+        return event_response(editor.store, rid, request, after, read)

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from tavern.android.platform import is_android
 from tavern.character.cards import lore_title
+from tavern.core.async_io import run_io
 from tavern.search.retrieval import digest
 
 PURPOSES = ("embedding", "reranker")
@@ -523,6 +524,11 @@ class LocalModelManager:
 
         return self.job("download:" + purpose, run)
 
+    def _store_vectors(self, key: str, value: dict) -> None:
+        payload = json.dumps(value)
+        with self.store.connection() as db:
+            db.execute("INSERT OR REPLACE INTO retrieval_vectors VALUES (?,?)", (key, payload))
+
     def schedule_index(self, engine, missing, settings):
         key = digest([k for k, _ in missing])
         if key in self.indexing or not self.status(settings)["models"]["embedding"]["ready"]:
@@ -546,11 +552,7 @@ class LocalModelManager:
                     value = await self.infer(
                         "embedding", "index", [entry], settings, timeout=settings.retrieval.index_timeout
                     )
-                    with self.store.connection() as db:
-                        db.execute(
-                            "INSERT OR REPLACE INTO retrieval_vectors VALUES (?,?)",
-                            (cache_key, json.dumps(value[0])),
-                        )
+                    await run_io(self._store_vectors, cache_key, value[0])
                     engine.cache.clear()
                 record.update(
                     progress=(i + 1) / len(missing),

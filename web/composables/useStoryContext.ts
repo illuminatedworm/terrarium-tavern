@@ -117,9 +117,31 @@ export function useStoryContext({
       `上次实测输入 / 上下文窗口上限；${contextUsageDetails(contextStats.value)}`
     );
   });
-  async function refreshContextStats() {
+  // Requests already compiling on the server can outlive a browser abort. Keep at most
+  // one in flight and compile the newest draft once when that request finishes.
+  let pendingStats: number | undefined;
+  let statsTask: Promise<void> | undefined;
+  let statsController: AbortController | undefined;
+  function refreshContextStats() {
+    clearTimeout(contextRefreshTimer);
+    pendingStats = ++contextStatsRequest;
+    return (statsTask ??= Promise.resolve().then(drainStats));
+  }
+  async function drainStats() {
+    try {
+      while (pendingStats !== undefined) {
+        const request = pendingStats;
+        pendingStats = undefined;
+        statsController = new AbortController();
+        await readStats(request, statsController.signal);
+      }
+    } finally {
+      statsController = undefined;
+      statsTask = undefined;
+    }
+  }
+  async function readStats(request: number, signal: AbortSignal) {
     if (!session.value) return;
-    const request = ++contextStatsRequest;
     if (storyConnectionMissing.value) {
       contextStats.value = null;
       contextEstimateError.value = '请先为当前故事选择可用的提供商。';
@@ -132,6 +154,8 @@ export function useStoryContext({
       const stats: StoryContextStats = await api(
         `/sessions/${sid}/preview?stats_only=true`,
         storyPreviewInput(),
+        'POST',
+        signal,
       );
       if (!viewScope.owns(token) || request !== contextStatsRequest) return;
       if (!running && !busy.value) storyRequestInput.value = null;
@@ -148,6 +172,8 @@ export function useStoryContext({
 
   function beginTurn() {
     ++contextStatsRequest;
+    pendingStats = undefined;
+    statsController?.abort();
     clearTimeout(contextRefreshTimer);
     storyRequestInput.value = null;
   }
@@ -155,10 +181,9 @@ export function useStoryContext({
     storyRequestInput.value = turnContextInput(storyRequestInput.value, event);
   }
   function reset() {
-    clearTimeout(contextRefreshTimer);
+    beginTurn();
     preview.value = null;
     contextStats.value = null;
-    storyRequestInput.value = null;
     setCacheUsage(null);
     contextEstimateError.value = '';
   }
@@ -196,7 +221,7 @@ export function useStoryContext({
     document.addEventListener('visibilitychange', scheduleCacheUsageExpiry);
   });
   onBeforeUnmount(() => {
-    clearTimeout(contextRefreshTimer);
+    beginTurn();
     clearTimeout(cacheUsageTimer);
     document.removeEventListener('visibilitychange', scheduleCacheUsageExpiry);
   });

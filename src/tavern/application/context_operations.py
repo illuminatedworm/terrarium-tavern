@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from tavern.conversation.compaction import compact_once, completed_context, rebuild
+from tavern.core.async_io import run_commit, run_io
 from tavern.core.cache_policy import fingerprint
 from tavern.core.context_usage import context_overflow
 from tavern.core.errors import NotFound
@@ -187,7 +188,7 @@ class ContextOperations:
         provider = None
         sid = op["session"]
         try:
-            session = self.store.session(sid)
+            session = await asyncio.to_thread(self.store.session, sid, view="preview")
             if session["revision"] != op["expected_revision"] or session["head"] != payload["head"]:
                 raise Conflict("历史已改变，不能继续旧的上下文操作；请重新发起")
             source_settings = payload.get("source_settings")
@@ -198,12 +199,12 @@ class ContextOperations:
                 raise Conflict("整理设置或官方连接与原记录不匹配，请重新发起整理")
             strategy = "new_context" if op["kind"] == "enable_local" else "openai_compact"
             if op["kind"] != "compact" and session["context_strategy"] == strategy:
-                self.save(sid, oid, payload, status="completed")
+                await run_commit(self.save, sid, oid, payload, status="completed")
                 return
             snapshot = copy.deepcopy(session["snapshot"])
             state = story_state(snapshot)
             window = story_cache_window(snapshot, settings.context_strategy)
-            self.store.story_cache.begin(sid, oid, settings, snapshot, resume=oid)
+            await run_io(self.store.story_cache.begin, sid, oid, settings, snapshot, resume=oid)
             settings.context_strategy = strategy
             source = {**session, "context_strategy": strategy}
             if op["kind"] != "compact":
@@ -217,7 +218,8 @@ class ContextOperations:
             document = (snapshot.get("content") or {}).get("document", session["card_data"]["document"])
             tools = tool_definitions(source, settings.story_config, settings=settings)
 
-            compiled = compile_window(
+            compiled = await run_io(
+                compile_window,
                 document,
                 source,
                 session["messages"],
@@ -225,12 +227,12 @@ class ContextOperations:
                 "",
                 settings,
                 tools,
-                trace=load_trace(self.store, session["id"], session["messages"]),
+                trace=await asyncio.to_thread(load_trace, self.store, sid, session["messages"]),
                 replay_all=op["kind"] != "compact",
             )
             if strategy == "openai_compact":
                 compiled = completed_context(compiled)
-            self.save(sid, oid, payload)
+            await run_io(self.save, sid, oid, payload)
 
             def capture_usage(usage):
                 usages = [*payload.get("usage", []), usage]
@@ -246,9 +248,9 @@ class ContextOperations:
                             if self.provider_factory
                             else await make_provider(settings)
                         )
-                        provider.failed_usage_capture = lambda event: capture_usage(event["usage"])
+                        provider.failed_usage_capture = lambda event: run_io(capture_usage, event["usage"])
                     response = await provider.chat_complete(*args, **kwargs)
-                    capture_usage(response.usage or {})
+                    await run_io(capture_usage, response.usage or {})
                     return response
 
                 def __getattr__(_, name):
@@ -261,7 +263,7 @@ class ContextOperations:
             async def save_progress(value):
                 payload["replay"] = value
                 payload["progress"] = {key: value[key] for key in ("batches", "processed", "total")}
-                self.save(sid, oid, payload)
+                await run_io(self.save, sid, oid, payload)
 
             if op["kind"] == "enable_local":
                 replay = await rebuild_local(
@@ -317,39 +319,45 @@ class ContextOperations:
                     checkpoint and any(item.get("type") == "compaction" for item in checkpoint["items"])
                 )
                 payload["converted"] = True
-            with self.store.connection() as db:
-                db.execute("BEGIN IMMEDIATE")
-                current_settings = self._settings(sid)
-                if _settings_identity(current_settings) != source_settings:
-                    raise Conflict("整理期间设置或官方连接已改变，请重新发起整理")
-                updated = db.execute(
-                    "UPDATE sessions SET context_strategy=?,revision=revision+1 WHERE id=? AND revision=? AND head=?",
-                    (strategy, session["id"], op["expected_revision"], payload["head"]),
-                )
-                if updated.rowcount != 1:
-                    raise Conflict("整理期间对话已改变，未覆盖当前状态")
-                db.execute(
-                    "UPDATE messages SET snapshot=? WHERE session=? AND id=?",
-                    (dump(snapshot), session["id"], payload["head"]),
-                )
-                payload.pop("replay", None)
-                db.execute(
-                    "UPDATE context_operations SET status='completed',payload=?,error=NULL WHERE id=?",
-                    (dump(payload), oid),
-                )
-                self.store.story_cache.finish(
-                    db,
-                    sid,
-                    oid,
-                    "committed",
-                    snapshot=snapshot,
-                    strategy=strategy,
-                    keep_segment=op["kind"] == "compact" and not payload["compacted"],
-                )
+
+            def commit():
+                with self.store.connection() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    current_settings = self._settings(sid)
+                    if _settings_identity(current_settings) != source_settings:
+                        raise Conflict("整理期间设置或官方连接已改变，请重新发起整理")
+                    updated = db.execute(
+                        "UPDATE sessions SET context_strategy=?,revision=revision+1 WHERE id=? AND revision=? AND head=?",
+                        (strategy, session["id"], op["expected_revision"], payload["head"]),
+                    )
+                    if updated.rowcount != 1:
+                        raise Conflict("整理期间对话已改变，未覆盖当前状态")
+                    db.execute(
+                        "UPDATE messages SET snapshot=json_set(snapshot,'$.story',json(?)) WHERE session=? AND id=?",
+                        (dump(state), session["id"], payload["head"]),
+                    )
+                    completed = {k: v for k, v in payload.items() if k != "replay"}
+                    db.execute(
+                        "UPDATE context_operations SET status='completed',payload=?,error=NULL WHERE id=?",
+                        (dump(completed), oid),
+                    )
+                    self.store.story_cache.finish(
+                        db,
+                        sid,
+                        oid,
+                        "committed",
+                        snapshot=snapshot,
+                        strategy=strategy,
+                        keep_segment=op["kind"] == "compact" and not payload["compacted"],
+                    )
+
+            await run_commit(commit)
         except asyncio.CancelledError:
-            self.save(sid, oid, payload, status="cancelled", error="整理已取消，原上下文保持不变")
+            await run_io(
+                self.save, sid, oid, payload, status="cancelled", error="整理已取消，原上下文保持不变"
+            )
         except Exception as error:
-            self.save(sid, oid, payload, status="error", error=str(error))
+            await run_io(self.save, sid, oid, payload, status="error", error=str(error))
         finally:
             if provider is not None:
                 await provider.close()

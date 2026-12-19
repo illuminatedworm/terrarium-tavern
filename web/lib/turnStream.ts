@@ -51,15 +51,45 @@ export function observeTurn(
 ) {
   const stream = new EventSource(`/api/turns/${id}/events?reader=true`);
   const accept = eventCursor();
+  let closed = false;
+  let first = true;
+  let pending: TurnEvent | undefined;
+  let frame: number | undefined;
+  function flush() {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = undefined;
+    const event = pending;
+    pending = undefined;
+    if (event && !closed && owns()) receive(event);
+  }
+  function close() {
+    if (closed) return;
+    closed = true;
+    flush();
+    stream.close();
+  }
   stream.onmessage = (message) => {
-    if (!owns()) return;
+    if (closed || !owns()) return;
     const event = responseData(JSON.parse(message.data)) as TurnEvent;
-    if (accept(event)) receive(event);
+    if (!accept(event)) return;
+    // Show the first fragment immediately. During replay a single browser frame can
+    // contain hundreds of consecutive fragments, but only needs one DOM update.
+    if (event.kind === 'text' && !first && !event.payload.breaks) {
+      if (pending) event.payload.text = pending.payload.text + event.payload.text;
+      pending = event;
+      frame ??= requestAnimationFrame(flush);
+      return;
+    }
+    flush();
+    first = event.kind !== 'text';
+    receive(event);
   };
   stream.addEventListener('end', () => {
-    stream.close();
+    if (closed) return;
+    flush();
+    close();
     if (owns()) void end();
   });
   // EventSource handles transport reconnects using Last-Event-ID.
-  return stream;
+  return { close };
 }

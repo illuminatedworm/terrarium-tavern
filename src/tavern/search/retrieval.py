@@ -11,11 +11,18 @@ import unicodedata
 from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from typing import Any
+
+from pydantic import TypeAdapter
 
 from tavern.character.cards import lore_title
+from tavern.core.async_io import run_io
 from tavern.search.japanese_dictionary import DictionaryUnavailable, JapaneseDictionary, dictionary_path
 from tavern.search.retrieval_text import continues, facets, plan_query, query_input
 
+# Decode the existing JSON directly in Pydantic's native parser. Keep the same
+# float32 conversion as newly inferred embeddings on all supported platforms.
+_vector_record = TypeAdapter(dict[str, Any])
 _token_lock = threading.Lock()
 _keyword_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="lore-keyword")
 STOP_WORDS = frozenset(
@@ -425,6 +432,7 @@ class RetrievalEngine:
         self.dictionary = JapaneseDictionary(store.root, lambda: store.settings().network)
         self.cache = OrderedDict()
         self.dense_cache = OrderedDict()
+        self._vector_lock = asyncio.Lock()
         with store.connection() as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS retrieval_vectors (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -443,16 +451,15 @@ class RetrievalEngine:
         collection = (sid, config_key)
         cached = self.dense_cache.get(collection, {})
         current = {key: cached[key] for key in keys if key in cached}
-        if len(current) < len(keys):
+        if wanted := list(dict.fromkeys(key for key in keys if key not in current)):
             # Probe the primary key for each distinct miss in one statement.
             # Stream rows to avoid retaining a second copy of the vector JSON.
-            wanted = list(dict.fromkeys(key for key in keys if key not in current))
             with self.store.connection() as db:
                 for key, raw in db.execute(
                     "SELECT v.key,v.value FROM json_each(?) k CROSS JOIN retrieval_vectors v ON v.key=k.value",
                     (json.dumps(wanted),),
                 ):
-                    value = json.loads(raw)
+                    value = _vector_record.validate_json(raw)
                     value["vectors"] = np.asarray(value["vectors"], dtype=np.float32)
                     current[key] = value
         vectors, missing = [], []
@@ -483,7 +490,12 @@ class RetrievalEngine:
                     ),
                 )
 
-    def _vectors(self, entries, settings, sid, index_key, record_collection, notes):
+    async def clear_caches(self) -> None:
+        async with self._vector_lock:
+            self.cache.clear()
+            self.dense_cache.clear()
+
+    def _load_vectors(self, entries, settings, sid, index_key, record_collection):
         config = settings.retrieval
         use_vectors = "embedding" in config.channels
         vector_keys = []
@@ -500,18 +512,32 @@ class RetrievalEngine:
             vector_keys = [digest([config_key, entry]) for entry in entries]
         if record_collection:
             keys = [index_key, *vector_keys] if index_key else vector_keys
-            # A queued task can outlive its session. Check ownership in the write itself.
+            encoded_keys = json.dumps(keys)
             with self.store.connection() as db:
-                db.execute(
-                    """INSERT INTO retrieval_collections(session,keys)
-                    SELECT ?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)
-                    ON CONFLICT(session) DO UPDATE SET keys=excluded.keys
-                    WHERE retrieval_collections.keys != excluded.keys""",
-                    (sid, json.dumps(keys), sid),
-                )
+                # Even a no-op UPSERT takes the writer lock. Read first on the common
+                # unchanged path. Still check ownership in the write after a deletion.
+                if not db.execute(
+                    "SELECT 1 FROM retrieval_collections WHERE session=? AND keys=?", (sid, encoded_keys)
+                ).fetchone():
+                    db.execute(
+                        """INSERT INTO retrieval_collections(session,keys)
+                        SELECT ?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)
+                        ON CONFLICT(session) DO UPDATE SET keys=excluded.keys
+                        WHERE retrieval_collections.keys != excluded.keys""",
+                        (sid, encoded_keys, sid),
+                    )
         if not use_vectors:
             return None
-        vectors, missing = self.dense_vectors(entries, vector_keys, config_key, sid)
+        return self.dense_vectors(entries, vector_keys, config_key, sid)
+
+    async def _vectors(self, entries, settings, sid, index_key, record_collection, notes):
+        # Load and publish a complete cache snapshot before scheduling model work
+        # on the owning event loop. Cancellation must not release this lock early.
+        async with self._vector_lock:
+            loaded = await run_io(self._load_vectors, entries, settings, sid, index_key, record_collection)
+        if loaded is None:
+            return None
+        vectors, missing = loaded
         if missing:
             self.models.schedule_index(self, missing, settings)
             notes.append(
@@ -563,7 +589,7 @@ class RetrievalEngine:
             try:
                 if error:
                     raise error
-                similarities = self._similarity(result, recall, vectors, q)
+                similarities = await run_io(self._similarity, result, recall, vectors, q)
             except Exception as exc:
                 result["diagnostics"].append({"reason": "向量召回降级", "detail": str(exc)})
         else:
@@ -818,11 +844,11 @@ class RetrievalEngine:
             index_key = None
             if "bm25" in cfg.channels:
                 index_key, sparse = await self.dictionary.run(sparse_index, entries, cfg)
-                self._persist_sparse(index_key, entries, sparse)
-            self._vectors(entries, settings, sid, index_key, record_collection, notes)
+                await run_io(self._persist_sparse, index_key, entries, sparse)
+            await self._vectors(entries, settings, sid, index_key, record_collection, notes)
             return {"diagnostics": notes, "channel_ms": {}}
         try:
-            vectors = self._vectors(entries, settings, sid, recall.index_key, record_collection, notes)
+            vectors = await self._vectors(entries, settings, sid, recall.index_key, record_collection, notes)
         except Exception as exc:
             if "embedding" not in cfg.channels:
                 raise
@@ -831,7 +857,7 @@ class RetrievalEngine:
         plan = recall.plan
         result, complete = await self._direct(recall, plan.primary, vectors)
         if recall.sparse is not None:
-            self._persist_sparse(recall.index_key, entries, recall.sparse)
+            await run_io(self._persist_sparse, recall.index_key, entries, recall.sparse)
         result["diagnostics"].extend(notes)
         result["query"] = plan.query
         result["query_route"] = plan.route

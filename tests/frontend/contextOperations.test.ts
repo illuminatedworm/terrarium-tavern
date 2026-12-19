@@ -3,6 +3,7 @@ import { createSessionController, storyEditsKey, useStoryEdits } from '../../web
 import { describe, expect, it, vi } from 'vitest';
 import { useContextOperations } from '../../web/composables/useContextOperations';
 import StoryNotes from '../../web/components/story/StoryNotes.vue';
+import type { Session } from '../../web/lib/types';
 
 const request = vi.hoisted(() => vi.fn());
 vi.mock('../../web/lib/api', () => ({ api: request }));
@@ -23,12 +24,18 @@ describe('context operation completion', () => {
     const reads: { resolve: (value: any) => void; reject: (reason: Error) => void }[] = [];
     request.mockReset();
     request.mockImplementation((url, body) =>
-      url.endsWith('/new-context')
-        ? Promise.resolve({ id: 'story', revision: body.expected_revision + 1 })
+      url.endsWith('/new-context?changes_only=true')
+        ? Promise.resolve({ id: 'story', revision: body.expected_revision + 1, window: { start: 2 } })
         : new Promise((resolve, reject) => reads.push({ resolve, reject })),
     );
     const props = reactive({
-      session: { id: 'story', revision: 1, messages: [{}, {}, {}] },
+      session: {
+        id: 'story',
+        revision: 1,
+        messages: [{}, {}, {}],
+        snapshot: { story: { plot: { text: '大纲' } } },
+      } as unknown as Session,
+      active: true,
       disabled: false,
     });
     let panel: any;
@@ -36,17 +43,22 @@ describe('context operation completion', () => {
     const accept = vi.fn();
     // Mount just the handlers, with a story owner that outlives the notes panel.
     const notesPanel = defineComponent({
-        setup() {
-          panel = (StoryNotes as any).setup(props, { expose() {}, emit: vi.fn() });
-          return () => null;
-        },
-    });
-    const app = renderer.createApp(defineComponent({
       setup() {
-        provide(storyEditsKey, useStoryEdits(() => props.session, createSessionController(), accept, vi.fn()));
-        return () => visible.value ? h(notesPanel) : null;
+        panel = (StoryNotes as any).setup(props, { expose() {}, emit: vi.fn() });
+        return () => null;
       },
-    }));
+    });
+    const app = renderer.createApp(
+      defineComponent({
+        setup() {
+          provide(
+            storyEditsKey,
+            useStoryEdits(() => props.session, createSessionController(), accept, vi.fn()),
+          );
+          return () => (visible.value ? h(notesPanel) : null);
+        },
+      }),
+    );
     app.provide(ssrContextKey, {});
     app.mount({});
     const notes = (text: string) => ({ handoff: { text }, notes: [] });
@@ -57,19 +69,29 @@ describe('context operation completion', () => {
       await nextTick();
       expect(panel.records.value).toBeNull();
       await panel.newWindow();
-      expect(request.mock.calls.filter((call) => call[0].endsWith('/new-context'))).toHaveLength(0);
+      expect(
+        request.mock.calls.filter((call) => call[0].endsWith('/new-context?changes_only=true')),
+      ).toHaveLength(0);
       reads.shift()!.resolve(notes('## 当前交接\n- 新版本'));
       await nextTick();
       expect(panel.records.value.handoff.text).toContain('新版本');
       expect(panel.keepRecent.value).toBe(2);
       panel.keepRecent.value = 1;
       const write = panel.newWindow();
-      const writes = request.mock.calls.filter((call) => call[0].endsWith('/new-context'));
+      const writes = request.mock.calls.filter((call) => call[0].endsWith('/new-context?changes_only=true'));
       expect(writes).toHaveLength(1);
       expect(writes[0][1]).toEqual({ expected_revision: 2, keep_recent: 1 });
       await write;
-      expect(accept).toHaveBeenCalledWith({ id: 'story', revision: 3 });
+      expect(accept).toHaveBeenCalledWith({
+        ...props.session,
+        revision: 3,
+        snapshot: { story: { plot: { text: '大纲' }, window: { start: 2 } } },
+      });
+      props.active = false;
       props.session = { ...props.session, revision: 3 };
+      await nextTick();
+      expect(reads).toHaveLength(0);
+      props.active = true;
       await nextTick();
       const displayed = panel.records.value;
       expect(displayed.handoff.text).toContain('新版本');
@@ -81,20 +103,27 @@ describe('context operation completion', () => {
       expect(panel.records.value).toBe(displayed);
       expect(panel.canSwitch.value).toBe(false);
       await panel.newWindow();
-      expect(request.mock.calls.filter((call) => call[0].endsWith('/new-context'))).toHaveLength(1);
+      expect(
+        request.mock.calls.filter((call) => call[0].endsWith('/new-context?changes_only=true')),
+      ).toHaveLength(1);
       const retry = panel.refreshNotes();
       expect(panel.records.value).toBe(displayed);
       reads.shift()!.resolve(notes('## 当前交接\n- 已更新'));
       await retry;
       expect(panel.canSwitch.value).toBe(true);
       let finish!: (value: unknown) => void;
-      request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      request.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
       const closingWrite = panel.newWindow();
       visible.value = false;
       await nextTick();
       finish({ id: 'story', revision: 4 });
       await closingWrite;
-      expect(accept).toHaveBeenLastCalledWith({ id: 'story', revision: 4 });
+      expect(accept).toHaveBeenLastCalledWith({ ...props.session, revision: 4 });
       props.session = { ...props.session, id: 'other', revision: 0 };
       visible.value = true;
       await nextTick();

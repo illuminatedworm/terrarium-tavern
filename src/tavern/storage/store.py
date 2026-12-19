@@ -1,11 +1,13 @@
 """SQLite is the authority; all branch-changing writes use revision checks."""
 
+import asyncio
 import copy
 import hashlib
 import json
 import secrets
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Collection, Iterator
@@ -14,6 +16,7 @@ from pathlib import Path
 from typing import Literal
 
 from tavern.character.cards import card_view, parse_card, upgrade_card_purposes
+from tavern.core.async_io import check_commit
 from tavern.core.errors import NotFound
 from tavern.core.model_selection import story_connection_missing
 from tavern.core.models import TurnRequest
@@ -24,6 +27,7 @@ from tavern.storage.branch_history import (
     HistoryView,
     branch_history,
     branch_path,
+    reader_prefix,
     version_group,
 )
 from tavern.storage.message_adapters import MessageAdapters
@@ -37,6 +41,7 @@ from tavern.storage.session_deletion import (
     run_owner,
     runs_directory,
 )
+from tavern.storage.snapshot_documents import SnapshotDocuments
 from tavern.storage.story_cache import StoryCache
 from tavern.storage.turn_retry import RETRY_HEAD
 from tavern.story.recovery import load_progress, resume_progress
@@ -89,7 +94,41 @@ class Store(MessageAdapters):
         self.root = root
         self.path = root / "tavern.sqlite3"
         self.story_cache = StoryCache(self)
+        self._watchers: dict[str, dict[asyncio.Event, asyncio.AbstractEventLoop]] = {}
+        self._watch_lock = threading.Lock()
         initialize_database(self)
+
+    @contextmanager
+    def watch_events(self, key: str) -> Iterator[asyncio.Event]:
+        changed = asyncio.Event()
+        with self._watch_lock:
+            self._watchers.setdefault(key, {})[changed] = asyncio.get_running_loop()
+        try:
+            yield changed
+        finally:
+            with self._watch_lock:
+                observers = self._watchers[key]
+                del observers[changed]
+                if not observers:
+                    del self._watchers[key]
+
+    @contextmanager
+    def publishing(self, key: str) -> Iterator[sqlite3.Connection]:
+        # Notify after commit, including when a terminal event shares the state transaction.
+        with self.connection() as db:
+            yield db
+        with self._watch_lock:
+            for changed, loop in self._watchers.get(key, {}).items():
+                loop.call_soon_threadsafe(changed.set)
+
+    def begin_run(self, table: Literal["turns", "advisor_runs", "card_edit_runs"], run_id: str) -> bool:
+        """A stop between admission in the request worker and task registration wins."""
+        with self.connection() as db:
+            return bool(
+                db.execute(
+                    f"UPDATE {table} SET status='running' WHERE id=? AND status='queued'", (run_id,)
+                ).rowcount
+            )
 
     def notify_media(self, sid):
         if listener := getattr(self, "media_listener", None):
@@ -103,6 +142,8 @@ class Store(MessageAdapters):
         db.execute("PRAGMA secure_delete=ON")
         try:
             yield db
+            if db.in_transaction:
+                check_commit()
             db.commit()
         except BaseException:
             db.rollback()
@@ -363,12 +404,12 @@ class Store(MessageAdapters):
                 "JOIN messages m ON m.id=b.id WHERE b.id=?",
                 (sid, session["head"], sid, mid),
             ).fetchone()
-        if row is None:
-            raise NotFound("图片所属消息不在当前分支")
-        card = json.loads(session["card_data"])
-        if row[0] is not None:
-            card["document"] = json.loads(row[0])
-        return card
+            if row is None:
+                raise NotFound("图片所属消息不在当前分支")
+            card = json.loads(session["card_data"])
+            if row[0] is not None:
+                card["document"] = SnapshotDocuments(db, sid).display(row[0], scripts=True)
+            return card
 
     def card_manifest_path(self, card):
         filename = f"session-{card['session_id']}" if card.get("session_id") else card["id"]
@@ -509,6 +550,65 @@ class Store(MessageAdapters):
             raise NotFound("对话不存在")
         return {**dict(row), "disabled_tools": json.loads(row["disabled_tools"])}
 
+    @staticmethod
+    def _resolve_controls(result: dict, document: SettingsDocument) -> None:
+        """Resolve the same effective settings for the reader, tools and small save responses."""
+        result["model_selection"] = json.loads(result["model_selection"])
+        result["disabled_tools"] = json.loads(result["disabled_tools"])
+        result["tool_result_options"] = json.loads(result["tool_result_options"])
+        for key in ("unicode_story", "compact_auto", "plot_enabled", "kemini"):
+            result[key] = bool(result[key])
+        # A pinned model can still be displayed when its provider is missing.
+        result["story_connection_missing"] = story_connection_missing(result, document)
+        media = StoryMediaSettings.model_validate_json(result["media_config"])
+        result["media_source"] = media.source
+        text_model = story_key(result, document)
+        result["media_story_model"] = text_model.model_dump()
+        result["media_config"] = media.resolve(document.story.media, text_model).model_dump()
+
+    def session_controls(self, sid: str, *, settings_document=None) -> dict:
+        from tavern.novel.storage import research_enabled
+
+        with self.connection() as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT id,revision,channel_origin,context_strategy,compact_auto,model_selection,kemini,"
+                "unicode_story,plot_enabled,disabled_tools,tool_result_options,media_config,"
+                "coalesce((SELECT media_sequence FROM media_sequences WHERE session=s.id),0) AS media_sequence "
+                "FROM sessions s WHERE id=?",
+                (sid,),
+            ).fetchone()
+            if row is None:
+                raise NotFound("会话不存在")
+            result = dict(row)
+            document = settings_document or self.settings_document(db=db)
+            novel = db.execute("SELECT * FROM novel_bindings WHERE session=?", (sid,)).fetchone()
+        result["novel_enabled"] = research_enabled(self.root, novel)
+        self._resolve_controls(result, document)
+        return result
+
+    def story_outline(self, sid: str) -> dict:
+        """Notes, planning and window coverage only need branch positions and the head story."""
+        with self.connection() as db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT s.id,s.head,s.revision,s.channel_origin,s.context_strategy,s.compact_auto,"
+                "s.model_selection,s.kemini,s.plot_enabled,s.cache_breakpoint_auto,s.cache_breakpoint_message,"
+                "s.cache_breakpoint_follow,json_extract(m.snapshot,'$.story') AS story "
+                "FROM sessions s LEFT JOIN messages m ON m.id=s.head AND m.session=s.id WHERE s.id=?",
+                (sid,),
+            ).fetchone()
+            if row is None:
+                raise NotFound("会话不存在")
+            result = dict(row)
+            result["messages"] = [dict(m) for m in branch_path(db, sid, result["head"])]
+        raw = result.pop("story")
+        result["snapshot"] = {"story": json.loads(raw)} if raw else new_snapshot()
+        result["cache_breakpoint_follow"] = json.loads(result["cache_breakpoint_follow"])
+        result["plot_enabled"] = bool(result["plot_enabled"])
+        result["compact_auto"] = bool(result["compact_auto"])
+        return result
+
     def session_settings(self, session, *, require_origin=True, document=None):
         if isinstance(session, str):
             session = self.model_session(session)
@@ -644,7 +744,7 @@ class Store(MessageAdapters):
                     "raw": raw,
                     "model": raw,
                     "display": raw,
-                    "snapshot": dump(snapshot),
+                    "snapshot": SnapshotDocuments(db, sid).encode(snapshot),
                     "created": now,
                 },
             )
@@ -715,9 +815,21 @@ class Store(MessageAdapters):
             )
             # Materialize one selected snapshot at a time. The remaining JSON
             # columns need no identity rewrites and can be copied byte for byte.
+            copied_documents = set()
             for original, copied in zip(prefix, copies, strict=True):
                 row = db.execute("SELECT * FROM messages WHERE id=?", (original["id"],)).fetchone()
                 snapshot = json.loads(row["snapshot"])
+                ref = (snapshot.get("content") or {}).get("document")
+                if type(ref) is int and ref not in copied_documents:
+                    # Reuse the local number, not the original story's lifetime.
+                    # Only documents in the selected ancestry belong in this fork.
+                    if not db.execute(
+                        "INSERT INTO story_documents SELECT ?,ref,digest,document FROM story_documents "
+                        "WHERE session=? AND ref=?",
+                        (new_sid, sid, ref),
+                    ).rowcount:
+                        raise ValueError("剧情快照引用的角色文档缺失，未创建分支")
+                    copied_documents.add(ref)
                 remap_snapshot(snapshot, ids)
                 insert_row(db, "messages", {**row, **copied, "session": new_sid, "snapshot": dump(snapshot)})
             self.copy_message_adapter(db, "story", sid, new_sid)
@@ -739,7 +851,13 @@ class Store(MessageAdapters):
         return {"id": new_sid} if changes_only else self.session(new_sid)
 
     def session(
-        self, sid, *, settings_document=None, view: HistoryView = "full", for_turn: TurnRequest | None = None
+        self,
+        sid,
+        *,
+        settings_document=None,
+        view: HistoryView = "full",
+        for_turn: TurnRequest | None = None,
+        reader_base: tuple[str, int] | None = None,
     ):
         if for_turn is not None:
             view = "turn"
@@ -761,13 +879,8 @@ class Store(MessageAdapters):
                 )
             ]
             result = dict(row)
-            result["model_selection"] = json.loads(result["model_selection"])
             document = settings_document or self.settings_document(db=db)
-            media = StoryMediaSettings.model_validate_json(result["media_config"])
             result["persona_data"] = json.loads(result["persona_data"])
-            result["disabled_tools"] = json.loads(result["disabled_tools"])
-            result["tool_result_options"] = json.loads(result["tool_result_options"])
-            result["unicode_story"] = bool(result["unicode_story"])
             result["card_data"] = json.loads(result["card_data"]) if result["card_data"] else None
             result["turns"] = turns
             if view in ("full", "reader"):
@@ -784,19 +897,21 @@ class Store(MessageAdapters):
             replay_reply = None
             if for_turn is not None and for_turn.mode == "regenerate":
                 replay_reply = for_turn.message_id or result["head"]
-            result["messages"] = branch_history(
-                db,
-                sid,
-                result["head"],
-                view,
-                bool((result["card_data"] or {}).get("permission")),
-                replay_reply=replay_reply,
+            scripts = bool((result["card_data"] or {}).get("permission"))
+            prefix = []
+            if view == "reader" and reader_base and not scripts:
+                # Script-bearing displays may need to resolve newly available assets.
+                prefix = reader_prefix(db, sid, result["head"], result["revision"], reader_base)
+            # Cache anchors, editability and H labels still see the complete ancestry.
+            tail = branch_history(
+                db, sid, result["head"], view, scripts, replay_reply=replay_reply, reader_offset=len(prefix)
             )
+            result["messages"] = prefix + tail if prefix else tail
             if result["messages"]:
                 if view == "full":
                     result["snapshot"] = copy.deepcopy(result["messages"][-1]["snapshot"])
                 else:
-                    result["snapshot"] = json.loads(
+                    result["snapshot"] = SnapshotDocuments(db, sid).decode(
                         db.execute(
                             "SELECT snapshot FROM messages WHERE id=? AND session=?", (result["head"], sid)
                         ).fetchone()[0]
@@ -817,16 +932,7 @@ class Store(MessageAdapters):
         from tavern.story.state import read_story_state
 
         read_story_state(result["snapshot"])
-        # Reading a pinned story needs its saved model key, not a working
-        # connection. Actual generation still resolves and validates the provider.
-        result["story_connection_missing"] = story_connection_missing(result, document)
-        result["media_source"] = media.source
-        text_model = story_key(result, document)
-        result["media_story_model"] = text_model.model_dump()
-        result["media_config"] = media.resolve(document.story.media, text_model).model_dump()
-        result["compact_auto"] = bool(result["compact_auto"])
-        result["plot_enabled"] = bool(result["plot_enabled"])
-        result["kemini"] = bool(result["kemini"])
+        self._resolve_controls(result, document)
         result["update_variables"] = bool(result["update_variables"])
         from tavern.core.update_policy import normalize_policy
 
@@ -844,11 +950,15 @@ class Store(MessageAdapters):
         )
         result["cache_breakpoint_effective_id"] = effective_message_id(result)
         result["cache_breakpoint_reason"] = breakpoint_reason(result, result["cache_breakpoint_effective_id"])
+        if prefix:
+            result["messages_after"] = prefix[-1]["id"]
+            result["messages"] = tail
         return result
 
     def session_index_source(self, sid: str) -> tuple[dict, dict, dict]:
         """Only the current document, macro variables and session settings affect index entries."""
         with self.connection() as db:
+            db.execute("BEGIN")
             row = db.execute(
                 "SELECT s.id,s.persona,s.channel_origin,s.context_strategy,s.compact_auto,s.model_selection,"
                 "s.kemini,s.head,m.id AS message, json_extract(m.snapshot,'$.state') AS state,"
@@ -857,12 +967,12 @@ class Store(MessageAdapters):
                 "FROM sessions s LEFT JOIN messages m ON m.id=s.head AND m.session=s.id WHERE s.id=?",
                 (sid,),
             ).fetchone()
-        if row is None:
-            raise NotFound("会话不存在")
-        if row["head"] and not row["message"]:
-            raise ValueError("剧情分支无效")
-        source = dict(row)
-        document = json.loads(source.pop("document"))
+            if row is None:
+                raise NotFound("会话不存在")
+            if row["head"] and not row["message"]:
+                raise ValueError("剧情分支无效")
+            source = dict(row)
+            document = SnapshotDocuments(db, sid).display(source.pop("document"), scripts=True)
         state = json.loads(source.pop("state") or "{}")
         scopes = json.loads(source.pop("scopes") or "{}")
         return source, document, {"state": state, "scopes": scopes}
@@ -1232,7 +1342,7 @@ class Store(MessageAdapters):
                     greeting["raw"],
                     greeting["model"],
                     greeting["display"],
-                    dump(greeting["snapshot"]),
+                    SnapshotDocuments(db, sid).encode(greeting["snapshot"]),
                     greeting["id"],
                     sid,
                 ),
@@ -1448,7 +1558,7 @@ class Store(MessageAdapters):
             )
         return self.turn(tid, reader=reader)
 
-    def save_story_progress(self, tid, progress):
+    def save_story_progress(self, tid, progress, *, required_mail: set[int] | None = None):
         # Encoding a long script mirror and trace needs no database state. Only
         # publishing them and claiming their mail require the same writer lock.
         payload = dump(progress)
@@ -1470,9 +1580,11 @@ class Store(MessageAdapters):
                    WHERE seq IN (SELECT value FROM json_each(?)) AND delivered IS NULL AND revoked=0
                    AND EXISTS (SELECT 1 FROM novel_jobs j JOIN turns t ON t.session=j.session
                                WHERE j.id=novel_mail.job AND t.id=?)
-                   RETURNING job,kind""",
+                   RETURNING seq,job,kind""",
                 (tid, dump(deliveries), tid),
             ).fetchall()
+            if required_mail and not required_mail.issubset(row["seq"] for row in claimed):
+                raise Conflict("资料调查消息的送达状态已改变，进度未保存，请重新检查调查权限")
             if claimed:
                 from tavern.novel.storage import event as novel_event
 
@@ -1550,13 +1662,21 @@ class Store(MessageAdapters):
                 pending["review_changes"] = changes
         return result
 
-    def stop_turn(self, tid: str, status: Literal["cancelled", "error"], message: str, payload: dict) -> bool:
+    def stop_turn(
+        self,
+        tid: str,
+        status: Literal["cancelled", "error"],
+        message: str,
+        payload: dict,
+        *,
+        queued_only: bool = False,
+    ) -> bool:
         """Stop a live producer once, including cancellation before its first await."""
-        with self.connection() as db:
+        with self.publishing(tid) as db:
             row = db.execute(
-                "UPDATE turns SET status=?,error=? WHERE id=? AND status IN ('queued','running') "
+                "UPDATE turns SET status=?,error=? WHERE id=? AND (status='queued' OR (NOT ? AND status='running')) "
                 "RETURNING session",
-                (status, message, tid),
+                (status, message, tid, queued_only),
             ).fetchone()
             if row is None:
                 return False
@@ -1570,7 +1690,7 @@ class Store(MessageAdapters):
     def set_turn(self, tid, *, cache_snapshot=None, review_event=None, **fields):
         if not set(fields).issubset({"status", "draft", "error", "preview", "pending"}):
             raise ValueError("无效回合字段")
-        with self.connection() as db:
+        with self.publishing(tid) if review_event is not None else self.connection() as db:
             # SQLite rewrites the row (including overflow pages) on every draft append.
             # Keep multi-MB context previews separate even while the turn is running.
             if "preview" in fields:
@@ -1601,7 +1721,7 @@ class Store(MessageAdapters):
                     )
 
     def event(self, tid, kind, payload, *, cache=None):
-        with self.connection() as db:
+        with self.publishing(tid) as db:
             cur = db.execute(
                 "INSERT INTO events(turn,kind,payload,created) VALUES (?,?,?,?)",
                 (tid, kind, dump(payload), time.time()),
@@ -1617,7 +1737,7 @@ class Store(MessageAdapters):
         Draft writes cannot change committed history or resurrect a stopped turn.
         Replacement is required when a tool preamble/rejected reply is discarded.
         """
-        with self.connection() as db:
+        with self.publishing(tid) as db:
             value = "?" if replace else "draft || ?"
             if replace and breaks is None:
                 breaks = []
@@ -1727,7 +1847,7 @@ class Store(MessageAdapters):
         return fallback
 
     def commit_turn(self, tid, pending):
-        with self.connection() as db:
+        with self.publishing(tid) as db:
             db.execute("BEGIN IMMEDIATE")
             turn = db.execute("SELECT * FROM turns WHERE id=?", (tid,)).fetchone()
             if turn is None:
@@ -1750,6 +1870,7 @@ class Store(MessageAdapters):
             )
             if r.rowcount != 1:
                 raise Conflict("会话版本冲突；草稿未提交")
+            documents = SnapshotDocuments(db, turn["session"])
             for m in pending["messages"]:
                 db.execute(
                     "INSERT INTO messages(id,session,parent,role,raw,model,display,snapshot,created,"
@@ -1762,7 +1883,7 @@ class Store(MessageAdapters):
                         m["raw"],
                         m["model"],
                         m["display"],
-                        dump(m["snapshot"]),
+                        documents.encode(m["snapshot"]),
                         time.time(),
                         m.get("retrieval_query", ""),
                         dump(m.get("auxiliary", [])),
@@ -1801,8 +1922,8 @@ class Store(MessageAdapters):
                     uid(),
                     tid,
                     last,
-                    dump(pending["before"]),
-                    dump(after),
+                    documents.encode(pending["before"]),
+                    documents.encode(after),
                     pending.get("reason", "回合提交"),
                 ),
             )
@@ -1815,7 +1936,10 @@ class Store(MessageAdapters):
                 "INSERT INTO events(turn,kind,payload,created) VALUES (?,?,?,?)",
                 (tid, "committed", dump({"message_id": last}), time.time()),
             )
-        self.notify_media(turn["session"])
+        # A plain narrative commit has no media changes. Do not wake dispatch
+        # or force every visible reply to reload its media jobs in that case.
+        if pending.get("version_of") or (pending.get("media") or {}).get("plans"):
+            self.notify_media(turn["session"])
 
     def backup(self, target):
         with self.connection() as source, closing(sqlite3.connect(target)) as dest:

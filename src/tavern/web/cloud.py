@@ -5,6 +5,7 @@ from contextlib import aclosing
 
 from kohakuterrarium.llm.base import ToolSchema
 
+from tavern.core.async_io import call_hook
 from tavern.scripting.protocols import tool_spec
 from tavern.web.sources import source_links as public_links
 
@@ -121,7 +122,8 @@ class WebSession:
                 if not cloud:
                     raise
                 self.cloud, self.failed = False, True
-                self.event(
+                await call_hook(
+                    self.event,
                     "web_activity",
                     {
                         "service": "openai",
@@ -131,12 +133,13 @@ class WebSession:
                         "reason": str(error) + "；本请求改用共享本地搜索服务",
                     },
                 )
-                self.event(
+                await call_hook(
+                    self.event,
                     "response_restarted",
                     {"reason": "云端搜索失败，已丢弃此请求的未完成输出，使用本地搜索重试"},
                 )
                 yield None  # Reset only this request's uncommitted text.
                 if on_fallback:
-                    replacement = on_fallback()
+                    replacement = await call_hook(on_fallback)
                     if replacement is not None:
                         messages = replacement
