@@ -171,6 +171,112 @@ async def test_card_author_uses_its_configured_subscription_account(tmp_path):
         await editor.close()
 
 
+async def test_card_author_native_edits_check_reads_and_resume_as_portable_calls(tmp_path):
+    from tests.backend.test_card_author import import_fixture
+
+    store, _, _ = connected_store(tmp_path)
+    doc = store.settings_document()
+    doc.shared.openai_text_tools = True
+    doc.shared.card_author.model = "gpt-6.3-astra"
+    store.save_settings(doc)
+    editor = CardAuthorService(store)
+    card = import_fixture(store)
+    ws = editor.edits.create(card["id"])
+    header = '{"card_ref":"C1","path":"/description","comment":"示例文本"}'
+    text = '<section data-name="{{user}}">\r\n旧句。\r\n</section>\n'
+    replacement = r"她说：“早。” <code>/^\s*$/g</code>"
+    change = '{"card_ref":"C1","ref":"/description","old_text":"旧句。","comment":"只改一句"}'
+    handoff = '  {"保留":"这是笔记，不是参数"}\n\n下轮检查 C1。\n'
+
+    def custom(index, name, raw):
+        payload = completed("")
+        payload["output"].append(
+            {
+                "type": "custom_tool_call",
+                "namespace": "tavern",
+                "id": f"item-{index}",
+                "call_id": f"call-{index}",
+                "status": "completed",
+                "name": name,
+                "input": raw,
+            }
+        )
+        return sse(payload)
+
+    replies = iter(
+        [
+            custom(1, "set_text_field", header + "\n未经读取\n*** End Text"),
+            sse(completed("", [("read_field", {"card_ref": "C1", "path": "/description"})])),
+            custom(2, "set_text_field", header + "\n未收到结束标记"),
+            custom(3, "set_text_field", header + "\n" + text + "\n*** End Text\n"),
+            custom(4, "edit_document_text", change + "\n" + replacement + "\n*** End Text"),
+            custom(5, "write_handoff", handoff),
+            sse(events=[{"type": "response.output_text.delta", "delta": "中断"}]),
+            sse(completed("已修改草稿，等你审阅。")),
+        ]
+    )
+    requests = []
+
+    def route(request):
+        requests.append(json.loads(request.content))
+        return next(replies)
+
+    store.chatgpt.http_transport = httpx.MockTransport(route)
+
+    async def run(text, resume=None):
+        task = editor.submit(
+            ws["id"],
+            CardAuthorRequest(
+                text=text, expected_revision=ws["revision"], operation_id=uid(), resume_run_id=resume
+            ),
+            legacy=False,
+        )
+        await editor.tasks[task["id"]]
+        return editor.edits.run(task["id"])
+
+    try:
+        first = await run("编辑设定")
+        assert first["status"] == "error" and len(requests) == 7
+        assert editor.edits.get(ws["id"])["document"] == card["document"]
+        specs = requests[0]["tools"][0]["tools"]
+        assert {s["name"] for s in specs if s["type"] == "custom"} == {
+            "set_text_field",
+            "edit_document_text",
+            "new_context",
+            "write_handoff",
+        }
+        assert not requests[0]["parallel_tool_calls"]
+        native = requests[-1]["input"]
+        results = {
+            item["call_id"]: json.loads(item["output"])
+            for item in native
+            if item.get("type") == "custom_tool_call_output"
+        }
+        assert "完整读取" in results["call-1"]["error"]
+        assert "*** End Text" in results["call-2"]["error"]
+        assert all("error" not in results[f"call-{i}"] for i in (3, 4, 5))
+        assert next(i["input"] for i in native if i.get("call_id") == "call-5") == handoff
+
+        doc.shared.openai_text_tools = False
+        store.save_settings(doc)
+        resumed = await run("", first["id"])
+        assert resumed["status"] == "completed", resumed["error"]
+        assert not any(e["kind"] == "tool_started" for e in editor.edits.events(resumed["id"]))
+        assert all(s["type"] == "function" for s in requests[-1]["tools"][0]["tools"])
+        history = requests[-1]["input"]
+        assert not any(i.get("type", "").startswith("custom_") for i in history)
+        assert (
+            json.loads(next(i["arguments"] for i in history if i.get("call_id") == "call-3"))["text"] == text
+        )
+        assert sum(i.get("type") == "function_call_output" for i in history) == 6
+        current = editor.edits.conversation(ws["id"])
+        assert current["state"]["handoff"] == handoff
+        assert current["cards"][0]["document"]["description"] == text.replace("旧句。", replacement)
+        assert store.card(card["id"])["document"] == card["document"]
+    finally:
+        await editor.close()
+
+
 async def test_catalog_probe_and_local_api_do_not_leak_credentials(tmp_path):
     app = create_app(tmp_path)
     # Install synthetic credentials in the very same manager used by all registered routes.

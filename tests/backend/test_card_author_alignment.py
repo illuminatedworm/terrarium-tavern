@@ -23,6 +23,36 @@ from tests.backend.test_story_alignment import reply
 from tests.support.model_transport import blocks, sse
 
 
+def test_native_card_edit_keeps_exact_body_and_rejects_ambiguous_or_unfinished_writes():
+    from pydantic import ValidationError
+
+    from tavern.character.editor_tools import TextField
+    from tavern.scripting.native_response import response_arguments
+
+    def decode(raw):
+        return TextField.model_validate_json(
+            response_arguments({"type": "custom_tool_call", "name": "set_text_field", "input": raw})
+        )
+
+    header = '{"card_ref":"C1","path":"/data/description","comment":"修改展示"}'
+    text = '  <script>const s = "{{user}}";</script>\r\n*** End Text\n' + r"/\d+\s*$/g" + "\n\n"
+    assert decode(header + "\n" + text + "\n*** End Text\n").text == text
+    assert decode(header + "\r\n" + text + "\r\n*** End Text").text == text
+    assert decode(header + "\n\n*** End Text").text == ""
+    for raw in (
+        header,
+        header + "\n*** End Text",
+        header + "\n未完成",
+        header + "\n正文\n*** End Text\n附言",
+        header[:-1] + ',"card_ref":"C2"}\n正文\n*** End Text',
+        header[:-1] + ',"text":"另一份原文"}\n正文\n*** End Text',
+        header.replace("修改展示", r"\ud800") + "\n正文\n*** End Text",
+        "[1]\n原文\n*** End Text",
+    ):
+        with pytest.raises(ValidationError):
+            decode(raw)
+
+
 class Editor:
     def __init__(self, tmp_path, monkeypatch, api, mode="runtime", *, official=False):
         self.store = Store(tmp_path)
@@ -407,6 +437,92 @@ async def test_editor_rebuilds_stale_context(tmp_path, monkeypatch, change):
             assert saved["version"] == 6 and "last_call_notice" not in str(saved["messages"])
     finally:
         await editor.service.close()
+
+
+async def test_official_editor_native_handoff_matches_forced_preview_and_excludes_web(tmp_path, monkeypatch):
+    from tavern.application.api import create_app
+    from tavern.core.context_usage import ContextMeter
+
+    app = create_app(tmp_path)
+    store, service = app.state.store, app.state.editor
+    doc = store.settings_document()
+    doc.shared.providers.append(Provider(id="official", auth_mode="openai_api_key", api_key="fixture"))
+    doc.shared.openai_text_tools = True
+    doc.shared.card_author.provider_id = "official"
+    doc.shared.card_author.model = "gpt-6.1-sol"
+    doc.shared.card_author.api_mode = "responses"
+    doc.shared.card_author.api_path = "v1"
+    store.save_settings(doc)
+    ws = service.edits.create_conversation()
+    base = "/api/card-author/conversations/" + ws["id"]
+    wire = []
+    note = "待办\n保留灯塔与雾。"
+
+    async def factory(cfg, capture):
+        def route(request):
+            wire.append(json.loads(request.content))
+            handoff = {
+                "type": "custom_tool_call",
+                "id": "ctc",
+                "call_id": "handoff",
+                "name": "new_context",
+                "input": note,
+            }
+            return sse("responses", reply("responses", [handoff] if len(wire) == 1 else None))
+
+        return ChatGPTProvider(
+            cfg, cfg.api_key, capture, http_client=httpx.AsyncClient(transport=httpx.MockTransport(route))
+        )
+
+    monkeypatch.setattr("tavern.character.card_author.make_provider", factory)
+    usage = ContextMeter.usage
+
+    def pressure(meter, current, lane):
+        observed = usage(meter, current, lane)
+        if not wire:
+            observed.update(tokens=doc.shared.card_author.context_tokens, pending=False, coverage="exact")
+        return observed
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            catalog = (await client.get(base + "/tools")).raise_for_status().json()
+            assert {d["name"] for d in catalog if d["type"] == "custom"} == {"write_handoff", "new_context"}
+            stats = (await client.post(base + "/stats", json={"model": "gpt-6.3-astra"})).json()
+            assert set(stats["native_text_tools"]) == {
+                "set_text_field",
+                "edit_document_text",
+                "write_handoff",
+                "new_context",
+            }
+            monkeypatch.setattr(ContextMeter, "usage", pressure)
+            preview = (await client.post(base + "/preview", json={"text": "整理"})).json()
+            assert [t["name"] for t in preview["tools"]] == ["new_context"]
+            assert (await client.post(base + "/stats", json={})).json()["native_text_tools"] == [
+                "new_context"
+            ]
+        job = service.submit(
+            ws["id"], CardAuthorRequest(text="整理", expected_revision=0, operation_id="test"), legacy=False
+        )
+        await service.tasks[job["id"]]
+        result = service.edits.run(job["id"])
+        assert result["status"] == "completed", result.get("error")
+        assert len(wire) == 2
+        assert wire[0]["tools"] == preview["tools"]
+        assert wire[0]["tool_choice"] == {
+            "type": "allowed_tools",
+            "mode": "required",
+            "tools": [{"type": "custom", "name": "new_context"}],
+        }
+        assert wire[1]["tools"][-1]["type"] == "web_search"
+        assert not any(i.get("type") == "custom_tool_call" for i in wire[1]["input"])
+        assert any(note in i.get("content", "") for i in wire[1]["input"])
+        state = service.edits.conversation(ws["id"])["state"]
+        assert state["window"] == 1 and state["handoff"] == note
+    finally:
+        await service.close()
+        await app.state.service.close()
 
 
 async def test_official_editor_cache_follow_marks_committed_turns_on_wire(tmp_path, monkeypatch):

@@ -10,6 +10,7 @@ export interface EditorContextStats {
   context_usage?: ContextUsage;
   context_limit: number;
   model: string;
+  native_text_tools?: string[];
   usage?: Record<string, any> | null;
   cache_usage?: ConversationCacheUsage | null;
   cache_breakpoint?: EditorCacheBreakpoint;

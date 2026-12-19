@@ -36,6 +36,7 @@ from tavern.scripting.calculation import (
     calculate,
     roll_dice,
 )
+from tavern.scripting.custom_tools import custom_tool
 from tavern.scripting.protocols import tool_spec
 from tavern.scripting.runtime import RuntimeRollbackError
 from tavern.scripting.state_patch import InvalidStatePatch, InvalidStatePath, ProtectedStateField, stage
@@ -548,27 +549,18 @@ def tool_definitions(
         if name not in names:
             continue
         if direct and name == "begin_story":
-            result.append(
-                {
-                    "type": "custom",
-                    "name": "write_story",
-                    "description": DIRECT_STORY_DESCRIPTION + limits.get("begin_story", ""),
-                    "format": {"type": "text"},
-                }
-            )
+            result.append(custom_tool("write_story", DIRECT_STORY_DESCRIPTION + limits.get(name, "")))
             continue
         if direct and name == "present_ui":
             description = description.replace("begin_story", "write_story")
         if name == "roll_dice" and name in native:
             result.append(
-                {
-                    "type": "custom",
-                    "name": name,
-                    "description": description
-                    + " Send one formula per line, optionally with a label and colon. "
+                custom_tool(
+                    name,
+                    description + " Send one formula per line, optionally with a label and colon. "
                     "Example of two checks:\nStealth:2d20kh1+3\nWatch:1d20+2",
-                    "format": {"type": "grammar", "syntax": "regex", "definition": DICE_GRAMMAR},
-                }
+                    grammar=DICE_GRAMMAR,
+                )
             )
             continue
         parameters = model.model_json_schema()
@@ -585,16 +577,12 @@ def tool_definitions(
             # Keep the same Plot validation and budget after decoding the native text input.
             content = parameters["properties"]["content"]
             result.append(
-                {
-                    "type": "custom",
-                    "name": name,
-                    "description": (
-                        f"{description} Pass the complete outline as raw text without a JSON wrapper. "
-                        f"Use {content['minLength']}–{content['maxLength']} Unicode characters inclusive, "
-                        "including at least one non-whitespace character."
-                    ),
-                    "format": {"type": "text"},
-                }
+                custom_tool(
+                    name,
+                    f"{description} Pass the complete outline as raw text without a JSON wrapper. "
+                    f"Use {content['minLength']}–{content['maxLength']} Unicode characters inclusive, "
+                    "including at least one non-whitespace character.",
+                )
             )
             continue
         function = {"name": name, "description": description, "parameters": parameters}

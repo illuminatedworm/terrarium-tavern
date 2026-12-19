@@ -39,7 +39,7 @@
 
 - `findRegex` 是 JavaScript 正则，可写成 `/pattern/flags` 或裸 pattern（裸式默认 g）。
 - `replaceString` 是 JavaScript `String.replace` 的替换串，支持 `$&`、`$1`；字面 `$` 写成 `$$`，避免 HTML/JavaScript 中的 `$` 被当作替换标记。
-- JSON 中的反斜线、换行和引号按 JSON 转义。
+- JSON 中的反斜线、换行和引号按 JSON 转义。若编辑工具要求从第二行起直接写原文，只对首行 JSON 转义，原文按实际正则或模板填写。
 - 通道取值见 `runtime-guide.md` 的“通道”；展示规则用 `markdownOnly: true, promptOnly: false`。
 
 ## 前端写法

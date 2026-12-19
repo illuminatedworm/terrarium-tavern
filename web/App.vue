@@ -1475,6 +1475,7 @@ useTimedError(error);
         :library="cards"
         :worldbooks="worldbooks"
         :model-profile="loadedSettings().shared.card_author"
+        :settings-revision="loadedSettings().revisions.shared"
         :providers="loadedSettings().shared.providers"
         :send-shortcut="loadedSettings().shared.send_shortcut"
         @changed="refreshCardConversations"

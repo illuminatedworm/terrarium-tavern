@@ -4,6 +4,7 @@ import re
 from typing import TYPE_CHECKING
 
 from tavern.chatgpt import API_ROOT
+from tavern.scripting.custom_tools import TEXT_EDITS
 
 if TYPE_CHECKING:
     from tavern.core.models import Settings
@@ -53,7 +54,16 @@ def _direct_text_model(settings: "Settings") -> str:
 def native_tool_names(settings: "Settings") -> set[str]:
     """Transport capabilities only. The role's catalog still controls permissions."""
     model = _direct_text_model(settings)
-    if model not in TEXT_TOOL_MODELS or settings._adapter_lane not in ("story", "advisor"):
+    if model not in TEXT_TOOL_MODELS:
+        return set()
+    if settings._adapter_lane == "card_author":
+        # Only the editor has single-content handoffs. Story handoffs include
+        # structured chapter operations and must retain their function schema.
+        names = {"write_handoff", "new_context"}
+        if model == "gpt-6.3-astra":
+            names.update(TEXT_EDITS)
+        return names
+    if settings._adapter_lane not in ("story", "advisor"):
         return set()
     # An advisor may inherit the story prefix, never its write permissions.
     names = {"write_plot"} if settings._story_plot_enabled is not False else set()

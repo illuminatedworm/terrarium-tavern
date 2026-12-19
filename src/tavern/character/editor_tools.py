@@ -5,7 +5,7 @@ import copy
 import json
 import re
 from functools import lru_cache
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import jsonpointer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -26,10 +26,16 @@ from tavern.character.editor_worldbook import (
     validate_worldbook_document,
     worldbook_report,
 )
+from tavern.chatgpt.models import native_tool_names
 from tavern.core.model_view import hidden_field
 from tavern.core.tokens import count_text
+from tavern.scripting.custom_tools import TEXT_EDITS, TEXT_END, custom_tool
+from tavern.scripting.protocols import tool_spec
 from tavern.storage.store import dump
 from tavern.web.tools import SPECS as WEB_SPECS
+
+if TYPE_CHECKING:
+    from tavern.core.models import Settings
 
 
 class Arguments(BaseModel):
@@ -552,10 +558,32 @@ def _catalog() -> dict[str, dict]:
     return result
 
 
-def tool_definitions(persona_access: str = "off") -> list[dict]:
+def _native_definition(function: dict) -> dict:
+    name, description = function["name"], function["description"]
+    if name in TEXT_EDITS:
+        fields = function["parameters"]["properties"]
+        comment = fields["comment"]
+        target, optional = '"path":"/data/description"', ""
+        if name == "edit_document_text":
+            target = '"ref":"N1"'
+            optional = "ref 也可用固定字段路径。可选 path 相对文档，old_text 须唯一匹配，省略则替换全文。"
+        description += (
+            f'首行 JSON 必填项如 {{"card_ref":"C1",{target},"comment":"修改说明"}}。'
+            f"comment 限 {comment['minLength']}–{comment['maxLength']} 字。{optional}"
+            f"下一行起直接写替换原文，无需转义，清空时写空行。最后另起一行写 {TEXT_END}，分隔换行不计入原文。"
+        )
+    else:
+        description += "直接输入完整非空交接原文，上限见本轮额度。"
+    return custom_tool(name, description)
+
+
+def tool_definitions(persona_access: str = "off", *, settings: "Settings | None" = None) -> list[dict]:
     allowed = persona_tools(persona_access)
+    native = native_tool_names(settings) if settings is not None else set()
     return [
-        copy.deepcopy(d) for name, d in _catalog().items() if name not in PERSONA_SPECS or name in allowed
+        _native_definition(d["function"]) if name in native else copy.deepcopy(d)
+        for name, d in _catalog().items()
+        if name not in PERSONA_SPECS or name in allowed
     ]
 
 
@@ -696,8 +724,7 @@ class EditorTools(DocumentTools, PersonaTools):
 
     async def execute(self, name, raw):
         if name not in SPECS or (
-            name in WEB_SPECS
-            and name not in {d.get("function", {}).get("name") for d in self.owner.definitions}
+            name in WEB_SPECS and name not in {tool_spec(d).get("name") for d in self.owner.definitions}
         ):
             raise ValueError("工具不可用")
         if name in PERSONA_SPECS and name not in persona_tools(
@@ -707,6 +734,15 @@ class EditorTools(DocumentTools, PersonaTools):
                 "本轮未开放此用户角色库操作。请按本轮权限工作，引用快照可用 read_persona_reference。"
             )
         args = json.loads(raw) if isinstance(raw, str) else copy.deepcopy(raw)
+        if (
+            name in TEXT_EDITS
+            and set(args) == {"input"}
+            and any(d.get("type") == "custom" and d["name"] == name for d in self.owner.definitions)
+        ):
+            raise ValueError(
+                f"{name} 输入格式错误，未修改草稿。首行只写一个 JSON 对象，各字段只写一次且不含 text。"
+                f"下一行起写替换原文，末尾另起一行写 {TEXT_END}。清空时仍须保留空的原文行。"
+            )
         model = SPECS[name][0]
         if (
             self.owner.legacy

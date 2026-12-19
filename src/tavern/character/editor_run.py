@@ -55,7 +55,7 @@ class EditorRun:
             self.event,
             failed=bool(progress and progress.get("web_fallback")),
         )
-        self.base_tools = tool_definitions(request.get("persona_access", "off"))
+        self.base_tools = tool_definitions(request.get("persona_access", "off"), settings=self.cfg)
         self.definitions = self.web_session.definitions(self.base_tools)
         self.web = WebTools(
             self.cfg.web,
@@ -248,12 +248,7 @@ class EditorRun:
             self.trace.append(assistant)
         self.event(
             "context_stats",
-            {
-                "context_usage": self.context.usage(),
-                "context_limit": self.cfg.context_tokens,
-                "model": self.cfg.model,
-                **self.context.image_stats(),
-            },
+            self.context.request_stats(self.context.usage()),
         )
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -330,23 +325,15 @@ class EditorRun:
                 self.event("context_warning", {"message": "编辑上下文达到窗口上限，要求换窗；原文仍完整保留"})
             self.save()
             self.event("model_call", {"call": self.requests, "model": self.cfg.model})
-            image_stats = self.context.image_stats()
-            self.event(
-                "context_stats",
-                {
-                    "context_usage": self.context.last_usage,
-                    "context_limit": self.cfg.context_tokens,
-                    "model": self.cfg.model,
-                    **image_stats,
-                },
-            )
+            stats = self.context.request_stats(self.context.last_usage)
+            self.event("context_stats", stats)
             text = ""
             options = {"parallel_tool_calls": False}
             if self.context.must_rollover:
                 options["tool_choice"] = {"type": "function", "function": {"name": "new_context"}}
             outbound = (
                 await asyncio.to_thread(materialize_images, messages, self.store, self.wid, self.files)
-                if image_stats["image_count"]
+                if stats["image_count"]
                 else messages
             )
             async for chunk in self.web_session.chat(
@@ -363,13 +350,7 @@ class EditorRun:
                     self.event("text", {"text": chunk})
             self.event(
                 "context_stats",
-                {
-                    "context_usage": self.context.usage(),
-                    "context_limit": self.cfg.context_tokens,
-                    "model": self.cfg.model,
-                    "usage": self.usage(provider),
-                    **self.context.image_stats(),
-                },
+                {**self.context.request_stats(self.context.usage()), "usage": self.usage(provider)},
             )
             calls = getattr(provider, "last_tool_calls", []) or []
             completion = provider.last_completion

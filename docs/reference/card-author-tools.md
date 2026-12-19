@@ -94,6 +94,22 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 - Office 只支持 DOCX 和 XLSX。桌面使用 MarkItDown，Android 使用 mammoth、markdownify 和 openpyxl。ZIP 最多 4,096 个条目、解压总量最多 128 MiB。独立转换进程最长 30 秒，产物最多 800 万字符，超时或取消时回收。转换结果不缓存，分页可能跨段落或表格。Excel 按工作表顺序提取，依赖已保存的公式缓存，不执行宏、重算公式或识别图片文字。
 - PNG、JPEG 和静态 WebP 随所属用户消息发送去除附带信息的图片副本，不调用文件读取工具。`read_history` 恢复历史图片时，在本批工具结果之后补入尚未进入窗口的图片。附件限额见[读取本地资料](../guides/card-author.md#读取本地资料)。
 
+## 原生文本输入
+
+默认通过函数传入 JSON 参数。开启 [OpenAI 原生文本工具](model-api.md#原生文本工具) 后，支持的官方连接可向 `write_handoff` 和 `new_context` 直接传入完整笔记。即使原文看起来像 JSON，也原样写入 `content`。强制换窗只声明 `new_context`，不提供云端搜索。
+
+官方 GPT-6.3 Astra 及其日期快照还可向 `set_text_field` 和 `edit_document_text` 传入多行文本。首行为单行 JSON 对象，含除 `text` 外的原参数。下一行开始写原文，最后另起一行写 `*** End Text`。例如，替换已读的现有展示模板时可这样填写。
+
+```text
+{"card_ref":"C1","path":"/data/extensions/regex_scripts/0/replaceString","comment":"为称呼添加强调"}
+<span class="name">{{user}}</span>
+*** End Text
+```
+
+首行与末行的分隔换行沿用首行的 LF 或 CRLF。只去掉这两处分隔和结束标记后的一个可选换行。原文中的空行、反斜杠、引号和更早出现的同名标记都保留。需要清空时保留一行空原文。局部替换时，首行中的 `old_text` 仍按 JSON 转义，须在已读原文中唯一命中。首行格式错误、字段重名、首行另含 `text` 或缺少结束标记时拒绝这次修改，模型可按返回提示修正。
+
+两种输入都应用下列路径、读取与授权检查。工作记录和历史回读展示转换后的业务参数，兼容的 Responses 续答保留原生交换。角色卡、独立世界书和导出文件的格式不变。
+
 ## 路径与修改
 
 `edit_document_text`、`transfer_document`、`patch_draft`、`revert_draft` 和 `set_text_field` 都要传 1–2,000 字符的 `comment`。旧参数 `reason` 不再接受。未知参数或类型错误会返回可修正的错误，失败标记随结果保存。Anthropic 续答使用 `tool_result.is_error=true`，其他接口保留错误正文。
@@ -136,7 +152,7 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 | `POST /runs` | 传 `operation_id` 发送。`resume_run_id` 续接最新未完成任务，非空 `text` 或新选的 `skill` 表示补充要求 |
 | `GET /pending-drafts`、`DELETE /progress` | 查看未完成版本或丢弃待续进度 |
 | `GET /context`、`GET /tools` | 已提交的上下文状态及待续标志、当前工具目录 |
-| `POST /preview`、`POST /stats` | 只读预览、用量和缓存统计，不发起模型请求 |
+| `POST /preview`、`POST /stats` | 只读预览、用量和缓存统计，不发起模型请求。预览的 `tools` 返回本次目录，统计和 `context_stats` 事件的 `native_text_tools` 列出其中使用原生文本的工具名 |
 
 发送、预览和统计均接受 `target_refs`、`persona_access` 和 `skill`。选择 `adapt` 或 `status-display` 时须指定角色卡，文字可留空。未补充要求的续接保留原任务目标、权限和流程。发送与保存分别按 `operation_id` 去重。
 

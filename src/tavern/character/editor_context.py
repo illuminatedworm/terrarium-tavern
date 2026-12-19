@@ -16,6 +16,7 @@ from tavern.core.context_usage import context_usage, pressure_tokens
 from tavern.core.message_adapter import adapt_messages, runtime_messages
 from tavern.core.model_view import HANDLE, ModelView
 from tavern.scripting.native_response import portable
+from tavern.scripting.protocols import tool_spec
 from tavern.scripting.request_context import response_origin
 
 
@@ -93,8 +94,17 @@ class EditorContext:
 
     def request_tools(self) -> list[dict]:
         if self.must_rollover:
-            return [d for d in self.owner.definitions if d.get("function", {}).get("name") == "new_context"]
+            return [d for d in self.owner.definitions if tool_spec(d).get("name") == "new_context"]
         return self.owner.definitions
+
+    def request_stats(self, usage: dict) -> dict:
+        return {
+            "context_usage": usage,
+            "context_limit": self.owner.cfg.context_tokens,
+            "model": self.owner.cfg.model,
+            "native_text_tools": [d["name"] for d in self.request_tools() if d.get("type") == "custom"],
+            **self.image_stats(),
+        }
 
     def __init__(self, saved, owner, *, history=None):
         self.owner = owner

@@ -18,7 +18,7 @@ export interface EditorAction {
   resultTruncated?: boolean;
   duration?: number;
 }
-const labels: Record<string, string> = {
+export const editorToolLabels: Record<string, string> = {
   overview: '查看草稿概览',
   list_documents: '浏览文档目录',
   search_documents: '搜索草稿原文',
@@ -73,7 +73,7 @@ export function editorActions(events: EditorEvent[], runStatus: string): EditorA
       const action: EditorAction = actions.get(id) || {
         id,
         seq: event.seq,
-        title: labels[p.tool] || p.tool,
+        title: editorToolLabels[p.tool] || p.tool,
         target: '',
         status: 'running',
       };

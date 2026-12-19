@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from tavern.core.cache_policy import fingerprint
+from tavern.scripting.custom_tools import custom_arguments
 from tavern.scripting.http_errors import upstream_detail
 
 REASONING_FIELDS = ("reasoning", "reasoning_details", "reasoning_content")
@@ -15,13 +16,8 @@ RESPONSE_CALLS = ("function_call", "custom_tool_call")
 def response_arguments(item: dict) -> str:
     """Bind native inputs to their portable business arguments without executing them."""
     if item["type"] == "custom_tool_call":
-        if item["name"] == "roll_dice":
-            from tavern.scripting.calculation import dice_arguments
-
-            return json.dumps(dice_arguments(item["input"]), ensure_ascii=False, separators=(",", ":"))
-        # Keep JSON-looking prose, whitespace and escapes literal. The original
-        # item stays on the native attachment beside this portable argument.
-        return json.dumps({"content": item["input"]}, ensure_ascii=False, separators=(",", ":"))
+        args = custom_arguments(item["name"], item["input"])
+        return json.dumps(args, ensure_ascii=False, separators=(",", ":"))
     return item["arguments"]
 
 

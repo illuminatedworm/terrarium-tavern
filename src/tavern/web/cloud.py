@@ -5,6 +5,7 @@ from contextlib import aclosing
 
 from kohakuterrarium.llm.base import ToolSchema
 
+from tavern.scripting.protocols import tool_spec
 from tavern.web.sources import source_links as public_links
 
 HOSTED_TOOL = {"type": "web_search", "external_web_access": True}
@@ -93,7 +94,7 @@ class WebSession:
         excluded = (
             {"web_search", "read_webpage"} if self.mode == "off" else {"web_search"} if self.cloud else set()
         )
-        result = [d for d in base if d.get("function", {}).get("name") not in excluded]
+        result = [d for d in base if tool_spec(d).get("name") not in excluded]
         return [*result, copy.deepcopy(HOSTED_TOOL)] if self.cloud else result
 
     async def chat(self, provider, messages, base, *, extra_body=None, on_fallback=None):
@@ -101,7 +102,13 @@ class WebSession:
         for _ in range(2):
             cloud = self.cloud and options.get("tool_choice", "auto") in ("auto", "required")
             definitions = self.definitions(base)
-            schemas = [ToolSchema(**d["function"]) for d in definitions if d.get("type") == "function"]
+            # Custom declarations are already flat. Hosted search is selected
+            # separately below and must never become a locally callable tool.
+            schemas = [
+                ToolSchema(**d["function"]) if d["type"] == "function" else d
+                for d in definitions
+                if d.get("type") in ("function", "custom")
+            ]
             kwargs = {"tools": schemas, "extra_body": options}
             if cloud:
                 kwargs.update(_web_search=True, _web_role=self.role, _web_event=self.event)

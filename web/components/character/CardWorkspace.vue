@@ -19,7 +19,7 @@ import { conversationModelProfile } from '../../lib/modelConnections';
 import { type ConversationCacheUsage, type EditorContextStats } from '../../lib/editorContextStats';
 import { contextTokens, contextUsageDetails, contextUsageLabel } from '../../lib/contextUsage';
 import { useCardReferencePicker } from '../../composables/useCardReferencePicker';
-import type { EditorEvent } from '../../lib/cardAgentActivity';
+import { editorToolLabels, type EditorEvent } from '../../lib/cardAgentActivity';
 import { equal } from '../../lib/settingsDocument';
 import { editorSkillPresets, type EditorSkillId, type EditorSkillPreset } from '../../lib/cardAuthorSkills';
 import { eventCursor } from '../../lib/turnStream';
@@ -43,6 +43,7 @@ import { channelLabels, providerChannel, type Channel } from '../../lib/channels
 import ConversationMessageAdapter from '../settings/ConversationMessageAdapter.vue';
 import ChatGPTUsage from '../common/ChatGPTUsage.vue';
 import CacheRateStat from '../common/CacheRateStat.vue';
+import FieldHelp from '../common/FieldHelp.vue';
 import { handleComposerKeydown, sendShortcutHint, type SendShortcut } from '../../lib/composerShortcut';
 
 const props = defineProps<{
@@ -50,6 +51,7 @@ const props = defineProps<{
   library: any[];
   worldbooks: any[];
   modelProfile: ModelProfile;
+  settingsRevision?: number;
   providers: Provider[];
   sendShortcut?: SendShortcut;
 }>();
@@ -118,6 +120,16 @@ async function classifyChannel(channel_origin: Channel) {
   });
 }
 const contextStats = ref<EditorContextStats | null>(null);
+const textTools = computed(() =>
+  contextStats.value?.model === selectedProfile.value.model
+    ? (contextStats.value?.native_text_tools ?? [])
+    : [],
+);
+const textToolsHelp = computed(
+  () =>
+    textTools.value.map((name) => editorToolLabels[name] || name).join('、') +
+    '使用原生文本输入。可在“通用 → 杂项 → 实验性功能”调整。',
+);
 const cacheUsage = ref<ConversationCacheUsage | null>(null);
 const statsError = ref('');
 const contextLabel = computed(
@@ -234,8 +246,17 @@ watch(
   { flush: 'sync' },
 );
 watch(quickEffort, (value) => localStorage.setItem(`tavern-editor-effort-${props.conversationId}`, value));
-watch([input, quickEffort, targetRefs, chosenSkill, personaAccess, () => props.modelProfile], () =>
-  scheduleStats(),
+watch(
+  [
+    input,
+    quickEffort,
+    targetRefs,
+    chosenSkill,
+    personaAccess,
+    () => props.modelProfile,
+    () => props.settingsRevision,
+  ],
+  () => scheduleStats(),
 );
 watch([targetRefs, chosenSkill], () =>
   sessionStorage.setItem(scopeKey, JSON.stringify({ targets: targetRefs.value, skill: chosenSkill.value })),
@@ -1007,6 +1028,7 @@ onBeforeUnmount(() => {
               :error="error"
             />
             <span :title="contextTitle" :class="{ 'cw-stats-error': statsError }">{{ contextLabel }}</span>
+            <span v-if="textTools.length">原生文本工具 <FieldHelp :tooltip="textToolsHelp" /></span>
             <CacheRateStat :usage="cacheUsage" />
           </p>
         </form>

@@ -270,7 +270,7 @@ def register_conversation_routes(app, editor):
             cfg,
             "card_author",
             failed=bool(row and row[0]),
-        ).definitions(tool_definitions(row[1] if row and row[1] else "off"))
+        ).definitions(tool_definitions(row[1] if row and row[1] else "off", settings=cfg))
 
     @app.get(base + "/{wid}/context")
     def context(wid: str):
@@ -337,7 +337,7 @@ def register_conversation_routes(app, editor):
             owner.cfg,
             "card_author",
             failed=bool(progress and progress.get("web_fallback")),
-        ).definitions(tool_definitions(request.get("persona_access", "off")))
+        ).definitions(tool_definitions(request.get("persona_access", "off"), settings=owner.cfg))
         if payload.text.strip() or payload.skill:
             sequence = history[-1]["seq"] + 1 if history else 1
             owner.current_refs.append(f"H{sequence}")
@@ -375,10 +375,7 @@ def register_conversation_routes(app, editor):
                 (wid,),
             ).fetchone()
         return {
-            "context_usage": owner.context.last_usage,
-            "context_limit": owner.cfg.context_tokens,
-            "model": owner.cfg.model,
-            **owner.context.image_stats(),
+            **owner.context.request_stats(owner.context.last_usage),
             "usage": json.loads(row[0]) if row else None,
             "cache_usage": editor.edits.conversation_cache_usage(wid),
             "cache_breakpoint": owner.context.cache_breakpoint,
