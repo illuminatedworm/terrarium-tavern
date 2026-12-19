@@ -1403,13 +1403,14 @@ class Store(MessageAdapters):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "UPDATE turns SET status='cancelled',pending=NULL,draft='',preview=NULL "
+                "UPDATE turns SET status='cancelled',pending=NULL,draft='' "
                 "WHERE id=? AND status='awaiting_review' RETURNING session",
                 (tid,),
             ).fetchone()
             if row is None:
                 raise Conflict("此回合没有待审核变更")
             self.story_cache.finish(db, row["session"], tid, "cancelled")
+            db.execute("DELETE FROM turn_previews WHERE turn=?", (tid,))
             db.execute("DELETE FROM story_progress WHERE turn=?", (tid,))
             db.execute(
                 "INSERT INTO events(turn,kind,payload,created) VALUES (?,?,?,?)",
@@ -1479,7 +1480,7 @@ class Store(MessageAdapters):
             CASE WHEN json_type(pending,'$.review_changes') IS NOT NULL
             THEN json_object('review_changes',json_extract(pending,'$.review_changes')) ELSE pending END AS pending"""
             if reader
-            else "*"
+            else "t.*,(SELECT payload FROM turn_previews WHERE turn=t.id) AS preview"
         )
         with self.connection() as db:
             db.execute("BEGIN")
@@ -1540,6 +1541,20 @@ class Store(MessageAdapters):
         if not set(fields).issubset({"status", "draft", "error", "preview", "pending"}):
             raise ValueError("无效回合字段")
         with self.connection() as db:
+            # SQLite rewrites the row (including overflow pages) on every draft append.
+            # Keep multi-MB context previews separate even while the turn is running.
+            if "preview" in fields:
+                preview = fields.pop("preview")
+                if preview is None:
+                    db.execute("DELETE FROM turn_previews WHERE turn=?", (tid,))
+                else:
+                    db.execute(
+                        "INSERT INTO turn_previews(turn,payload) VALUES (?,?) "
+                        "ON CONFLICT(turn) DO UPDATE SET payload=excluded.payload",
+                        (tid, preview),
+                    )
+                if not fields:
+                    return
             result = db.execute(
                 f"UPDATE turns SET {','.join(f'{k}=?' for k in fields)} WHERE id=?", (*fields.values(), tid)
             )

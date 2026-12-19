@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 
 
 # Persistent database format; bump together with docs/guides/maintenance.md.
-# v45 keeps older readers from treating each accepted plain segment as segment one.
-SCHEMA_VERSION = 45
+# v46 separates the request preview from the frequently updated streaming draft.
+SCHEMA_VERSION = 46
 SETTINGS_VERSIONS = range(2, 31)
 # Columns added to sessions after schema 1, in introduction order. Missing ones are
 # appended on open; fresh databases get the original CREATE TABLE plus these.
@@ -192,7 +192,7 @@ def _initialize_core_tables(store: "Store") -> None:
             CREATE INDEX IF NOT EXISTS messages_session ON messages(session);
             CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY, session TEXT NOT NULL,
                 operation TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL,
-                draft TEXT NOT NULL DEFAULT '', error TEXT, preview TEXT, pending TEXT,
+                draft TEXT NOT NULL DEFAULT '', error TEXT, pending TEXT,
                 created REAL NOT NULL, UNIQUE(session,operation));
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 turn TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created REAL NOT NULL);
@@ -231,6 +231,9 @@ def _initialize_core_tables(store: "Store") -> None:
 
 
 def _initialize_story_tables(db: sqlite3.Connection) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS turn_previews (
+        turn TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+        payload TEXT NOT NULL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS story_trace (
         session TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
         seq INTEGER NOT NULL, window_id TEXT NOT NULL, payload TEXT NOT NULL,
@@ -284,6 +287,13 @@ def _initialize_feature_tables(store: "Store") -> None:
 
 
 def _migrate_data(db: sqlite3.Connection, previous_schema: int) -> None:
+    if previous_schema < 46 and any(row[1] == "preview" for row in db.execute("PRAGMA table_info(turns)")):
+        # Preserve the exact JSON, including previews of interrupted turns. The copy,
+        # column removal and version change commit together without decoding the history.
+        db.execute(
+            "INSERT INTO turn_previews(turn,payload) SELECT id,preview FROM turns WHERE preview IS NOT NULL"
+        )
+        db.execute("ALTER TABLE turns DROP COLUMN preview")
     if previous_schema == 31:
         # A failed first turn may still resume with its original empty window.
         # Its saved user snapshot predates any rollover during the attempt.

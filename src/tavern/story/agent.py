@@ -785,8 +785,6 @@ class StoryAgent:
                     and not self.must_rollover,
                 }
                 self.restore_preview()
-                if preview:
-                    self.preview.begin_segment()
                 try:
                     messages = provider_messages(provider, model_messages(compiled), self.settings)
                     # Compaction can send requests too; only this narrative/tool
@@ -794,14 +792,15 @@ class StoryAgent:
                     dispatching_reports = reports.copy()
                     complete = getattr(provider, "chat_complete_with_preview", None)
                     if complete:
-                        response = await complete(
-                            messages,
-                            self.preview.append_segment if preview else None,
-                            on_usage=record_usage,
-                            _story_text=writing,
-                            _story_tool=direct_preview,
-                            extra_body=tool_options,
-                        )
+                        async with self.preview.segment(preview) as on_text:
+                            response = await complete(
+                                messages,
+                                on_text,
+                                on_usage=record_usage,
+                                _story_text=writing,
+                                _story_tool=direct_preview,
+                                extra_body=tool_options,
+                            )
                     else:
                         response = await provider.chat_complete(
                             messages, extra_body=tool_options, _story_text=writing

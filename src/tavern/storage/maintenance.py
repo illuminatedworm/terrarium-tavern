@@ -86,13 +86,14 @@ def clear_request_debug(store):
 
 def _plan(store, db, now, settings):
     rows = db.execute(f"""SELECT t.id,t.status,t.created,({_PROTECTED}) AS protected,
-        length(CAST(coalesce(t.preview,'') AS BLOB)) AS preview_bytes,
+        coalesce(length(CAST(p.payload AS BLOB)),0) AS preview_bytes,
         length(CAST(t.draft AS BLOB)) AS draft_bytes,
         (SELECT coalesce(sum(length(CAST(payload AS BLOB))),0)
          FROM events WHERE turn=t.id AND {_DETAIL}) AS event_bytes,
         (SELECT coalesce(sum(length(CAST(a.title AS BLOB))+length(CAST(a.text AS BLOB))),0)
          FROM story_lore_admissions a WHERE a.turn=t.id) AS admission_bytes
-        FROM turns t JOIN sessions s ON s.id=t.session ORDER BY t.created""").fetchall()
+        FROM turns t JOIN sessions s ON s.id=t.session
+        LEFT JOIN turn_previews p ON p.turn=t.id ORDER BY t.created""").fetchall()
     runs = runs_directory(store.root)
     run_groups = defaultdict(list)
     for path, size in _files(runs):
@@ -256,10 +257,8 @@ def cleanup(store, *, vacuum=False):
                     "message": event["message"] or LABELS.get(event["kind"], event["kind"]),
                 }
                 db.execute("UPDATE events SET payload=? WHERE seq=?", (dump(compact), event["seq"]))
-            db.execute(
-                "UPDATE turns SET preview=NULL,draft=CASE WHEN status='committed' THEN '' ELSE draft END WHERE id=?",
-                (turn["id"],),
-            )
+            db.execute("DELETE FROM turn_previews WHERE turn=?", (turn["id"],))
+            db.execute("UPDATE turns SET draft='' WHERE id=? AND status='committed'", (turn["id"],))
             files.extend(turn["files"])
         for row in cached:
             db.execute(f"DELETE FROM {row['table']} WHERE key=?", (row["key"],))

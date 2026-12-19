@@ -519,23 +519,37 @@ async def test_interface_failure_never_commits_partial_text_or_tools(tmp_path, t
 async def test_cancelled_preview_and_resume_after_restart_do_not_replay_partial_output(tmp_path):
     store, service, session = game(tmp_path, "chat_completions")
     gate = Gate()
-    stream = WireStream(delta("取消前的残片"), gate)
+    stream = WireStream(delta("取消前的残片"), delta("待合并的尾部"), gate)
     provider, _ = connect(store, service, opening(), stream)
     tid = submit(service, session)
     try:
         await asyncio.wait_for(gate.reached.wait(), 5)
+        assert replay(store, tid).startswith("取消前的残片")
         await service.story.cancel(tid)
         assert store.turn(tid)["status"] == "cancelled"
-        assert store.turn(tid)["draft"] == "" and store.story_progress(tid)["awaiting_story"]
+        assert store.turn(tid)["draft"] == replay(store, tid) == ""
+        assert store.story_progress(tid)["awaiting_story"]
         assert stream.closed and provider.http.is_closed
         assert [e["payload"]["name"] for e in store.events(tid) if e["kind"] == "story_tool_started"] == [
             "begin_story"
         ]
     finally:
         await service.close()
+    # Reopen the interrupted turn as schema 45 stored it. Its request preview
+    # must survive the upgrade without sitting on the row updated by every delta.
+    preview = store.turn(tid)["preview"]
+    assert preview and "preview" not in store.turn(tid, reader=True)
+    with store.connection() as db:
+        db.execute("ALTER TABLE turns ADD COLUMN preview TEXT")
+        db.execute("UPDATE turns SET preview=(SELECT payload FROM turn_previews WHERE turn=turns.id)")
+        db.execute("DROP TABLE turn_previews")
+        db.execute("UPDATE meta SET value='45' WHERE key='schema_version'")
     reopened = Store(tmp_path)
+    assert reopened.turn(tid)["preview"] == preview
+    with reopened.connection() as db:
+        assert "preview" not in {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
     resumed_service = runtime(reopened)
-    complete = WireStream(*story_events("重新生成的完整正文"))
+    complete = WireStream(delta("重新"), delta("生成的"), delta("完整"), delta("正文"), terminal())
     _, sent = connect(reopened, resumed_service, complete, WireStream(terminal()))
     try:
         resumed = submit(resumed_service, session, operation_id="resumed", resume_turn_id=tid)
@@ -545,6 +559,8 @@ async def test_cancelled_preview_and_resume_after_restart_do_not_replay_partial_
         assert len(sent) == 2 and "已开写第 1 段" in str(sent[0]["messages"])
         assert reopened.session(session["id"])["messages"][-1]["raw"] == "重新生成的完整正文"
         assert replay(reopened, resumed) == "重新生成的完整正文"
+        chunks = [e["payload"]["text"] for e in reopened.events(resumed) if e["kind"] == "text"]
+        assert chunks == ["重新", "生成的完整正文"]
     finally:
         await resumed_service.close()
 
