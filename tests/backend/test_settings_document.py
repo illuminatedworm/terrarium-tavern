@@ -15,16 +15,25 @@ from tavern.storage.store import Store
 
 
 async def test_story_model_undo_only_retires_cache_for_changed_connections(tmp_path):
+    from tavern.search.retrieval_config import ModelProfile, Provider
     from tavern.storage.story_cache import story_cache_window
 
     app = create_app(tmp_path)
     store = app.state.store
     doc = store.settings_document()
     doc.story.model.provider_id, doc.story.model.model = "default", "A"
+    doc.shared.providers.append(Provider(id="official", auth_mode="openai_api_key", api_key="fixture"))
+    doc.story.official_model = ModelProfile(
+        provider_id="official", api_mode="responses", api_path="v1", model="gpt-5.4"
+    )
+    doc.shared.openai_text_tools = True
     store.save_settings(doc)
     card = store.import_card(b'{"name":"fixture","first_mes":"Opening"}')
     options = SessionCreate(card_id=card["id"])
     inherited, pinned = store.new_session(options), store.new_session(options)
+    # This model only uses text tools when the story has planning enabled.
+    # A global comparison cannot infer that from the connection alone.
+    official = store.new_session(SessionCreate(card_id=card["id"], channel_origin="chatgpt"))
     usage = {"prompt_tokens": 100, "cached_tokens": 70}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
         (
@@ -33,7 +42,7 @@ async def test_story_model_undo_only_retires_cache_for_changed_connections(tmp_p
                 json={"selection": {"provider_id": "default", "model": "A"}, "expected_revision": 0},
             )
         ).raise_for_status()
-        for session in (inherited, pinned):
+        for session in (inherited, pinned, official):
             sid = session["id"]
             cfg = store.session_settings(sid).for_role("story")
             window = story_cache_window(session["snapshot"], cfg.context_strategy)
@@ -57,10 +66,17 @@ async def test_story_model_undo_only_retires_cache_for_changed_connections(tmp_p
                 json={"page": "story.model", "expected_revision": updated.json()["revisions"]["story"]},
             )
         ).raise_for_status()
-        for session, expected in ((inherited, None), (pinned, usage)):
+        for session, expected in ((inherited, None), (pinned, usage), (official, usage)):
             preview = await client.post(f"/api/sessions/{session['id']}/preview", json={})
             preview.raise_for_status()
             assert preview.json()["cache_usage"] == expected
+        base = f"/api/sessions/{official['id']}"
+        (
+            await client.put(base + "/story/plot", json={"expected_revision": 0, "enabled": True})
+        ).raise_for_status()
+        preview = (await client.post(base + "/preview", json={})).json()
+        assert any(t.get("name") == "write_plot" and t["type"] == "custom" for t in preview["tools"])
+        assert preview["cache_usage"] == usage
 
 
 async def test_composer_shortcut_persistence_validation_and_page_undo(tmp_path):

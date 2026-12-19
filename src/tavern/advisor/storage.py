@@ -119,7 +119,8 @@ class AdvisorStore:
     @staticmethod
     def story_head(db, sid):
         row = db.execute(
-            "SELECT id,head,channel_origin,revision,opening_locked,model_selection,kemini,context_strategy FROM sessions WHERE id=?",
+            "SELECT id,head,channel_origin,revision,opening_locked,model_selection,kemini,context_strategy,"
+            "plot_enabled FROM sessions WHERE id=?",
             (sid,),
         ).fetchone()
         if row is None:

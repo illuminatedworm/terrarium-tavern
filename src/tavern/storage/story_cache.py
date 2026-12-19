@@ -12,7 +12,7 @@ from tavern.core.cache_policy import fingerprint
 from tavern.core.channels import provider_channel
 from tavern.core.model_selection import select_runtime
 from tavern.core.usage import aggregate_cache_usage
-from tavern.scripting.request_context import response_origin
+from tavern.scripting.request_context import connection_origin
 
 if TYPE_CHECKING:
     from sqlite3 import Connection
@@ -72,7 +72,7 @@ class StoryCache:
         self, sid: str, job: str, settings: Settings, snapshot: dict, *, resume: str | None = None
     ) -> None:
         now = time.time()
-        origin = fingerprint(response_origin(settings))
+        origin = fingerprint(connection_origin(settings))
         strategy = settings.context_strategy
         window = story_cache_window(snapshot, strategy)
         base, draft = _segment(window), None
@@ -166,7 +166,7 @@ class StoryCache:
 
     def change_origin(self, db: Connection, sid: str, settings: Settings) -> None:
         state = _load(db, sid)
-        if state is not None and state["origin"] != fingerprint(response_origin(settings)):
+        if state is not None and state["origin"] != fingerprint(connection_origin(settings)):
             self.reset(db, sid)
 
     def settings_changed(self, db: Connection, document: SettingsDocument) -> None:
@@ -186,7 +186,7 @@ class StoryCache:
                 settings = select_runtime(
                     settings.model_copy(), "story", {"provider_id": provider_id, "model": model}, channel
                 )
-            return fingerprint(response_origin(settings))
+            return fingerprint(connection_origin(settings))
 
         rows = db.execute(
             """SELECT s.id, s.channel_origin, json_extract(s.model_selection,'$.provider_id') AS provider,
@@ -205,7 +205,7 @@ class StoryCache:
             state = _load(db, sid)
         if (
             state is None
-            or state["origin"] != fingerprint(response_origin(settings))
+            or state["origin"] != fingerprint(connection_origin(settings))
             or state["base"]["window"] != story_cache_window(snapshot, settings.context_strategy)
         ):
             return None, None

@@ -10,12 +10,8 @@ from tavern.core.cache_policy import endpoint, fingerprint, shares_editor_cloud_
 from tavern.scripting.sent_breakpoints import SentBreakpoints
 
 
-def response_origin(settings, key=None):
-    """Bind opaque provider state to its actual credential, endpoint and model."""
-    # A former custom call cannot be followed by a function result after
-    # opting out. Drop the complete native exchange via the normal origin check.
-    text_tools = native_tool_names(settings)
-    text_format = "text-v2" if "write_story" in text_tools else "text-v1"
+def connection_origin(settings, key: str | None = None) -> dict:
+    """Stable recipient identity for grants, consultation recovery and cumulative usage."""
     if settings.auth_mode == "chatgpt_subscription":
         return {
             "api": "responses",
@@ -24,7 +20,6 @@ def response_origin(settings, key=None):
             "credential": fingerprint(
                 ["chatgpt_subscription", settings.chatgpt_account_id, settings._auth_generation]
             ),
-            **({"tool_format": f"namespace-{text_format}"} if text_tools else {}),
         }
     key = key if key is not None else settings.api_key or os.environ.get("TAVERN_API_KEY", "")
     return {
@@ -36,14 +31,21 @@ def response_origin(settings, key=None):
         "credential": fingerprint(["openai_api_key", key])
         if settings.auth_mode == "openai_api_key"
         else fingerprint(key),
-        # API functions now use the standard flat tool list. Old namespace
-        # checkpoints/reasoning must rebuild from portable local history once.
-        **(
-            {"tool_format": f"flat-{text_format}" if text_tools else "functions-v1"}
-            if settings.auth_mode == "openai_api_key"
-            else {}
-        ),
+        # Preserve the pre-experiment identity of official flat API connections.
+        **({"tool_format": "functions-v1"} if settings.auth_mode == "openai_api_key" else {}),
     }
+
+
+def response_origin(settings, key: str | None = None) -> dict:
+    """Also bind native items and checkpoints to their actual call/output format."""
+    origin = connection_origin(settings, key)
+    # Incompatible replay must discard the whole native exchange. It must
+    # never pair a former custom call with a function result after opting out.
+    if text_tools := native_tool_names(settings):
+        group = "namespace" if settings.auth_mode == "chatgpt_subscription" else "flat"
+        version = "text-v2" if "write_story" in text_tools else "text-v1"
+        origin["tool_format"] = f"{group}-{version}"
+    return origin
 
 
 @dataclass

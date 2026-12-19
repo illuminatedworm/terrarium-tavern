@@ -16,7 +16,7 @@ from tavern.core.model_view import HANDLE, ModelView
 from tavern.media.images import materialize
 from tavern.media.routing import story_key
 from tavern.scripting.native_response import portable
-from tavern.scripting.request_context import response_origin
+from tavern.scripting.request_context import connection_origin
 from tavern.search.retrieval_config import ModelProfile
 
 
@@ -132,7 +132,9 @@ def context_identity(cfg, config, *, version=2, prompt=None, retired_mappings=No
     return fingerprint(
         [
             version,
-            response_origin(cfg),
+            # Only completed consultations enter this summary. Story tool
+            # declarations can change without changing the chosen recipient.
+            connection_origin(cfg),
             config.system_prompt if prompt is None else prompt,
             config.context_strategy,
             cfg.context_tokens,

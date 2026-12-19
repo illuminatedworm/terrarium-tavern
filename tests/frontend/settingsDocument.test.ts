@@ -10,7 +10,7 @@ import {
 
 const fixture = () =>
   ({
-    version: 29,
+    version: 30,
     story: {
       model: { model: 'full', reply_tokens: 2048 },
       system_prompt: {
@@ -18,7 +18,11 @@ const fixture = () =>
         options: [{ text: 'story prompt', name: '' }, ...Array(3).fill({ text: '', name: '' })],
       },
     },
-    shared: { unicode_story_enabled: false, providers: [{ id: 'p', name: 'Provider', has_api_key: true }] },
+    shared: {
+      unicode_story_enabled: false,
+      openai_text_tools: false,
+      providers: [{ id: 'p', name: 'Provider', has_api_key: true }],
+    },
     revisions: { story: 0, shared: 0 },
     pages: [],
     prompt_definitions: [],
@@ -53,6 +57,7 @@ describe('settings acknowledgements', () => {
     const draft = clone(saved);
     draft.story.model.reply_tokens = 4096;
     draft.shared.send_shortcut = 'enter';
+    draft.shared.openai_text_tools = true;
     const response = applySettingsUpdate(saved, {
       revisions: { story: 1, shared: 0 },
       changes: { story: { 'model.reply_tokens': 3000 } },
@@ -61,6 +66,7 @@ describe('settings acknowledgements', () => {
     const rebased = rebaseSettings(saved, draft, response, 'story', { 'model.reply_tokens': 3000 });
     expect(rebased.story.model.reply_tokens).toBe(4096);
     expect(rebased.shared.send_shortcut).toBe('enter');
+    expect(rebased.shared.openai_text_tools).toBe(true);
     expect(rebased.revisions.story).toBe(1);
     const other = applySettingsUpdate(saved, {
       revisions: { story: 0, shared: 1 },

@@ -71,6 +71,59 @@ def test_independent_models_but_immutable_channel(tmp_path):
     assert (cfg.model, cfg.api_mode, cfg.api_path) == ("different-model", "gemini", "proxy/v1beta")
 
 
+async def test_frozen_native_story_catalog_does_not_grant_writes_or_block_advisor_resume(tmp_path):
+    import httpx
+
+    from tavern.chatgpt.provider import ChatGPTProvider
+    from tavern.core.models import SessionCreate
+    from tests.backend.chatgpt_fixtures import completed, sse
+
+    _, store, original, advisor = setup(tmp_path)
+    doc = store.settings_document()
+    doc.shared.providers.append(Provider(id="official", auth_mode="openai_api_key", api_key="fixture"))
+    doc.story.official_model = ModelProfile(
+        provider_id="official", model="gpt-5.4", api_mode="responses", api_path="v1"
+    )
+    doc.shared.openai_text_tools = True
+    store.save_settings(doc)
+    session = store.new_session(SessionCreate(card_id=original["card"], channel_origin="chatgpt"))
+    sid = session["id"]
+    with store.connection() as db:
+        db.execute("UPDATE sessions SET plot_enabled=1 WHERE id=?", (sid,))
+    wire = []
+
+    def route(request):
+        wire.append(json.loads(request.content))
+        if len(wire) == 1:
+            attempt = {
+                "type": "custom_tool_call",
+                "id": "ctc",
+                "call_id": "test",
+                "name": "write_plot",
+                "input": "参谋不得写入剧情大纲",
+            }
+            return sse({**completed(""), "output": [attempt]})
+        return sse(completed("咨询完成"))
+
+    def provider():
+        cfg, _ = runtime_config(store, store.session(sid), {})
+        return ChatGPTProvider(
+            cfg, cfg.api_key, http_client=httpx.AsyncClient(transport=httpx.MockTransport(route))
+        )
+
+    failed = await ask(advisor, sid, provider())
+    assert failed["resumable"] and "invalid_tool_call" in failed["error"]
+    assert any(t["type"] == "custom" and t["name"] == "write_plot" for t in wire[0]["tools"])
+    assert any(t.get("type") == "additional_tools" for t in wire[0]["input"])
+    doc.shared.openai_text_tools = False
+    store.save_settings(doc)
+    resumed = await ask(advisor, sid, provider(), "", failed["id"])
+    assert resumed["status"] == "completed", resumed["error"]
+    assert not any(t["type"] == "custom" or t.get("name") == "write_plot" for t in wire[1]["tools"])
+    assert not any(t.get("type") == "additional_tools" for t in wire[1]["input"])
+    assert store.session(sid)["snapshot"] == session["snapshot"]
+
+
 class ConcurrentEdit(ToolLLM):
     def __init__(self, store, sid):
         super().__init__(
