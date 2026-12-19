@@ -57,6 +57,30 @@ def test_android_calculations_serialize_on_each_backend_loop(monkeypatch):
         assert asyncio.run(two_stories()) == [{"value": "1"}, {"value": "2"}]
 
 
+def test_dice_lines_and_json_share_one_batch_contract():
+    from tavern.scripting.calculation import DICE_GRAMMAR, dice_arguments
+    from tavern.story.tools import RollDice
+
+    # Generated input often ends with LF. Forbidding that ending can force
+    # the decoder to invent further checks instead of closing the call.
+    text = "优势:2d20kh1+3\n判定： 8d10>=8+1d6\nd%\n4dF\n(3/2)d6\n"
+    assert re.fullmatch(DICE_GRAMMAR, text)
+    assert RollDice.model_validate(dice_arguments(text)).model_dump() == {
+        "checks": [
+            {"label": "优势", "formula": "2d20kh1+3"},
+            {"label": "判定", "formula": "8d10>=8+1d6"},
+            {"label": "", "formula": "d%"},
+            {"label": "", "formula": "4dF"},
+            {"label": "", "formula": "(3/2)d6"},
+        ]
+    }
+    for bad in ["1d6\n\n", ":1d6", "1d6\n\n2d8", "1d6\n" * 33, "名" * 41 + ":d6", "d6;" + "1" * 254, "1+2"]:
+        with pytest.raises(ValidationError):
+            RollDice.model_validate(dice_arguments(bad))
+    with pytest.raises(ValidationError):
+        RollDice.model_validate({"checks": [{"formula": "d6", "total": 6}]})
+
+
 async def test_dice_receipt_is_durable_before_publication_and_only_regeneration_redraws(story, monkeypatch):
     from tavern.scripting.calculation import calculate
 
@@ -2028,6 +2052,10 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
             )
             rejected = await client.put(url, json={"expected_revision": 0, "disabled_tools": ["begin_story"]})
             assert rejected.status_code == 400
+            dice = next(t for t in catalog if t["name"] == "roll_dice")
+            assert dice["enabled"] and dice["available"] and dice["controlled_by"] == "calculate"
+            rejected = await client.put(url, json={"expected_revision": 0, "disabled_tools": ["roll_dice"]})
+            assert rejected.status_code == 400
             assert store.session(session["id"])["disabled_tools"] == initially_disabled
             preview_url = f"/api/sessions/{session['id']}/preview"
             original_tools = (await client.post(preview_url, json={"text": "继续"})).json()["tools"]
@@ -2097,12 +2125,14 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
                     "disabled_tools": [
                         name
                         for name in SPECS
-                        if name not in {"begin_story", "read_lore_full", *feature_controlled}
+                        if name not in {"begin_story", "read_lore_full", "roll_dice", *feature_controlled}
                     ],
                 },
             )
             assert response.status_code == 200, response.text
             session = response.json()
+            dice = next(t for t in (await client.get(url)).json()["tools"] if t["name"] == "roll_dice")
+            assert not dice["enabled"] and not dice["available"]
             no_tools = Model("仅提交正文")
             result, session = await turn(service, session, no_tools)
             assert result["status"] == "committed", result["error"]

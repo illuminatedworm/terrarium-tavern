@@ -96,6 +96,8 @@ Content-Type: application/json
 
 **`shared.openai_text_tools`** 位于 `shared.misc` 页面，接受严格布尔值，默认 `false`。使用[原生文本工具](model-api.md#原生文本工具)时，`GET /api/sessions/{sid}/story/tools` 的相应项返回 `type: "custom"` 和 `format`，省去函数的 `parameters`。直接交付使用 `write_story` 替换 `begin_story`，正文入口始终由协议控制。上下文预览的 `tools` 按实际顺序列出声明。
 
+`roll_dice` 的 `controlled_by` 为 `calculate`。保存会话工具设置时，只在 `disabled_tools` 中增删 `calculate`，同时控制程序运算和骰式检定。单独禁用 `roll_dice` 会返回参数错误。
+
 **`shared.kemini`** 位于 `shared.misc` 页面，提供 `enabled` 和 `normal_disclaimer_enabled` 两个开关（默认都关闭）与十项可编辑文本。保存、修订检查和撤回沿用共享设置。
 
 - `enabled` 只允许创建并继续 Kemini 实验对话，本身不改变任何对话。为 `false` 时，`POST /api/sessions` 拒绝 `kemini: true`，已有 Kemini 实验对话的生成回合也被拒绝。

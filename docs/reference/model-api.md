@@ -138,7 +138,8 @@ Chat Completions 回放纯文字回复时省略空的 `tool_calls` 数组，避�
 
 - **声明与接收。** `write_plot` 可用 [Responses Custom Tool](https://developers.openai.com/api/docs/guides/function-calling#custom-tools)，声明 `type: "custom"` 和 `format: {"type":"text"}`，省去 `parameters` 和 `strict`。SIWC 遵循[订阅工具限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。运行时按本次允许的名称、调用类型和命名空间复核，强制换窗、禁用工具和参谋 agent 的只读权限仍有效。
 - **直接交付。** `gpt-6.3-astra` 及其日期快照还可用 `write_story`。只有成功接收的整段正文才会和原生回执一起进入下次请求。兼容来源看到配对的原生交换，通用历史在同一位置保留普通正文。已接收的正文不会作为待执行工具再次运行。
-- **流式输入。** 按 `output_index` 和输出项身份归集 [`response.custom_tool_call_input` 事件](https://developers.openai.com/api/reference/resources/responses/streaming-events)。只有 `write_story` 的明文分片可预览。收齐并核对整个响应后，把 `input` 原样作为 `content` 字符串交给原有校验。即使文字看起来像 JSON 也不再次解码。
+- **逐行骰式。** 同一型号可用 `roll_dice` 的 `grammar` 格式。正则只限定行结构、可选名称和骰子标记，允许末尾一个换行。实测禁止这个换行可能导致模型继续生成额外检定。程序将输入转成 [`checks` 列表](story-tools.md#运算与掷骰)，所有渠道共用参数校验、骰式解析、额度和结果记录。参谋 agent 复用剧情目录时逐项核对支持范围。
+- **流式输入。** 按 `output_index` 和输出项身份归集 [`response.custom_tool_call_input` 事件](https://developers.openai.com/api/reference/resources/responses/streaming-events)。只有 `write_story` 的明文分片可预览。收齐并核对整个响应后，正文和大纲原样作为 `content` 字符串交给原有校验。即使文字看起来像 JSON 也不再次解码。
 - **续答与恢复。** 同一兼容来源按原顺序回放加密推理和 `custom_tool_call`，用对应 `call_id` 发送 `custom_tool_call_output`。结果类型跟随该批实际调用，普通函数仍配对 `function_call_output`。云端压缩不能跨过未配对调用。模型、凭据或实际工具格式变化时，按通用记录回放完整函数参数和配对结果，重新核对压缩检查点。已执行的规划不会因回放再次写入。
 
 ## 原生回复与用量

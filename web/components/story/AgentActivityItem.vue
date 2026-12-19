@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { api } from '../../lib/api';
-import { toolLabels, type AgentActivity } from '../../lib/agentActivity';
+import { diceReadout, toolLabels, type AgentActivity } from '../../lib/agentActivity';
 import Icon from '../common/Icon.vue';
 
 const props = defineProps<{
@@ -19,6 +19,10 @@ const errors = ref<Partial<Record<Part, string>>>({});
 const loading = ref(new Set<Part>());
 let generation = 0;
 const isStoryDelivery = computed(() => props.item.name === 'submit_story');
+const dice = computed(() => {
+  const result = pages.value.result;
+  return props.item.name === 'roll_dice' && result?.next === null ? diceReadout(result.text) : '';
+});
 const parts = computed<Part[]>(() => (props.item.kind === 'tool' ? ['arguments', 'result'] : ['content']));
 const title = computed(
   () =>
@@ -139,7 +143,14 @@ onBeforeUnmount(() => {
         <h3>{{ labels[part] }}</h3>
         <p v-if="part === 'result' && item.status === 'running'" class="muted">等待工具返回…</p>
         <template v-else>
-          <pre v-if="pages[part]">{{ pages[part]!.text || '（空）' }}</pre>
+          <template v-if="part === 'result' && dice">
+            <pre>{{ dice }}</pre>
+            <details class="dice-raw">
+              <summary>查看原始结果</summary>
+              <pre>{{ pages.result!.text }}</pre>
+            </details>
+          </template>
+          <pre v-else-if="pages[part]">{{ pages[part]!.text || '（空）' }}</pre>
           <p v-if="pages[part] && partNotes?.[part]" class="activity-note">{{ partNotes[part] }}</p>
           <p v-if="loading.has(part)" class="muted">读取中…</p>
           <p v-if="errors[part]" role="alert">
@@ -272,6 +283,11 @@ onBeforeUnmount(() => {
 .activity-part button {
   margin-top: 8px;
   font-size: var(--fs-sm);
+}
+.dice-raw > summary {
+  margin: 8px 0;
+  color: var(--text-muted);
+  cursor: pointer;
 }
 @container (max-width: 380px) {
   .activity-name {

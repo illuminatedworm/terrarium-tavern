@@ -350,10 +350,28 @@ Set clues for next turn's automatic worldbook lookup: the scenes, people, places
 {"ok":true,"data":{"saved_to_draft":true}}
 ```
 
+## `roll_dice`
+
+```text
+Roll one or more checks in order. Follow the applicable game rules. Returns totals, actual faces and kept/dropped dice. Use Roll20 notation: arithmetic, kh/kl/dh/dl, r/ro, !/!!/!p, success counts (8d10>8 counts 8 or higher). Use calculate for programs and bulk simulations. Limits: 1–32 checks, 40 characters per label, 256 ASCII characters per formula, 1–1000000 sides per numbered die, 256 individual dice including rerolls across the call, 32 KiB result.
+```
+
+请求：
+
+```json
+{"checks":[{"label":"固定修正","formula":"1d1+2"}]}
+```
+
+成功返回：
+
+```json
+{"ok":true,"data":{"rolls":[{"label":"固定修正","formula":"1d1+2","total":3,"pools":[{"sides":1,"dice":[{"value":1}],"total":1}]}]}}
+```
+
 ## `calculate`
 
 ```text
-Compute a JSON value in fresh, isolated JavaScript with Math.random() and roll(formula). Supply all inputs in code. For roll('4d6kh3').total + 3, the runtime records actual dice and kept/dropped results. Roll20 syntax supports arithmetic, kh/kl/dh/dl, r/ro, !/!!/!p and success counts (8d10>8 counts 8 or higher). Follow any applicable rules when choosing rolls. Summary mode is for bulk statistics. Limits per call: 1200 ms in JavaScript, 16 MiB guest heap, 32 KiB JSON result, 256 individual dice in detail or 20000 in summary, 1–1000000 sides per numbered die, 1–256 UTF-16 code units per formula (inclusive).
+Compute a JSON value in fresh, isolated JavaScript with Math.random() and roll(formula). Prefer roll_dice for ordinary checks. Supply all program inputs in code. For roll('4d6kh3').total + 3, the runtime records actual dice and kept/dropped results. Roll20 syntax supports arithmetic, kh/kl/dh/dl, r/ro, !/!!/!p and success counts (8d10>8 counts 8 or higher). Follow any applicable rules when choosing rolls. Summary mode is for bulk statistics. Limits per call: 1200 ms in JavaScript, 16 MiB guest heap, 32 KiB JSON result, 256 individual dice in detail or 20000 in summary, 1–1000000 sides per numbered die, 1–256 UTF-16 code units per formula (inclusive).
 ```
 
 请求：

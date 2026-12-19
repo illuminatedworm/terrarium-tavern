@@ -13,8 +13,12 @@ RESPONSE_CALLS = ("function_call", "custom_tool_call")
 
 
 def response_arguments(item: dict) -> str:
-    """All supported free-text tools bind one literal string to the business field content."""
+    """Bind native inputs to their portable business arguments without executing them."""
     if item["type"] == "custom_tool_call":
+        if item["name"] == "roll_dice":
+            from tavern.scripting.calculation import dice_arguments
+
+            return json.dumps(dice_arguments(item["input"]), ensure_ascii=False, separators=(",", ":"))
         # Keep JSON-looking prose, whitespace and escapes literal. The original
         # item stays on the native attachment beside this portable argument.
         return json.dumps({"content": item["input"]}, ensure_ascii=False, separators=(",", ":"))

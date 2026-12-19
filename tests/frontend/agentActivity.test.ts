@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { liveActivity, mergeActivity } from '../../web/lib/agentActivity';
+import { diceReadout, liveActivity, mergeActivity } from '../../web/lib/agentActivity';
 import { mergeWorkTurns } from '../../web/lib/workRecords';
 import {
   appendVisualInput,
@@ -11,6 +11,29 @@ import {
 import { rawApi } from '../../web/lib/api';
 
 vi.mock('../../web/lib/api', () => ({ rawApi: vi.fn() }));
+
+it('reports actual dice, drops and adjusted scores without evaluating the formula', () => {
+  const rolls = [
+    {
+      label: '潜行',
+      formula: '2d20kh1+3',
+      total: 14,
+      pools: [{ sides: 20, dice: [{ value: 11 }, { value: 4, dropped: true }], total: 11 }],
+    },
+    {
+      label: '',
+      formula: '1d6!pro<2',
+      total: 10,
+      pools: [
+        { sides: 6, dice: [{ value: 6 }, { extra: true, face: 5, value: 4, rerolled: [2] }], total: 10 },
+      ],
+    },
+  ];
+  const text = JSON.stringify({ ok: true, data: { rolls } });
+  expect(diceReadout(text)).toContain('潜行 · 2d20kh1+3 = 14\n  d20　11、4（弃）　合计 11');
+  expect(diceReadout(text)).toContain('加掷 重掷前 2 → 5 = 4');
+  expect(diceReadout(text.slice(0, -8))).toBe('');
+});
 
 it('previews only accepted graphics, preserving order and unfinished prose across replay and reopen', () => {
   const spec = { root: 'scene', elements: {}, state: { selection: '', detail: '' } };

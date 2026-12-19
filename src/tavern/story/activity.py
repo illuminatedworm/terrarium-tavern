@@ -4,7 +4,7 @@ import json
 from collections.abc import Sequence
 
 from tavern.core.errors import NotFound
-from tavern.story.protocol import failed
+from tavern.story.protocol import failed, succeeded
 
 
 def pretty(value):
@@ -89,6 +89,18 @@ def finish_tool(item, result, *, arguments=None):
     except (ValueError, TypeError):
         pass
     item["status"] = "error" if failed(result) else "returned"
+    if item.get("name") == "roll_dice" and succeeded(result):
+        # Only runtime receipts supply totals. Never infer outcomes from
+        # unvalidated requests or cut a number midway through the preview.
+        summary = ""
+        for roll in result["data"]["rolls"]:
+            name = roll["label"].strip() or roll["formula"]
+            part = f"{name} {roll['total']}"
+            if len(summary) + len(part) > 136:
+                summary = (summary or "骰式较长，展开查看") + " …"
+                break
+            summary += (" · " if summary else "") + part
+        item["summary"] = summary
 
 
 def text_item(key, order, content, *, is_story=False):

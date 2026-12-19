@@ -50,18 +50,16 @@ def _direct_text_model(settings: "Settings") -> str:
     return re.sub(r"-\d{4}-\d{2}-\d{2}$", "", settings.model)
 
 
-def direct_story_enabled(settings: "Settings") -> bool:
-    """Keep the change to the delivery sequence narrower than free-text arguments."""
-    return _direct_text_model(settings) == "gpt-6.3-astra" and settings._adapter_lane in ("story", "advisor")
-
-
-def text_tools_enabled(settings: "Settings") -> bool:
-    """An advisor can inherit the story catalog, never its write permissions."""
-    return direct_story_enabled(settings) or (
-        _direct_text_model(settings) in TEXT_TOOL_MODELS
-        and settings._adapter_lane in ("story", "advisor")
-        and settings._story_plot_enabled is not False
-    )
+def native_tool_names(settings: "Settings") -> set[str]:
+    """Transport capabilities only. The role's catalog still controls permissions."""
+    model = _direct_text_model(settings)
+    if model not in TEXT_TOOL_MODELS or settings._adapter_lane not in ("story", "advisor"):
+        return set()
+    # An advisor may inherit the story prefix, never its write permissions.
+    names = {"write_plot"} if settings._story_plot_enabled is not False else set()
+    if model == "gpt-6.3-astra":
+        names.update(("write_story", "roll_dice"))
+    return names
 
 
 def model_details(item):

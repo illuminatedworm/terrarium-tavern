@@ -836,6 +836,64 @@ async def test_direct_delivery_previews_only_its_input_and_replays_one_native_pa
         await service.close()
 
 
+async def test_native_dice_resume_as_json_preserves_the_published_rolls(tmp_path, monkeypatch):
+    from tavern.scripting.calculation import roll_dice
+
+    call = {**direct_call("潜行: 2d1kh1+3\r\n警觉：1d1+2\n8d1>=1+1d1\n"), "name": "roll_dice"}
+    store, service, session, sent = direct_game(
+        tmp_path,
+        {**completed(""), "output": [call]},
+        completed("", [("begin_story", {})]),
+        completed("骰点已定。"),
+        completed("完成"),
+    )
+    published = []
+    draws = []
+    event = store.event
+
+    async def draw(checks):
+        draws.append(checks)
+        return await roll_dice(checks)
+
+    def disconnect(tid, kind, payload, **kwargs):
+        result = event(tid, kind, payload, **kwargs)
+        if kind == "story_tool" and payload["name"] == "roll_dice":
+            published.append(payload["result"])
+            raise ConnectionError("cut after publication")
+        return result
+
+    monkeypatch.setattr("tavern.story.tools.roll_dice", draw)
+    monkeypatch.setattr(store, "event", disconnect)
+    try:
+        tid = submit(service, session)
+        await service.story.tasks[tid]
+        assert store.turn(tid)["status"] == "error" and replay(store, tid) == ""
+        spec = next(t for t in sent[0]["tools"][0]["tools"] if t["name"] == "roll_dice")
+        assert spec["type"] == "custom" and spec["format"]["syntax"] == "regex"
+        rolls = published[0]["data"]["rolls"]
+        assert [(r["label"], r["total"]) for r in rolls] == [("潜行", 4), ("警觉", 3), ("", 9)]
+        assert sum(d.get("dropped", False) for d in rolls[0]["pools"][0]["dice"]) == 1
+        summary = "潜行 4 · 警觉 3 · 8d1>=1+1d1 9"
+        assert turn_items(store, session["id"], tid, summary=True)[0]["summary"] == summary
+
+        doc = store.settings_document()
+        doc.shared.openai_text_tools = False
+        store.save_settings(doc)
+        resumed = submit(service, session, operation_id="resume", resume_turn_id=tid)
+        await service.story.tasks[resumed]
+        assert store.turn(resumed)["status"] == "committed", store.turn(resumed)["error"]
+        assert len(draws) == len(published) == 1
+        exchange = [i for i in sent[1]["input"] if i.get("call_id") == call["call_id"]]
+        assert [i["type"] for i in exchange] == ["function_call", "function_call_output"]
+        checks = json.loads(exchange[0]["arguments"])["checks"]
+        assert checks[0] == {"label": "潜行", "formula": " 2d1kh1+3"}
+        assert json.loads(exchange[1]["output"]) == published[0]
+        head = store.session(session["id"])["head"]
+        assert message_items(store, session["id"], [head])[head][0]["summary"] == summary
+    finally:
+        await service.close()
+
+
 async def test_direct_mixed_batch_never_executes_and_resume_can_use_staged_delivery(tmp_path):
     first = {**completed(""), "output": [direct_call("先前的正文。🌙")]}
     mixed = completed("", [("write_note", {"key": "x", "kind": "plan", "content": "不应执行"})])

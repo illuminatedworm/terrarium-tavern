@@ -13,7 +13,7 @@ export const experimentFields: SettingField[] = [
     path: 'openai_text_tools',
     label: 'OpenAI 原生文本工具',
     type: 'checkbox',
-    help: '支持的 OpenAI 官方模型可直接写入剧情规划。GPT-6.3 Astra 还可用一次工具调用交付一段正文。普通 API、自定义地址和未识别的模型保持原有方式。实际格式见对话的「工具」。',
+    help: '支持的 OpenAI 官方模型可直接写入剧情规划。GPT-6.3 Astra 还可逐行输入骰式、一次交付一段正文。普通 API、自定义地址和未识别的模型保持原有方式。实际格式见对话的「工具」。',
   },
   {
     path: 'unicode_story_enabled',

@@ -41,3 +41,26 @@ it('scores the retained physical faces when a computed pool and a penetrating di
   });
   expect(faces).toHaveLength(0);
 });
+
+it('runs named dice as data and rejects the entire batch when a later check exceeds its shared allowance', async () => {
+  const { calculate } = await vi.importActual<{
+    calculate(input: { checks: { label: string; formula: string }[] }): Promise<unknown>;
+  }>('../../compat/calculation/engine.js');
+  const label = '"; throw new Error("label") //';
+  const check = { label, formula: '0d6+4' };
+  const last = { label: '追加', formula: '1d1' };
+  expect(await calculate({ checks: [check, last] })).toEqual({
+    data: {
+      rolls: [
+        { ...check, total: 4, pools: [{ sides: 6, total: 0, dice: [] }] },
+        { ...last, total: 1, pools: [{ sides: 1, total: 1, dice: [{ value: 1 }] }] },
+      ],
+    },
+  });
+  expect(await calculate({ checks: [{ label, formula: '128d1ro1' }, last] })).toEqual({
+    error: 'Check 2: Calculation exceeds 256 individual dice',
+  });
+  expect(await calculate({ checks: [last, { label, formula: '1d1xyz' }] })).toEqual({
+    error: expect.stringContaining('Check 2:'),
+  });
+});

@@ -8,7 +8,7 @@ import jsonpatch
 import jsonpointer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from tavern.chatgpt.models import direct_story_enabled, text_tools_enabled
+from tavern.chatgpt.models import native_tool_names
 from tavern.core.channels import provider_channel
 from tavern.core.history_refs import SOURCE_REFERENCE_LIMIT, message_at, message_ref, parse_span_ref
 from tavern.core.model_view import state_for_model
@@ -25,7 +25,17 @@ from tavern.media.config import (
     image_sizes,
 )
 from tavern.novel.tools import MAIN_SPECS
-from tavern.scripting.calculation import CalculationError, calculate
+from tavern.scripting.calculation import (
+    DICE_GRAMMAR,
+    FORMULA,
+    MAX_CHECKS,
+    MAX_FORMULA,
+    MAX_LABEL,
+    ROLL_TOOLS,
+    CalculationError,
+    calculate,
+    roll_dice,
+)
 from tavern.scripting.protocols import tool_spec
 from tavern.scripting.runtime import RuntimeRollbackError
 from tavern.scripting.state_patch import InvalidStatePatch, InvalidStatePath, ProtectedStateField, stage
@@ -96,6 +106,35 @@ class Calculation(Arguments):
         default="",
         max_length=2000,
         description="Optional note for the player, displayed with this calculation in the activity log.",
+    )
+
+
+class DiceCheck(Arguments):
+    label: str = Field(
+        default="",
+        max_length=MAX_LABEL,
+        pattern=r"^[^:：\x00-\x1f\x7f]*$",
+        description="Optional player-facing name without colons or control characters.",
+    )
+    formula: str = Field(
+        min_length=1,
+        max_length=MAX_FORMULA,
+        pattern=rf"^{FORMULA}$",
+        description="One Roll20 expression containing dice, e.g. 2d20kh1+3.",
+    )
+
+    @field_validator("formula")
+    @classmethod
+    def trim_spaces(cls, formula: str) -> str:
+        # The Roll20 parser treats a space after the label as a syntax error.
+        return formula.strip(" ")
+
+
+class RollDice(Arguments):
+    checks: list[DiceCheck] = Field(
+        min_length=1,
+        max_length=MAX_CHECKS,
+        description="Checks in order. Each receives its own total and actual die faces.",
     )
 
 
@@ -389,10 +428,19 @@ SPECS = {
         "to matter, with anticipated events marked as anticipated. The last successful call this turn wins; "
         'query="" clears this turn\'s clues without touching earlier turns. Clues never appear in the story.',
     ),
+    "roll_dice": (
+        RollDice,
+        "Roll one or more checks in order. Follow the applicable game rules. Returns totals, actual faces "
+        "and kept/dropped dice. Use Roll20 notation: arithmetic, kh/kl/dh/dl, r/ro, !/!!/!p, "
+        "success counts (8d10>8 counts 8 or higher). Use calculate for programs and bulk simulations. "
+        f"Limits: 1–{MAX_CHECKS} checks, {MAX_LABEL} characters per label, {MAX_FORMULA} ASCII characters per formula, "
+        "1–1000000 sides per numbered die, 256 individual dice including rerolls across the call, 32 KiB result.",
+    ),
     "calculate": (
         Calculation,
         "Compute a JSON value in fresh, isolated JavaScript with Math.random() and roll(formula). "
-        "Supply all inputs in code. For roll('4d6kh3').total + 3, the runtime records actual dice and kept/dropped results. "
+        "Prefer roll_dice for ordinary checks. Supply all program inputs in code. "
+        "For roll('4d6kh3').total + 3, the runtime records actual dice and kept/dropped results. "
         "Roll20 syntax supports arithmetic, kh/kl/dh/dl, r/ro, !/!!/!p and success counts (8d10>8 counts 8 or higher). "
         "Follow any applicable rules when choosing rolls. Summary mode is for bulk statistics. "
         "Limits per call: 1200 ms in JavaScript, 16 MiB guest heap, 32 KiB JSON result, "
@@ -450,6 +498,8 @@ def tool_definitions(
         names.difference_update({"new_context", "write_handoff"})
     if not catalog:
         names.difference_update(session.get("disabled_tools", []))
+        if "calculate" not in names:
+            names.discard("roll_dice")
         names.difference_update(MEDIA_SPECS)
         names.update(enabled_tools(media))
         # This capability has one player-facing switch, not two conflicting ones.
@@ -460,7 +510,8 @@ def tool_definitions(
     names.add("begin_story")
     names.add("read_lore_full")
     kemini = settings is not None and settings.kemini.enabled
-    direct = not staged_delivery and settings is not None and direct_story_enabled(settings)
+    native = native_tool_names(settings) if settings is not None else set()
+    direct = not staged_delivery and "write_story" in native
     if story_format is None:
         story_format = new_story_format(session, settings)
     if kemini:
@@ -508,6 +559,18 @@ def tool_definitions(
             continue
         if direct and name == "present_ui":
             description = description.replace("begin_story", "write_story")
+        if name == "roll_dice" and name in native:
+            result.append(
+                {
+                    "type": "custom",
+                    "name": name,
+                    "description": description
+                    + " Send one formula per line, optionally with a label and colon. "
+                    "Example of two checks:\nStealth:2d20kh1+3\nWatch:1d20+2",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": DICE_GRAMMAR},
+                }
+            )
+            continue
         parameters = model.model_json_schema()
         if name == "generate_image":
             fields = parameters["properties"]
@@ -518,7 +581,7 @@ def tool_definitions(
                 description=f"Optional authorized I references, at most {limit}; default none.",
             )
         description += limits.get(name, "")
-        if name == "write_plot" and settings is not None and text_tools_enabled(settings):
+        if name == "write_plot" and name in native:
             # Keep the same Plot validation and budget after decoding the native text input.
             content = parameters["properties"]["content"]
             result.append(
@@ -591,7 +654,7 @@ class AgentTools:
 
     async def execute(self, name, arguments: str):
         data = await self._execute(name, arguments)
-        return success(self.owner.model_view.expose(data, authored=name == "calculate"))
+        return success(self.owner.model_view.expose(data, authored=name in ROLL_TOOLS))
 
     async def resume_submission(self, arguments: str) -> tuple[dict, str]:
         """Only an unfinished response saved under the previous contract can use this path."""
@@ -621,9 +684,10 @@ class AgentTools:
             args = model.model_validate_json(arguments)
         except ValidationError as error:
             raise ToolArgumentError(name, model, error) from None
-        if name == "calculate":
-            # Activity displays the model's player-facing commentary directly from the call arguments.
+        if name in ROLL_TOOLS:
             try:
+                if name == "roll_dice":
+                    return await roll_dice([check.model_dump() for check in args.checks])
                 return await calculate(args.code, args.summary)
             except CalculationError as error:
                 raise ToolError("INVALID_ARGUMENTS", owner.model_view.text(str(error))) from None

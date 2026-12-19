@@ -96,7 +96,7 @@ def register_story_routes(app, store, context_operations=None):
                     **tool,
                     "enabled": (
                         tool["name"] in defined_tools
-                        if tool["name"] in MEDIA_SPECS
+                        if tool["name"] in MEDIA_SPECS or tool["name"] == "roll_dice"
                         else True
                         if tool["name"] in {"begin_story", "write_story", "read_lore_full"}
                         else session["plot_enabled"]
@@ -106,6 +106,7 @@ def register_story_routes(app, store, context_operations=None):
                         else tool["name"] not in session["disabled_tools"]
                     ),
                     **({"controlled_by": "plot_enabled"} if tool["name"] == "write_plot" else {}),
+                    **({"controlled_by": "calculate"} if tool["name"] == "roll_dice" else {}),
                     **({"controlled_by": "media"} if tool["name"] in MEDIA_SPECS else {}),
                     **({"controlled_by": "lore_preview"} if tool["name"] == "read_lore_full" else {}),
                     **(
@@ -134,6 +135,8 @@ def register_story_routes(app, store, context_operations=None):
             raise ValueError("未知的剧情工具")
         if "write_plot" in edit.disabled_tools:
             raise ValueError("write_plot 由剧情规划开关统一控制，请在记忆面板调整")
+        if "roll_dice" in edit.disabled_tools:
+            raise ValueError("roll_dice 由“运算与掷骰”开关统一控制")
         if "begin_story" in edit.disabled_tools:
             raise ValueError("begin_story 是本轮开写工具，不能关闭")
         if "read_lore_full" in edit.disabled_tools:

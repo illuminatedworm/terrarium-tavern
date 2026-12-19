@@ -60,8 +60,8 @@ class Settings(BaseModel):
     _image_loader: Any = PrivateAttr(default=None)
     _context_meter: Any = PrivateAttr(default=None)
     _context_generation: str = PrivateAttr(default="")
-    # Session-scoped projections can rule out the sole text tool even when
-    # the global experiment is enabled. Standalone providers have no session.
+    # Some models only support native outlines. Keep their origin stable
+    # when plot planning is off. Standalone providers have no session.
     _story_plot_enabled: bool | None = PrivateAttr(default=None)
     _data_root: Any = PrivateAttr(default=None)
     _adapter_lane: str = PrivateAttr(default="story")

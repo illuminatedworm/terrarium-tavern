@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass, field
 from uuid import UUID
 
-from tavern.chatgpt.models import direct_story_enabled, text_tools_enabled
+from tavern.chatgpt.models import native_tool_names
 from tavern.core.cache_policy import endpoint, fingerprint, shares_editor_cloud_prefix
 from tavern.scripting.sent_breakpoints import SentBreakpoints
 
@@ -14,8 +14,8 @@ def response_origin(settings, key=None):
     """Bind opaque provider state to its actual credential, endpoint and model."""
     # A former custom call cannot be followed by a function result after
     # opting out. Drop the complete native exchange via the normal origin check.
-    text_tools = text_tools_enabled(settings)
-    text_format = "text-v2" if direct_story_enabled(settings) else "text-v1"
+    text_tools = native_tool_names(settings)
+    text_format = "text-v2" if "write_story" in text_tools else "text-v1"
     if settings.auth_mode == "chatgpt_subscription":
         return {
             "api": "responses",

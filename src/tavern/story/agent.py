@@ -26,6 +26,7 @@ from tavern.core.model_view import ModelView
 from tavern.core.provider import make_provider
 from tavern.core.story_segments import MAX_SEGMENTS, SEPARATOR, text_length
 from tavern.media.tools import MediaDraft
+from tavern.scripting.calculation import ROLL_TOOLS
 from tavern.scripting.kemini import split_auxiliary
 from tavern.scripting.lore import merge_script_lore, sync_runtime_lore
 from tavern.scripting.native_response import completion_message, message_digest
@@ -1127,7 +1128,7 @@ class StoryAgent:
             self.append(message, window_id)
             # A player may disconnect as soon as a roll appears in activity.
             # Persist its randomness before publishing it so resume cannot redraw.
-            saved_calculation = name == "calculate" and not tool_error
+            saved_calculation = name in ROLL_TOOLS and not tool_error
             if saved_calculation:
                 await self.save_progress()
             self.event(

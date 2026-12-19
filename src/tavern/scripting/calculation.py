@@ -1,8 +1,9 @@
-"""One disposable QuickJS/WASM calculation, independent of every card and turn."""
+"""One isolated calculation or batch of dice, independent of every card and turn."""
 
 import asyncio
 import json
 import os
+import re
 import subprocess
 from contextlib import suppress
 from pathlib import Path
@@ -12,6 +13,36 @@ from tavern.android.platform import is_android
 
 ENGINE = Path(__file__).parents[1] / "static/calculation/engine.js"
 WORKER = Path(__file__).with_name("calculation_worker.mjs")
+ROLL_TOOLS = {"calculate", "roll_dice"}
+MAX_CHECKS = 32
+MAX_LABEL = 40
+MAX_FORMULA = 256
+# Constrain the line format and require a die. The Roll20 parser owns
+# precedence, modifiers, computed counts and draw limits on every route.
+_DIE = r"[dD][0-9fF%(]"
+FORMULA = rf"[a-zA-Z0-9.,%(){{}}\[\]+*/ -]*{_DIE}[a-zA-Z0-9.,%(){{}}\[\]+*/!<>= -]*"
+# A colon cannot occur in a formula. In particular, never split on the
+# comparison in an unlabelled check such as 8d10>=8+1d6.
+_LINE = rf"([^\r\n:：]+[:：])?[^\r\n:：]*{_DIE}[^\r\n:：]*"
+# Keep server-side decoding simple and let it end after a trailing LF.
+# The shared validation below the transport owns character and count limits.
+DICE_GRAMMAR = rf"{_LINE}(\n{_LINE})*\n?"
+
+
+def dice_arguments(text: str) -> dict:
+    """Project native lines into the same checks validated for function calls."""
+    checks = []
+    # A final line ending is part of the transport. Internal empty lines and
+    # excess checks must survive conversion so the whole batch is rejected.
+    for line in text.replace("\r\n", "\n").removesuffix("\n").split("\n", MAX_CHECKS):
+        parts = re.split("[:：]", line, maxsplit=1)
+        if len(parts) == 2 and parts[0]:
+            checks.append({"label": parts[0], "formula": parts[1]})
+        else:
+            checks.append({"formula": line})
+    return {"checks": checks}
+
+
 # HostService can restart its event loop in the same Python interpreter. Only
 # active or waiting calls keep their loop's shared renderer queue alive.
 _android_locks: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakValueDictionary()
@@ -72,9 +103,18 @@ async def _android(payload: dict) -> dict:
 
 
 async def calculate(code: str, summary: bool) -> dict:
+    return await _run({"code": code, "summary": summary})
+
+
+async def roll_dice(checks: list[dict[str, str]]) -> dict:
+    # No interpolation into JS. The worker passes the formulas straight to
+    # the same diceSession used by calculate, with a single shared draw budget.
+    return await _run({"checks": checks})
+
+
+async def _run(payload: dict) -> dict:
     if not ENGINE.is_file():
         raise RuntimeError("运算与掷骰运行环境尚未构建，请运行 npm run build:sdk")
-    payload = {"code": code, "summary": summary}
     try:
         # The guest has its own 1200 ms instruction deadline. The outer wall
         # deadline also covers host parsing, process startup and native work.

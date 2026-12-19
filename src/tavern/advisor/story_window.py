@@ -8,7 +8,7 @@ from itertools import groupby
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from tavern.chatgpt.models import text_tools_enabled
+from tavern.chatgpt.models import native_tool_names
 from tavern.core.cache_policy import fingerprint
 from tavern.core.history_refs import message_ref
 from tavern.core.message_adapter import WIRE_FIELDS
@@ -246,7 +246,8 @@ def tool_changes(window: dict, definitions: list[dict], cfg: Settings) -> dict |
         return None
     # A frozen prefix can outlive a model or protocol change. Never send a
     # custom declaration to an incompatible consultation connection.
-    if any(d["type"] == "custom" for d in window["story_tools"]) and not text_tools_enabled(cfg):
+    custom = {d["name"] for d in window["story_tools"] if d["type"] == "custom"}
+    if custom and not custom.issubset(native_tool_names(cfg)):
         return None
     main = {spec["name"]: spec for spec in map(tool_spec, window["story_tools"])}
     allowed = {d["function"]["name"]: d["function"] for d in definitions if d["type"] == "function"}

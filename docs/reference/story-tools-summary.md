@@ -1,6 +1,6 @@
 # 剧情工具速查
 
-当前共 **30 个工具**，其中六个资料调查工具在用户开启调查者且具备可用来源时提供给模型，三个媒体工具由右侧“配音与生图”页控制。点击表中的用途可查看该工具的源码描述、请求与成功返回示例。带 `=默认值` 的参数可省略，其余必填。
+当前共 **31 个工具**，其中六个资料调查工具在用户开启调查者且具备可用来源时提供给模型，三个媒体工具由右侧“配音与生图”页控制。点击表中的用途可查看该工具的源码描述、请求与成功返回示例。带 `=默认值` 的参数可省略，其余必填。
 
 ## 如何工作
 
@@ -28,6 +28,7 @@
 | `patch_state` | [提交变量补丁或确认无变化](story-tools-examples.md#patch_state) | `operations: object[]`（0–100 项）；`comment: string` | 仅限本轮授权（不沿用前几轮），未授权的调用被拒绝；本轮授权时收尾前至少成功一次，可据最新状态继续修正；非空须有完整当前变量的上下文依据，否则读取；空数组免读取且不触发补丁脚本回调。 |
 | `read_character` | [完整读取一个人物字段](story-tools-examples.md#read_character) | `ref: string`（下述七字段之一） | 缺失返回 null；登记读取记录，含执行代码的字段受保护。 |
 | `set_retrieval_query` | [覆盖本轮准备保存的下轮检索线索](story-tools-examples.md#set_retrieval_query) | `query: string` | 最后一次成功调用生效；空串清空本轮线索，历史线索保留；随正文提交且不进入正文。 |
+| `roll_dice` | [骰式检定](story-tools-examples.md#roll_dice) | `checks: [{formula, label=""}]` | 一次 1–32 项，按顺序返回每项合计和逐颗明细。与 `calculate` 共用开关。[逐行输入与限额](story-tools.md#运算与掷骰) |
 | `calculate` | [JavaScript 运算与掷骰](story-tools-examples.md#calculate) | `code: string`，`summary: boolean=false`，`commentary: string=""` | 表达式直接取值，多条语句用 `return`。备注显示在玩家的工具记录中。默认记录 `roll()` 的逐颗明细，批量模拟可只保留返回值。[用法与限额](story-tools.md#运算与掷骰) |
 | `start_novel_research` | [异步委派资料调查者](story-tools-examples.md#start_novel_research) | `question: string`；`background: string=""`；`auto_destroy: boolean=false` | 调查者看不到主上下文，问题需能独立理解；每分支同时最多三个，每轮最多启动五次，销毁或重生成不退回次数。`auto_destroy=true` 在首份最终报告可靠送达后自动销毁，保留报告和历史；报告后仍需复用上下文追问时保持 `false`；提问、失败和暂停不触发。 |
 | `list_novel_research` | [查看未销毁的调查者](story-tools-examples.md#list_novel_research) | 无 | 返回 R 编号、状态、剩余额度、是否有待送达消息、失败原因，以及剩余名额和本轮剩余启动次数；不返回原文过程。 |

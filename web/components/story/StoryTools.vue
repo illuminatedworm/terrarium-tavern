@@ -64,7 +64,7 @@ const groups: Array<{ label: string; tools: Record<string, string> }> = [
     tools: { read_state: '读取变量', patch_state: '修改变量', read_character: '读取角色' },
   },
   { label: '检索', tools: { set_retrieval_query: '设置检索线索' } },
-  { label: '运算', tools: { calculate: '运算与掷骰' } },
+  { label: '运算', tools: { roll_dice: '骰式检定', calculate: '运算与掷骰' } },
   {
     label: '资料调查',
     tools: {
@@ -104,6 +104,7 @@ const grouped = computed(() => {
 const enabledCount = computed(() => tools.value.filter((tool) => tool.enabled).length);
 const unauthorized = computed(() => tools.value.filter((tool) => tool.enabled && !tool.available).length);
 const controlSource: Record<string, { label: string; page?: string }> = {
+  calculate: { label: '由同组“运算与掷骰”控制' },
   media: { label: '由右侧“配音与生图”控制', page: 'media' },
   plot_enabled: { label: '由场景页“剧情规划”控制', page: 'scene' },
   novel_enabled: { label: '由调查页的总开关控制', page: 'novel' },
@@ -263,6 +264,16 @@ function toggleUnicodeStory(event: Event) {
           </p>
           <p v-if="tool.name === 'present_ui'" class="hint">
             开启后允许模型按需生成地图、结构图和关系图。图形随本轮正文保存，旧图保留当时内容；交互仅改变显示或填写输入框，由你发送。
+          </p>
+          <p v-if="tool.name === 'roll_dice'" class="tool-setting-source">
+            {{
+              tool.type === 'custom'
+                ? '原生文本工具 · 每行一项，如“潜行:2d20kh1+3”'
+                : '函数工具 · 通过 JSON 传入检定列表'
+            }}。 每次最多 32 项，共用 256 颗骰子的额度。工具记录显示合计，展开可查逐颗明细。
+            <button v-if="session.channel_origin === 'chatgpt'" type="button" @click="emit('settings')">
+              实验性功能
+            </button>
           </p>
           <div v-if="Object.keys(tool.result_options || {}).length" class="tool-options">
             <span>附带返回</span>

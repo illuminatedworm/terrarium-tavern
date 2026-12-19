@@ -51,14 +51,29 @@ function program(source, rollJSON) {
   });
 }
 
-export async function calculate({ code, summary = false }) {
-  const engine = await newQuickJSWASMModuleFromVariant(variant);
+export async function calculate({ code, summary = false, checks }) {
+  // Direct rolls are data only. No guest code or extra RNG can participate.
+  const engine = checks === undefined ? await newQuickJSWASMModuleFromVariant(variant) : null;
   const deadline = performance.now() + 1200;
   const expired = () => performance.now() >= deadline;
-  const roll = diceSession(summary);
+  const roll = diceSession(engine ? summary : false);
   const receipts = [];
   let receiptSize = 0;
   try {
+    if (!engine) {
+      const rolls = checks.map(({ label, formula }, i) => {
+        if (expired()) throw new Error('Calculation time limit exceeded');
+        try {
+          return { label, ...roll(formula) };
+        } catch (error) {
+          throw new Error('Check ' + (i + 1) + ': ' + error.message);
+        }
+      });
+      const data = { rolls };
+      if (resultSize(data) > outputLimit) throw new Error('Dice results exceed 32 KiB. Use fewer checks.');
+      if (expired()) throw new Error('Calculation time limit exceeded');
+      return { data };
+    }
     return Scope.withScope((scope) => {
       const vm = scope.manage(engine.newContext());
       vm.runtime.setMemoryLimit(16 * 1024 * 1024);

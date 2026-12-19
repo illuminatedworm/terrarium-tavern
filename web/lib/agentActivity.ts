@@ -25,6 +25,57 @@ export function activityText(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
+interface DieFace {
+  value: number;
+  face?: number;
+  faces?: number[];
+  rerolled?: number[];
+  score?: number;
+  extra?: boolean;
+  dropped?: boolean;
+}
+
+function dieText(die: DieFace): string {
+  const faces = die.faces?.join(' + ') ?? String(die.face ?? die.value);
+  const rerolls = die.rerolled?.length ? `重掷前 ${die.rerolled.join('、')} → ` : '';
+  const value = die.face != null || die.faces ? ` = ${die.value}` : '';
+  const score = die.score == null ? '' : `（计 ${die.score}）`;
+  return `${die.extra ? '加掷 ' : ''}${rerolls}${faces}${value}${die.dropped ? '（弃）' : score}`;
+}
+
+/** Display the recorded result only. Group totals and modifier scores come from the engine. */
+export function diceReadout(text: string): string {
+  let receipt;
+  try {
+    receipt = JSON.parse(text);
+  } catch {
+    return '';
+  }
+  const rolls = receipt?.data?.rolls;
+  if (!receipt?.ok || !Array.isArray(rolls)) return '';
+  const lines = [];
+  for (const roll of rolls) {
+    if (!Array.isArray(roll?.pools) || !Number.isFinite(roll.total)) return '';
+    lines.push(`${roll.label ? roll.label + ' · ' : ''}${roll.formula} = ${roll.total}`);
+    for (const pool of roll.pools) {
+      const dice = pool?.dice ?? pool?.members;
+      if (
+        !Array.isArray(dice) ||
+        !dice.every(
+          (d) =>
+            Number.isFinite(d?.value) &&
+            (d.faces == null || Array.isArray(d.faces)) &&
+            (d.rerolled == null || Array.isArray(d.rerolled)),
+        )
+      )
+        return '';
+      const kind = pool.dice ? `d${pool.sides}` : '分组';
+      lines.push(`  ${kind}　${dice.map(dieText).join('、') || '未掷骰'}　合计 ${pool.total}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 export function mergeActivity(...groups: AgentActivity[][]): AgentActivity[] {
   const items = new Map<string, AgentActivity>();
   for (const group of groups)
@@ -139,6 +190,7 @@ export const toolLabels: Record<string, string> = {
   read_character: '读取角色资料',
   revise_content: '修改设定',
   set_retrieval_query: '设置检索线索',
+  roll_dice: '骰式检定',
   calculate: '运算与掷骰',
   start_novel_research: '委派资料调查',
   list_novel_research: '查看调查者',

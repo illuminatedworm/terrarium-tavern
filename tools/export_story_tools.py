@@ -150,6 +150,19 @@ EXAMPLES = {
     ),
     "read_character": ({"ref": "description"}, {"ref": "description", "exists": True, "text": "角色描述。"}),
     "set_retrieval_query": ({"query": ""}, {"saved_to_draft": True}),
+    "roll_dice": (
+        {"checks": [{"label": "固定修正", "formula": "1d1+2"}]},
+        {
+            "rolls": [
+                {
+                    "label": "固定修正",
+                    "formula": "1d1+2",
+                    "total": 3,
+                    "pools": [{"sides": 1, "dice": [{"value": 1}], "total": 1}],
+                }
+            ]
+        },
+    ),
     "calculate": (
         {
             "code": "[2, 5, 8].reduce((sum, hit) => sum + Math.max(0, hit - 3), 0)",
