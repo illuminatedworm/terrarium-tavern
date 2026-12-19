@@ -45,9 +45,13 @@ H、L 编号沿用分支映射。程序分配的资料短编号发生冲突时�
 
 剧情连接缺失或使用 Kemini 时，采用最后一行的方式。Responses 共享函数的咨询语义写在职责切换处。Anthropic 历史指令处在不适合发送系统消息的位置时，改作用户引用的剧情资料。运行时始终按本次授权清单复核工具，历史声明不能恢复写权限。协议背景见 [Responses 工具增补](https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input)和 [Anthropic 中途系统消息](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages)。
 
+实测 GPT-5.4 会给增补的 `read_story_context` 调用返回与函数同名的 `namespace`。官方 API Key 直连时，只有本次通过 `additional_tools` 增补且获准的普通函数可使用同名命名空间。续答和咨询整理保留已接收调用的命名空间，结果仍按 `call_id` 配对。顶层函数、原生文本工具和 SIWC 沿用各自的校验规则。
+
 同一接入、凭据和模型可沿用剧情的 Responses 缓存键及前缀仍匹配的已发断点。咨询的任务身份、续答路由、断点写入和实测计量各自独立。托管搜索或工具表变化可能缩短可复用前缀，命中量以接口返回为准。
 
 切换原生文本工具只改变回放格式。续接仍以冻结的剧情窗口和原接收方为准，按当前接入能力重新核对继承的工具表。格式不兼容时使用通用调用与结果，保留已完成的咨询操作。原图授权仍绑定原故事、咨询修订、接收方和图片集合。
+
+早期原生文本工具版本把工具格式计入接收方指纹。读取旧咨询摘要或续接进度时，程序用当前端点、模型、凭据和原有配置校验旧指纹。只有续接原任务时可核对其旧版原图授权。核对通过后，新进度和授权使用当前指纹。
 
 ### 咨询整理
 

@@ -44,6 +44,7 @@ class ChatGPTProvider(ModelTransport):
         self._owner = self.accounts.attach(self.account_id, self.generation) if self.subscription else None
         self._closed = False
         self._allowed_tools: dict[str, str] = {}
+        self._additional_functions: set[str] = set()
         self._completed_response = None
         self._cloud_search = False
         super().__init__(settings, key, capture, http_client=http_client, request_context=request_context)
@@ -54,6 +55,25 @@ class ChatGPTProvider(ModelTransport):
             if self.subscription:
                 self.accounts.detach(self.account_id, self._owner)
             await super().close()
+
+    def _valid_namespace(self, item: dict, *, replay: bool = False) -> bool:
+        namespace = item.get("namespace")
+        if self.subscription:
+            return namespace == "tavern" or (replay and "namespace" not in item)
+        if namespace is None:
+            return True
+        # Direct Responses can label a developer-added function with its own
+        # name. Require the actual addition on receipt. Already accepted calls
+        # also replay during consultation compaction, which declares no tools.
+        return (
+            self.settings.auth_mode == "openai_api_key"
+            and self.settings.base_url.rstrip("/") == API_ROOT
+            and self.settings._adapter_lane == "advisor"
+            and item["type"] == "function_call"
+            and isinstance(namespace, str)
+            and namespace == item.get("name")
+            and (replay or namespace in self._additional_functions)
+        )
 
     def _body(self, messages, tools, stream, marker, params, kwargs):
         cfg = self.settings
@@ -77,15 +97,20 @@ class ChatGPTProvider(ModelTransport):
             # tool authorization and maintenance remain common to both connections.
             body = super()._body(messages, tools, True, marker, params, kwargs)
         body["include"] = ["reasoning.encrypted_content"]
+        advisor = getattr(self, "operation_purpose", None) == "advisor"
+        self._additional_functions = set()
         for item in body["input"]:
             if item.get("role") == "system":
                 item["role"] = "developer"
+            if advisor and item.get("type") == "additional_tools":
+                self._additional_functions.update(t["name"] for t in item["tools"] if t["type"] == "function")
             if item.get("type") in NAMESPACED_ITEMS:
-                if self.subscription and item.get("namespace", "tavern") != "tavern":
-                    raise ChatGPTError("工具历史的命名空间与 Tavern 不匹配", code="invalid_tool_namespace")
-                if not self.subscription and item.get("namespace") is not None:
+                if not self._valid_namespace(item, replay=True):
                     raise ChatGPTError(
-                        "官方 API 工具历史的协议已改变，请重建上下文", code="invalid_tool_namespace"
+                        "工具历史的命名空间与 Tavern 不匹配"
+                        if self.subscription
+                        else "官方 API 工具历史的协议已改变，请重建上下文",
+                        code="invalid_tool_namespace",
                     )
                 if self.subscription:
                     item["namespace"] = "tavern"
@@ -155,11 +180,7 @@ class ChatGPTProvider(ModelTransport):
             raise ValueError("Responses 接口不支持此工具选择方式")
         self._allowed_tools = {} if choice == "none" else allowed
         if selected:
-            declarations = response_tools(
-                advisor_base_tools(messages, selected)
-                if getattr(self, "operation_purpose", None) == "advisor"
-                else selected
-            )
+            declarations = response_tools(advisor_base_tools(messages, selected) if advisor else selected)
             if not self.subscription:
                 for declaration in declarations:
                     # Omission means Python defaults for our tools, not null.
@@ -337,13 +358,12 @@ class ChatGPTProvider(ModelTransport):
                     )
                     raise ChatGPTError(str(error), code="web_search_failed", diagnostic=error.diagnostic)
             if item.get("type") in RESPONSE_CALLS:
-                expected_namespace = "tavern" if self.subscription else None
                 custom = item["type"] == "custom_tool_call"
                 name, call_id = item.get("name"), item.get("call_id")
                 if (
-                    item.get("namespace") != expected_namespace
-                    or not isinstance(name, str)
+                    not isinstance(name, str)
                     or self._allowed_tools.get(name) != ("custom" if custom else "function")
+                    or not self._valid_namespace(item)
                 ):
                     raise ChatGPTError("模型返回了未授权的工具调用，本轮未提交", code="invalid_tool_call")
                 if (

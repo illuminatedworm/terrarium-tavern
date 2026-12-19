@@ -135,17 +135,24 @@ class ModelView:
 
         return project(value)
 
+    def restore_text(self, text: str, *, diagnostic: bool = False) -> str:
+        """Keep unresolved references literal only in non-executable diagnostic records."""
+
+        def replace(match):
+            ref = match[0]
+            if ref in self.reserved:
+                return ref
+            if ref in self.reverse:
+                return self.reverse[ref]
+            if diagnostic:
+                return ref
+            raise ValueError("未知资料短编号；请使用本次工具返回的编号")
+
+        return HANDLE.sub(replace, text)
+
     def restore(self, value):
         if isinstance(value, str):
-
-            def replace(match):
-                if match[0] in self.reserved:
-                    return match[0]
-                if match[0] not in self.reverse:
-                    raise ValueError("未知资料短编号；请使用本次工具返回的编号")
-                return self.reverse[match[0]]
-
-            return HANDLE.sub(replace, value)
+            return self.restore_text(value)
         if isinstance(value, dict):
             return {self.restore(k): self.restore(v) for k, v in value.items()}
         if isinstance(value, list):

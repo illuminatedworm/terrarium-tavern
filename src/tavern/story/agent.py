@@ -303,18 +303,18 @@ class StoryAgent:
         kemini = self.settings.kemini
         note, _, _ = split_auxiliary(commentary, kemini)
         try:
-            # An explicit progress note followed by the protocol's exact end
-            # signal is ambiguous. Never promote the note or save the signal
-            # as prose. A short standalone answer is still valid.
-            if commentary.strip() and candidate.strip() == "完成":
-                raise ToolError(
-                    "INVALID_ARGUMENTS",
-                    "同一次回复包含过程备注，最终回答只有收尾词“完成”。请把本段正文写入最终回答（final_answer），收到回执后再收尾",
-                )
             decoded = decode_story_text(candidate, self.story_format)
             prose, auxiliary, error = split_auxiliary(decoded, kemini)
             if error:
                 raise ToolError("INVALID_ARGUMENTS", str(error)) from error
+            # An explicit progress note followed by the protocol's exact end
+            # signal is ambiguous. Compare the prose that would be committed,
+            # after transport decoding. A standalone short answer is valid.
+            if commentary.strip() and prose.strip() == "完成":
+                raise ToolError(
+                    "INVALID_ARGUMENTS",
+                    "同一次回复包含过程备注，最终回答只有收尾词“完成”。请把本段正文写入最终回答（final_answer），收到回执后再收尾",
+                )
             receipt = await self.receive_story(prose, auxiliary=auxiliary)
         except ToolError as error:
             # Only the diagnostic event may contain a rejected response. Neither

@@ -19,7 +19,7 @@ from tavern.media.tools import IMAGE_REFS
 from tavern.novel.storage import research_sources
 from tavern.scripting.native_response import portable
 from tavern.scripting.protocols import tool_spec
-from tavern.scripting.request_context import connection_origin, response_origin
+from tavern.scripting.request_context import compatible_connection_origins, response_origin
 from tavern.story.context import branch_trace, compile_window
 from tavern.story.lore import LoreReplay, recalled_bodies
 from tavern.story.tools import tool_definitions
@@ -80,20 +80,33 @@ def branch_lore_replay(db: sqlite3.Connection, story: dict) -> LoreReplay:
 
 
 def project_images(
-    story: dict, cfg: Settings, revision: int, authorization: str | None = None, *, preview: bool = False
+    story: dict,
+    cfg: Settings,
+    revision: int,
+    authorization: str | None = None,
+    *,
+    preview: bool = False,
+    resume: bool = False,
 ) -> dict | None:
     window = story["advisor_window"]
     refs = {ref for m in window["messages"] for ref in m.get(IMAGE_REFS, ())}
     offer = None
+    approved = False
     if refs and not window["same_origin"] and cfg.model:
-        # A one-question grant names the exact recipient and the frozen set of images.
+        # Only a saved grant on resume can predate the separation of tool
+        # formats. Recheck the same story, revision, provider and frozen images.
         profile = cfg.advisor or cfg.story
-        token = fingerprint(
-            [story["id"], revision, profile.provider_id, connection_origin(cfg), sorted(refs)]
+        images = sorted(refs)
+        tokens = (
+            fingerprint([story["id"], revision, profile.provider_id, origin, images])
+            for origin in compatible_connection_origins(cfg)
+        )
+        token = next(tokens)
+        approved = token == authorization or (
+            resume and authorization is not None and authorization in tokens
         )
         provider = next(p for p in cfg.providers if p.id == profile.provider_id)
         offer = {"token": token, "count": len(refs), "recipient": f"{provider.name} / {cfg.model}"}
-    approved = offer is not None and offer["token"] == authorization
     if authorization is not None and not approved and not preview:
         raise ValueError("咨询进度、图片或参谋模型已变更，请刷新后重新选择本次原图授权")
     if refs and not window["same_origin"] and not approved:

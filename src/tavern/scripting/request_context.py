@@ -2,12 +2,18 @@
 
 import json
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from uuid import UUID
 
+from tavern.chatgpt import API_ROOT
 from tavern.chatgpt.models import native_tool_names
 from tavern.core.cache_policy import endpoint, fingerprint, shares_editor_cloud_prefix
 from tavern.scripting.sent_breakpoints import SentBreakpoints
+
+if TYPE_CHECKING:
+    from tavern.core.models import Settings
 
 
 def connection_origin(settings, key: str | None = None) -> dict:
@@ -34,6 +40,24 @@ def connection_origin(settings, key: str | None = None) -> dict:
         # Preserve the pre-experiment identity of official flat API connections.
         **({"tool_format": "functions-v1"} if settings.auth_mode == "openai_api_key" else {}),
     }
+
+
+def compatible_connection_origins(settings: "Settings") -> Iterator[dict]:
+    """Current recipient first, then pre-split identities for ownership checks only."""
+    origin = connection_origin(settings)
+    yield origin
+    # Earlier builds hashed the active tool format into grants, consultation
+    # progress and cache totals. The switch may already have changed. Recreate
+    # only the two historical tags, keeping the actual credential and endpoint.
+    # Native replay, routing and checkpoints must still use response_origin.
+    if settings.auth_mode == "chatgpt_subscription":
+        group = "namespace"
+    elif settings.auth_mode == "openai_api_key" and origin["endpoint"] == f"{API_ROOT}/responses":
+        group = "flat"
+    else:
+        return
+    for version in ("text-v1", "text-v2"):
+        yield {**origin, "tool_format": f"{group}-{version}"}
 
 
 def response_origin(settings, key: str | None = None) -> dict:

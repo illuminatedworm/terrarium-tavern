@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Iterator
 
 from tavern.advisor.lore import project_reads, removed_ids
 from tavern.advisor.story_window import question_position, tool_changes
@@ -16,7 +17,7 @@ from tavern.core.model_view import HANDLE, ModelView
 from tavern.media.images import materialize
 from tavern.media.routing import story_key
 from tavern.scripting.native_response import portable
-from tavern.scripting.request_context import connection_origin
+from tavern.scripting.request_context import compatible_connection_origins
 from tavern.search.retrieval_config import ModelProfile
 
 
@@ -125,22 +126,26 @@ def expanded(story, text, message=None):
     )
 
 
-def context_identity(cfg, config, *, version=2, prompt=None, retired_mappings=None):
+def context_identities(cfg, config, *, version=2, prompt=None, retired_mappings=None) -> Iterator[str]:
+    """Try the current hash first. Only an older record needs the legacy hashes."""
     adapter = cfg.message_adapter.model_dump()
     for api, rules in (retired_mappings or {}).items():
         adapter["mappings"].setdefault(api, {}).update(rules)
-    return fingerprint(
-        [
-            version,
-            # Only completed consultations enter this summary. Story tool
-            # declarations can change without changing the chosen recipient.
-            connection_origin(cfg),
-            config.system_prompt if prompt is None else prompt,
-            config.context_strategy,
-            cfg.context_tokens,
-            adapter,
-        ]
-    )
+    for origin in compatible_connection_origins(cfg):
+        yield fingerprint(
+            [
+                version,
+                origin,
+                config.system_prompt if prompt is None else prompt,
+                config.context_strategy,
+                cfg.context_tokens,
+                adapter,
+            ]
+        )
+
+
+def context_identity(cfg, config) -> str:
+    return next(context_identities(cfg, config))
 
 
 def map_message_text(row, transform, *, story=False):
@@ -335,10 +340,10 @@ def compile_context(
     if not after_question:
         header.insert(len(header) if window["mid_system"] else 0, instruction)
 
-    identity = context_identity(cfg, config)
     usable = (
         context.get("reference_epoch") == reference_epoch
-        and context.get("identity") == identity
+        and context.get("identity") is not None
+        and context.get("identity") in context_identities(cfg, config)
         and all(current_sources.get(mid) == value for mid, value in context.get("sources", {}).items())
     )
     cfg._context_generation = fingerprint(

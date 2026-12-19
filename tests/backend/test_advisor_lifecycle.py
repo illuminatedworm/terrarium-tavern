@@ -95,6 +95,11 @@ async def test_frozen_native_story_catalog_does_not_grant_writes_or_block_adviso
     def route(request):
         wire.append(json.loads(request.content))
         if len(wire) == 1:
+            # GPT-5.4 can echo an added function's own name as its namespace.
+            reply = completed("", [("read_story_context", {"field": "plot"})])
+            reply["output"][0]["namespace"] = "read_story_context"
+            return sse(reply)
+        if len(wire) == 2:
             attempt = {
                 "type": "custom_tool_call",
                 "id": "ctc",
@@ -114,14 +119,89 @@ async def test_frozen_native_story_catalog_does_not_grant_writes_or_block_adviso
     failed = await ask(advisor, sid, provider())
     assert failed["resumable"] and "invalid_tool_call" in failed["error"]
     assert any(t["type"] == "custom" and t["name"] == "write_plot" for t in wire[0]["tools"])
-    assert any(t.get("type") == "additional_tools" for t in wire[0]["input"])
+    added = next(t for t in wire[0]["input"] if t.get("type") == "additional_tools")
+    assert "read_story_context" in {t["name"] for t in added["tools"]}
+    assert len(wire) == 2
+    call = next(t for t in wire[1]["input"] if t.get("name") == "read_story_context")
+    assert call["namespace"] == call["name"]
+    receipt = next(t for t in wire[1]["input"] if t.get("type") == "function_call_output")
+    assert receipt["call_id"] == call["call_id"] and "error" not in json.loads(receipt["output"])
     doc.shared.openai_text_tools = False
     store.save_settings(doc)
     resumed = await ask(advisor, sid, provider(), "", failed["id"])
     assert resumed["status"] == "completed", resumed["error"]
-    assert not any(t["type"] == "custom" or t.get("name") == "write_plot" for t in wire[1]["tools"])
-    assert not any(t.get("type") == "additional_tools" for t in wire[1]["input"])
+    assert not any(t["type"] == "custom" or t.get("name") == "write_plot" for t in wire[-1]["tools"])
+    assert not any(t.get("type") == "additional_tools" or t.get("namespace") for t in wire[-1]["input"])
+    assert sum(t.get("type") == "function_call_output" for t in wire[-1]["input"]) == 1
     assert store.session(sid)["snapshot"] == session["snapshot"]
+
+
+async def test_native_format_upgrade_keeps_consultation_and_cache_bound_to_original_recipient(tmp_path):
+    from tavern.core.cache_policy import fingerprint
+    from tavern.core.models import SessionCreate
+    from tavern.scripting.request_context import connection_origin
+    from tavern.storage.story_cache import story_cache_window
+
+    _, store, original, advisor = setup(tmp_path)
+    doc = store.settings_document()
+    doc.shared.providers.append(Provider(id="official", auth_mode="openai_api_key", api_key="fixture"))
+    doc.story.official_model = ModelProfile(
+        provider_id="official", model="gpt-6.3-astra", api_mode="responses", api_path="v1"
+    )
+    doc.shared.openai_text_tools = True
+    store.save_settings(doc)
+    session = store.new_session(SessionCreate(card_id=original["card"], channel_origin="chatgpt"))
+    sid, snapshot = session["id"], session["snapshot"]
+    cfg, config = runtime_config(store, session, {})
+    stopped = await ask(advisor, sid, Failure([("read_story_context", {"field": "plot"})]))
+    assert stopped["resumable"]
+    story = store.session_settings(sid)
+    window = story_cache_window(snapshot, story.context_strategy)
+    usage = {"prompt_tokens": 100, "cached_tokens": 75}
+    store.story_cache.begin(sid, "first", story, snapshot)
+    # Early native-tool builds included the wire format in both durable hashes.
+    origin = {**connection_origin(cfg), "tool_format": "flat-text-v2"}
+    old = fingerprint(
+        [
+            2,
+            origin,
+            config.system_prompt,
+            config.context_strategy,
+            cfg.context_tokens,
+            cfg.message_adapter.model_dump(),
+        ]
+    )
+    with store.connection() as db:
+        store.story_cache.record(db, sid, "first", window, usage)
+        store.story_cache.finish(db, sid, "first", "committed")
+        db.execute(
+            "UPDATE story_cache_stats SET payload=json_set(payload,'$.origin',?) WHERE session=?",
+            (fingerprint(origin), sid),
+        )
+        db.execute(
+            "UPDATE advisor_runs SET progress=json_set(progress,'$.identity',?) WHERE id=?",
+            (old, stopped["id"]),
+        )
+
+    doc.shared.openai_text_tools = False
+    store.save_settings(doc)
+    current = store.session_settings(sid)
+    assert store.story_cache.read(sid, current, snapshot)[0] == usage
+    store.story_cache.begin(sid, "next", current, snapshot)
+    assert store.story_cache.read(sid, current, snapshot)[0] == usage
+    with store.connection() as db:
+        store.story_cache.finish(db, sid, "next", "cancelled")
+
+    doc.shared.providers[-1].api_key = "another-recipient"
+    store.save_settings(doc)
+    assert store.story_cache.read(sid, store.session_settings(sid), snapshot)[0] is None
+    with pytest.raises(Conflict, match="配置已改变"):
+        await ask(advisor, sid, ToolLLM([]), "", stopped["id"])
+    doc.shared.providers[-1].api_key = "fixture"
+    store.save_settings(doc)
+    resumed = await ask(advisor, sid, ToolLLM([]), "", stopped["id"])
+    assert resumed["status"] == "completed", resumed["error"]
+    assert not any(e["kind"] == "tool_started" for e in advisor.data.events(resumed["id"]))
 
 
 class ConcurrentEdit(ToolLLM):

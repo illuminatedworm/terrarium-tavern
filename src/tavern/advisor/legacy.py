@@ -1,9 +1,10 @@
 """Resume old consultations without widening their scope or guessing their recipient."""
 
 import json
+from collections.abc import Iterator
 
 from tavern.advisor.config import SYSTEM
-from tavern.advisor.context import context_identity, expanded, model_choice, recipient, runtime_config
+from tavern.advisor.context import context_identities, expanded, model_choice, recipient, runtime_config
 from tavern.character.cards import card_view, is_initvar, lore_entries
 from tavern.core.cache_policy import fingerprint
 from tavern.core.channels import provider_channel
@@ -11,14 +12,14 @@ from tavern.core.history_refs import message_ref
 from tavern.story.handoff import render_text
 
 
-def resume_identity(cfg, config, *, inherited: bool, prompt, mappings) -> str:
+def resume_identities(cfg, config, *, inherited: bool, prompt, mappings) -> Iterator[str]:
     # The previous default only verifies the saved run. The active prompt always
     # drives new requests, and a custom prompt must still match in full.
     if config.system_prompt != SYSTEM:
         prompt = None
     if inherited:
-        return context_identity(cfg, config, prompt=prompt)
-    return context_identity(cfg, config, version=1, prompt=prompt, retired_mappings=mappings)
+        return context_identities(cfg, config, prompt=prompt)
+    return context_identities(cfg, config, version=1, prompt=prompt, retired_mappings=mappings)
 
 
 def verified_recipient(store, db, rid, session, options, document) -> dict | None:
@@ -40,14 +41,14 @@ def verified_recipient(store, db, rid, session, options, document) -> dict | Non
     ):
         return None
     cfg, config = runtime_config(store, frozen, options, document=document)
-    identity = resume_identity(
+    identities = resume_identities(
         cfg,
         config,
         inherited=bool(row["inherited"]),
         prompt=row["prompt"],
         mappings=json.loads(row["mappings"]) if row["mappings"] else None,
     )
-    return recipient(cfg) if identity == row["identity"] else None
+    return recipient(cfg) if row["identity"] in identities else None
 
 
 def legacy_window(story: dict, count: int | None) -> dict:

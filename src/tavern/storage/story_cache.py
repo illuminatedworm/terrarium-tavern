@@ -12,7 +12,7 @@ from tavern.core.cache_policy import fingerprint
 from tavern.core.channels import provider_channel
 from tavern.core.model_selection import select_runtime
 from tavern.core.usage import aggregate_cache_usage
-from tavern.scripting.request_context import connection_origin
+from tavern.scripting.request_context import compatible_connection_origins
 
 if TYPE_CHECKING:
     from sqlite3 import Connection
@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from tavern.storage.store import Store
 
 IDLE_SECONDS = 30 * 60
+
+
+def _origins(settings: Settings) -> tuple[str, ...]:
+    return tuple(fingerprint(origin) for origin in compatible_connection_origins(settings))
 
 
 def story_cache_window(snapshot: dict, strategy: str) -> str:
@@ -72,7 +76,7 @@ class StoryCache:
         self, sid: str, job: str, settings: Settings, snapshot: dict, *, resume: str | None = None
     ) -> None:
         now = time.time()
-        origin = fingerprint(connection_origin(settings))
+        origins = _origins(settings)
         strategy = settings.context_strategy
         window = story_cache_window(snapshot, strategy)
         base, draft = _segment(window), None
@@ -80,7 +84,7 @@ class StoryCache:
             previous = _load(db, sid)
             if (
                 previous
-                and previous["origin"] == origin
+                and previous["origin"] in origins
                 and previous["base"]["window"] == window
                 and now - previous["activity"] < IDLE_SECONDS
             ):
@@ -91,7 +95,7 @@ class StoryCache:
                 db,
                 sid,
                 {
-                    "origin": origin,
+                    "origin": origins[0],
                     "strategy": strategy,
                     "base": base,
                     "draft": draft,
@@ -166,7 +170,7 @@ class StoryCache:
 
     def change_origin(self, db: Connection, sid: str, settings: Settings) -> None:
         state = _load(db, sid)
-        if state is not None and state["origin"] != fingerprint(connection_origin(settings)):
+        if state is not None and state["origin"] not in _origins(settings):
             self.reset(db, sid)
 
     def settings_changed(self, db: Connection, document: SettingsDocument) -> None:
@@ -177,16 +181,16 @@ class StoryCache:
             return self.store.settings(channel, document=document)
 
         @cache
-        def origin(channel, provider_id, model):
+        def origins(channel, provider_id, model):
             settings = channel_settings(channel)
             if provider_id is not None:
                 provider = next((p for p in settings.providers if p.id == provider_id), None)
                 if provider is None or provider_channel(provider) != channel:
-                    return None  # A restored settings document can retire a local selection.
+                    return ()  # A restored settings document can retire a local selection.
                 settings = select_runtime(
                     settings.model_copy(), "story", {"provider_id": provider_id, "model": model}, channel
                 )
-            return fingerprint(connection_origin(settings))
+            return _origins(settings)
 
         rows = db.execute(
             """SELECT s.id, s.channel_origin, json_extract(s.model_selection,'$.provider_id') AS provider,
@@ -196,7 +200,7 @@ class StoryCache:
         changed = [
             (row["id"],)
             for row in rows
-            if origin(row["channel_origin"], row["provider"], row["model"]) != row["origin"]
+            if row["origin"] not in origins(row["channel_origin"], row["provider"], row["model"])
         ]
         db.executemany("DELETE FROM story_cache_stats WHERE session=?", changed)
 
@@ -205,7 +209,7 @@ class StoryCache:
             state = _load(db, sid)
         if (
             state is None
-            or state["origin"] != fingerprint(connection_origin(settings))
+            or state["origin"] not in _origins(settings)
             or state["base"]["window"] != story_cache_window(snapshot, settings.context_strategy)
         ):
             return None, None

@@ -183,6 +183,7 @@ async def test_card_author_native_edits_check_reads_and_resume_as_portable_calls
     card = import_fixture(store)
     ws = editor.edits.create(card["id"])
     header = '{"card_ref":"C1","path":"/description","comment":"示例文本"}'
+    malformed = header + "\n未知编号 @D9999，未收到结束标记"
     text = '<section data-name="{{user}}">\r\n旧句。\r\n</section>\n'
     replacement = r"她说：“早。” <code>/^\s*$/g</code>"
     change = '{"card_ref":"C1","ref":"/description","old_text":"旧句。","comment":"只改一句"}'
@@ -207,7 +208,7 @@ async def test_card_author_native_edits_check_reads_and_resume_as_portable_calls
         [
             custom(1, "set_text_field", header + "\n未经读取\n*** End Text"),
             sse(completed("", [("read_field", {"card_ref": "C1", "path": "/description"})])),
-            custom(2, "set_text_field", header + "\n未收到结束标记"),
+            custom(2, "set_text_field", malformed),
             custom(3, "set_text_field", header + "\n" + text + "\n*** End Text\n"),
             custom(4, "edit_document_text", change + "\n" + replacement + "\n*** End Text"),
             custom(5, "write_handoff", handoff),
@@ -270,6 +271,9 @@ async def test_card_author_native_edits_check_reads_and_resume_as_portable_calls
         )
         assert sum(i.get("type") == "function_call_output" for i in history) == 6
         current = editor.edits.conversation(ws["id"])
+        trace = editor.edits.message_trace(ws["id"], editor.edits.messages(ws["id"])[-1])
+        rejected = next(c for row in trace for c in row.get("tool_calls", []) if c["id"] == "call-2")
+        assert json.loads(rejected["function"]["arguments"]) == {"input": malformed}
         assert current["state"]["handoff"] == handoff
         assert current["cards"][0]["document"]["description"] == text.replace("旧句。", replacement)
         assert store.card(card["id"])["document"] == card["document"]

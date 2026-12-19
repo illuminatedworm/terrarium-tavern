@@ -957,14 +957,17 @@ async def test_pending_opening_keeps_staged_delivery_when_experiment_is_enabled(
 async def test_staged_final_end_signal_beside_commentary_keeps_the_open_segment_for_resume(tmp_path):
     note = {**completed("误发到过程备注的段落。")["output"][0], "phase": "commentary", "id": "note"}
     final = {**completed("完成")["output"][0], "phase": "final_answer"}
+    encoded = {**completed(" ⟦5B8C 6210⟧\n")["output"][0], "phase": "final_answer"}
     store, service, session, sent = direct_game(
         tmp_path,
         completed("", [("begin_story", {})]),
         {**completed(""), "output": [note, final]},
+        {**completed(""), "output": [note, encoded]},
         # A legitimate standalone two-character segment must still work.
         {**completed(""), "output": [final]},
         completed("完成"),
         enabled=False,
+        unicode_story=True,
     )
     try:
         tid = submit(service, session)
@@ -974,10 +977,15 @@ async def test_staged_final_end_signal_beside_commentary_keeps_the_open_segment_
         assert first["status"] == "error" and "收尾词" in first["error"]
         assert replay(store, tid) == "" and store.story_progress(tid)["awaiting_story"]
         assert store.session(session["id"])["head"] == session["head"]
-        resumed = submit(service, session, operation_id="resume", resume_turn_id=tid)
+        retry = submit(service, session, operation_id="retry", resume_turn_id=tid)
+        await service.story.tasks[retry]
+        assert store.turn(retry)["status"] == "error" and "收尾词" in store.turn(retry)["error"]
+        assert replay(store, retry) == "" and store.story_progress(retry)["awaiting_story"]
+        assert store.session(session["id"])["head"] == session["head"]
+        resumed = submit(service, session, operation_id="resume", resume_turn_id=retry)
         await service.story.tasks[resumed]
         assert store.turn(resumed)["status"] == "committed", store.turn(resumed)["error"]
-        assert len(sent) == 4 and "误发到过程备注的段落" not in str(sent[2]["input"])
+        assert len(sent) == 5 and all("误发到过程备注的段落" not in str(r["input"]) for r in sent[2:])
         assert sum(i.get("name") == "begin_story" for i in sent[-1]["input"]) == 1
         assert store.session(session["id"])["messages"][-1]["raw"] == "完成"
     finally:

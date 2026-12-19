@@ -222,6 +222,10 @@ class EditorRun:
         return batch["results"]
 
     def archived_trace(self):
+        # Rejected inputs and later read_history results can contain the very
+        # handle that was rejected. Only this read-only archive may retain it.
+        # Draft writes and the final reply still require valid references.
+        view = self.context.view
         result = []
         for message in self.trace:
             item = {
@@ -230,9 +234,10 @@ class EditorRun:
                 if k in {"role", "content", "tool_calls", "tool_call_id", "_tool_error", "web_sources"}
             }
             if isinstance(item.get("content"), str):
-                item["content"] = self.context.view.restore(item["content"])
+                item["content"] = view.restore_text(item["content"], diagnostic=True)
             for call in item.get("tool_calls", []):
-                call["function"]["arguments"] = self.context.view.restore(call["function"]["arguments"])
+                function = call["function"]
+                function["arguments"] = view.restore_text(function["arguments"], diagnostic=True)
             result.append(item)
         return result
 

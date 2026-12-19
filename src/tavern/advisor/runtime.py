@@ -21,7 +21,7 @@ from tavern.advisor.context import (
     remap_message,
     runtime_config,
 )
-from tavern.advisor.legacy import legacy_window, resume_identity, verified_recipient
+from tavern.advisor.legacy import legacy_window, resume_identities, verified_recipient
 from tavern.advisor.lore import bind_read_anchors
 from tavern.advisor.presentation import exchange_activity, public_trace
 from tavern.advisor.storage import AdvisorStore
@@ -297,14 +297,14 @@ class AdvisorService:
             payload["recipient"] = recipient(cfg)
             identity = context_identity(cfg, config)
             if progress:
-                previous = resume_identity(
+                previous = resume_identities(
                     cfg,
                     config,
                     inherited="advisor_window" in progress["story"],
                     prompt=progress.pop("previous_default_prompt", None),
                     mappings=progress.pop("previous_adapter_mappings", None),
                 )
-                if progress["identity"] != previous:
+                if progress["identity"] not in previous:
                     raise Conflict("参谋 agent 配置已改变，请丢弃旧进度后重新提问")
                 progress["identity"] = identity
             rid = uid()
@@ -333,7 +333,15 @@ class AdvisorService:
                 window.setdefault("recalled_lore", recalled)
                 if story["context_strategy"] == "openai_compact":
                     window["messages"], _ = content_history(window["messages"])
-            project_images(progress["story"], cfg, state["revision"], payload["image_authorization"])
+            offer = project_images(
+                progress["story"],
+                cfg,
+                state["revision"],
+                payload["image_authorization"],
+                resume=bool(request.resume_run_id),
+            )
+            if offer and payload["image_authorization"] is not None:
+                payload["image_authorization"] = offer["token"]
             mutable = {k: v for k, v in progress.items() if k != "story"}
             mutable["story_revision"] = progress["story"]["revision"]
             encoded_progress, encoded_story = dump(mutable), dump(progress["story"])

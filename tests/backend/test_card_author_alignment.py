@@ -449,7 +449,7 @@ async def test_official_editor_native_handoff_matches_forced_preview_and_exclude
     doc.shared.providers.append(Provider(id="official", auth_mode="openai_api_key", api_key="fixture"))
     doc.shared.openai_text_tools = True
     doc.shared.card_author.provider_id = "official"
-    doc.shared.card_author.model = "gpt-6.1-sol"
+    doc.shared.card_author.model = "gpt-6.2-sol"
     doc.shared.card_author.api_mode = "responses"
     doc.shared.card_author.api_path = "v1"
     store.save_settings(doc)

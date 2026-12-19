@@ -136,6 +136,8 @@ Chat Completions 回放纯文字回复时省略空的 `tool_calls` 数组，避�
 
 [实验开关](../guides/settings.md#openai-原生文本工具)默认关闭。开启后，使用 SIWC 或官方 API Key 直连 `https://api.openai.com/v1` 时，按[模型清单](../../src/tavern/chatgpt/models.py)匹配准确名称及日期快照。普通 API 即使指向同一主机也沿用原声明。未匹配的接入使用函数，已发送的请求若遭拒绝，不自动更换格式重发。
 
+GPT-6.2 Sol（`gpt-6.2-sol`）在两种官方接入上均可用原生文本填写剧情规划和制卡交接笔记。剧情正文仍分步交付，骰式和制卡文本编辑仍使用 JSON 参数。
+
 - **声明与接收。** `write_plot` 可用 [Responses Custom Tool](https://developers.openai.com/api/docs/guides/function-calling#custom-tools)，声明 `type: "custom"` 和 `format: {"type":"text"}`，省去 `parameters` 和 `strict`。SIWC 遵循[订阅工具限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。运行时按本次允许的名称、调用类型和命名空间复核，强制换窗、禁用工具和参谋 agent 的只读权限仍有效。
 - **直接交付。** `gpt-6.3-astra` 及其日期快照还可用 `write_story`。只有成功接收的整段正文才会和原生回执一起进入下次请求。兼容来源看到配对的原生交换，通用历史在同一位置保留普通正文。已接收的正文不会作为待执行工具再次运行。
 - **逐行骰式。** 同一型号可用 `roll_dice` 的 `grammar` 格式。正则只限定行结构、可选名称和骰子标记，允许末尾一个换行。实测禁止这个换行可能导致模型继续生成额外检定。程序将输入转成 [`checks` 列表](story-tools.md#运算与掷骰)，所有渠道共用参数校验、骰式解析、额度和结果记录。参谋 agent 复用剧情目录时逐项核对支持范围。
