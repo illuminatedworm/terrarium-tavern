@@ -82,7 +82,7 @@ class MediaService:
             return
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT media_sequence FROM sessions WHERE id=?", (sid,)).fetchone()
+            row = db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
             sequence = storage.next_sequence(db, sid) if row else None
         if row is None:
             for queue in self.listeners[sid]:

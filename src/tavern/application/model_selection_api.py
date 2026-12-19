@@ -28,7 +28,9 @@ def register_model_selection_routes(app, store, editor):
     def select_story(sid: str, edit: SelectionEdit):
         with store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+            row = db.execute(
+                "SELECT revision,channel_origin,model_selection FROM sessions WHERE id=?", (sid,)
+            ).fetchone()
             if row is None:
                 raise NotFound("对话不存在")
             if row["revision"] != edit.expected_revision:

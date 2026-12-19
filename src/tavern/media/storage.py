@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sqlite3
 import time
 
 from tavern.character.cards import strip_card_png_data
@@ -29,6 +30,9 @@ from tavern.media.routing import (
 def initialize(store):
     with store.connection() as db:
         db.executescript("""
+            CREATE TABLE IF NOT EXISTS media_sequences(
+                session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                media_sequence INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS media_assets(
                 id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 message TEXT, ref INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
@@ -43,7 +47,7 @@ def initialize(store):
                 request TEXT NOT NULL, asset TEXT, previous TEXT, error TEXT NOT NULL DEFAULT '',
                 created REAL NOT NULL, updated REAL NOT NULL, seq INTEGER NOT NULL, ordinal INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS media_jobs_message ON media_jobs(session,message);
-            CREATE INDEX IF NOT EXISTS media_jobs_queue ON media_jobs(status,created);
+            CREATE INDEX IF NOT EXISTS media_jobs_dispatch ON media_jobs(status,updated);
             CREATE TABLE IF NOT EXISTS media_actions(
                 session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 operation TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL,
@@ -52,9 +56,18 @@ def initialize(store):
         """)
 
 
-def next_sequence(db, sid):
+def current_sequence(db: sqlite3.Connection, sid: str) -> int:
+    row = db.execute("SELECT media_sequence FROM media_sequences WHERE session=?", (sid,)).fetchone()
+    return row[0] if row else 0
+
+
+def next_sequence(db: sqlite3.Connection, sid: str) -> int:
+    # A job can change state several times. Allocate its sequence under the
+    # caller's lock without loading or rewriting the session's frozen card.
     return db.execute(
-        "UPDATE sessions SET media_sequence=media_sequence+1 WHERE id=? RETURNING media_sequence", (sid,)
+        "INSERT INTO media_sequences(session,media_sequence) VALUES (?,1) "
+        "ON CONFLICT(session) DO UPDATE SET media_sequence=media_sequence+1 RETURNING media_sequence",
+        (sid,),
     ).fetchone()[0]
 
 
@@ -427,6 +440,12 @@ def copy_media(db, source, destination, ids):
     """References keep their short names in forks; bytes are immutable and shared."""
     from tavern.storage.store import dump, insert_row, uid
 
+    if source != destination:
+        db.execute(
+            "INSERT INTO media_sequences(session,media_sequence) "
+            "SELECT ?,media_sequence FROM media_sequences WHERE session=?",
+            (destination, source),
+        )
     source_jobs, messages = [], list(ids)
     for offset in range(0, len(messages), 400):
         batch = messages[offset : offset + 400]

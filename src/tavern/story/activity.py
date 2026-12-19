@@ -2,6 +2,8 @@
 
 import json
 from collections.abc import Sequence
+from itertools import groupby
+from operator import itemgetter
 
 from tavern.core.errors import NotFound
 from tavern.story.protocol import failed, succeeded
@@ -212,12 +214,14 @@ def message_items(store, sid: str, message_ids: Sequence[str], *, with_details=T
         rows = db.execute(
             "SELECT message_id,seq,payload FROM story_trace WHERE session=? AND message_id IN ("
             + ",".join("?" for _ in groups)
-            + ") ORDER BY seq",
+            + ") ORDER BY message_id,seq",
             (sid, *groups),
-        ).fetchall()
-    for row in rows:
-        groups[row["message_id"]].append(row)
-    return {mid: from_trace(records, with_details=with_details) for mid, records in groups.items()}
+        )
+        # Sequence numbers restart for each reply. Grouping in index order keeps
+        # tool pairing local and avoids sorting copies of large results in SQLite.
+        for mid, records in groupby(rows, key=itemgetter("message_id")):
+            groups[mid] = from_trace(records, with_details=with_details)
+    return groups
 
 
 def event_activity(event: dict, previous=None, *, with_details=True):

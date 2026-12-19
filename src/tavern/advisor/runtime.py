@@ -41,6 +41,7 @@ from tavern.novel.storage import NovelStore
 from tavern.scripting.native_response import completion_message, message_digest
 from tavern.scripting.request_context import ProviderRequestContext, configure_operation, response_origin
 from tavern.storage.store import Conflict, dump, uid
+from tavern.storage.stream_text import TextStream
 from tavern.web.client import WebTools
 from tavern.web.cloud import WebSession
 
@@ -259,7 +260,7 @@ class AdvisorService:
             ).fetchone():
                 raise Conflict("参谋 agent 正在回答")
             pending = db.execute(
-                "SELECT id,progress,request,frozen_story FROM advisor_runs WHERE session=? AND progress IS NOT NULL",
+                "SELECT id FROM advisor_runs WHERE session=? AND progress IS NOT NULL",
                 (sid,),
             ).fetchone()
             progress = None
@@ -267,14 +268,14 @@ class AdvisorService:
             if request.resume_run_id:
                 if not pending or pending[0] != request.resume_run_id or request.text.strip():
                     raise Conflict("只能继续最新进度；修改问题请先丢弃旧进度")
-                progress = json.loads(pending[1])
-                progress["story"] = json.loads(pending["frozen_story"])
+                prior = self.data.run(request.resume_run_id, db=db, private=True)
+                progress = prior["progress"]
                 if (
                     progress.get("preference") is not None
                     and progress["story"]["revision"] != session["revision"]
                 ):
                     raise Conflict("故事已改变，旧偏好修改不能继续；请丢弃后重新提问")
-                original = json.loads(pending[2])
+                original = prior["request"]
                 payload.update(
                     text=original["text"],
                     compact=original.get("compact", False),
@@ -365,15 +366,17 @@ class AdvisorService:
             ):
                 raise Conflict("开场所在对话已改变，请重新发起咨询")
             if live:
-                db.execute(
-                    "UPDATE advisor_runs SET progress=NULL,frozen_story=NULL WHERE id=?", (live["id"],)
-                )
+                db.execute("UPDATE advisor_runs SET progress=NULL WHERE id=?", (live["id"],))
             db.execute(
-                "INSERT INTO advisor_runs(id,session,operation,request,status,created,progress,frozen_story) VALUES (?,?,?,?,'queued',?,?,?)",
-                (rid, sid, request.operation_id, dump(payload), time.time(), encoded_progress, encoded_story),
+                "INSERT INTO advisor_runs(id,session,operation,request,status,created,progress) "
+                "VALUES (?,?,?,?,'queued',?,?)",
+                (rid, sid, request.operation_id, dump(payload), time.time(), encoded_progress),
             )
+            # The frozen branch can dwarf each progress update. Keep it on its own
+            # pages until progress is released by completion, discard or resume.
+            db.execute("INSERT INTO advisor_frozen_stories(run,payload) VALUES (?,?)", (rid, encoded_story))
             # Consultation also consumes the opening; clearing its history must not unlock it.
-            db.execute("UPDATE sessions SET opening_locked=1 WHERE id=?", (sid,))
+            db.execute("UPDATE sessions SET opening_locked=1 WHERE id=? AND opening_locked=0", (sid,))
         try:
             owner = AdvisorRun(self, sid, rid, cfg, config, payload, progress)
         except Exception as error:
@@ -457,6 +460,7 @@ class AdvisorService:
 class AdvisorRun:
     def __init__(self, service, sid, rid, cfg, config, request, progress):
         self.service, self.store, self.data, self.rid = service, service.store, service.data, rid
+        self.reply_text = TextStream(lambda text, _: service.data.event(rid, "text", {"text": text}))
         self.cfg, self.config = cfg, config
         self.sid, self.request = sid, request
         self.story, self.context = progress["story"], progress["context"]
@@ -512,6 +516,7 @@ class AdvisorRun:
         )
 
     def event(self, kind, payload):
+        self.reply_text.flush()
         if kind == "web_activity":
             self.web_events.append(copy.deepcopy(payload))
         if kind == "web_sources":
@@ -849,7 +854,7 @@ class AdvisorRun:
                 (dump(self.context), self.sid),
             )
             db.execute(
-                "UPDATE advisor_runs SET status='completed',response=?,progress=NULL,frozen_story=NULL WHERE id=?",
+                "UPDATE advisor_runs SET status='completed',response=?,progress=NULL WHERE id=?",
                 (response, self.rid),
             )
             self.data.event(
@@ -894,20 +899,15 @@ class AdvisorRun:
                 )
             self.save()
             self.event("response_started", {"reply": self.view.restore(self.reply())})
-            text = ""
             self.request_slot()
-            async for chunk in self.web_session.chat(
+            chunks = self.web_session.chat(
                 provider,
                 provider_messages(provider, compiled["runtime_messages"], self.cfg),
                 self.base_definitions,
                 extra_body={"parallel_tool_calls": self.story["advisor_window"]["parallel_tool_calls"]},
                 on_fallback=lambda: self.web_fallback(provider),
-            ):
-                if chunk is None:
-                    text = ""
-                elif chunk:
-                    text += chunk
-                    self.event("text", {"text": chunk})
+            )
+            text = await self.reply_text.collect(chunks)
             calls = getattr(provider, "last_tool_calls", []) or []
             completion = provider.last_completion
             if completion.action == "incomplete":

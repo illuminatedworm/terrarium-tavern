@@ -24,24 +24,27 @@ def compact_text_events(db):
     Cleanup holds the write transaction and rejects active editor runs first.
     Keep the first sequence ID so a retained message stays at the same position.
     """
-    rows = db.execute(
-        "SELECT run,seq,kind,payload FROM card_edit_events WHERE kind IN ('model_call','response_restarted','text') ORDER BY run,seq"
-    ).fetchall()
-    chunks, run = [], None
-
-    def flush():
-        if len(chunks) > 1:
-            payload = json.dumps({"text": "".join(text for _, text in chunks)}, ensure_ascii=False)
-            db.execute("UPDATE card_edit_events SET payload=? WHERE seq=?", (payload, chunks[0][0]))
-            db.executemany("DELETE FROM card_edit_events WHERE seq=?", [(seq,) for seq, _ in chunks[1:]])
-        chunks.clear()
-
-    for row in rows:
-        if row["run"] != run or row["kind"] in {"model_call", "response_restarted"}:
-            flush()
-        run = row["run"]
-        if row["kind"] == "text":
-            text = json.loads(row["payload"]).get("text")
-            if isinstance(text, str):
-                chunks.append((row["seq"], text))
-    flush()
+    # Find adjacent groups using only metadata. A second maintenance pass must
+    # not load every old answer, and no group may cross a web or tool event.
+    spans = db.execute("""
+        WITH blocks AS (
+            SELECT run,seq,kind,sum(kind!='text') OVER (PARTITION BY run ORDER BY seq) AS block
+            FROM card_edit_events
+        )
+        SELECT run,min(seq),max(seq) FROM blocks WHERE kind='text'
+        GROUP BY run,block HAVING count(*)>1
+    """).fetchall()
+    for run, first, last in spans:
+        rows = db.execute(
+            "SELECT payload FROM card_edit_events WHERE run=? AND seq BETWEEN ? AND ? ORDER BY seq",
+            (run, first, last),
+        )
+        chunks = [json.loads(row[0]).get("text") for row in rows]
+        if not all(isinstance(text, str) for text in chunks):
+            continue  # Leave an older, incomplete activity record untouched.
+        payload = json.dumps({"text": "".join(chunks)}, ensure_ascii=False)
+        db.execute("UPDATE card_edit_events SET payload=? WHERE seq=?", (payload, first))
+        db.execute(
+            "DELETE FROM card_edit_events WHERE run=? AND seq>? AND seq<=? AND kind='text'",
+            (run, first, last),
+        )

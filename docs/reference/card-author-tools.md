@@ -157,3 +157,5 @@ C、P、F 共用递增计数，丢弃的编号不再分配。角色卡和独立�
 发送、预览和统计均接受 `target_refs`、`persona_access` 和 `skill`。选择 `adapt` 或 `status-display` 时须指定角色卡，文字可留空。未补充要求的续接保留原任务目标、权限和流程。发送与保存分别按 `operation_id` 去重。
 
 用 `GET /api/card-edit-runs/{id}` 查询任务。其下的 `GET /activity` 和 `GET /events` 分别提供活动分页与可重连 SSE，按 `after` 游标读取，每批最多 200 条。`POST /cancel` 停止任务。活动中的工具参数与结果摘要各最多 4,000 字符，不影响实际工具调用、模型收到的结果或已归档原文。旧 `/api/card-edits` 接口只适配单卡。
+
+制卡 agent 与参谋 agent 的 `text` 事件可以合并多个连续的模型分片，按事件序号拼接即可。遇到 `response_restarted` 时清除当前尝试的文字。清理日志仅合并同一任务内相邻的制卡文字，保留首条事件的序号以及工具、联网、重试与文字的先后顺序。

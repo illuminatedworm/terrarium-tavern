@@ -42,17 +42,21 @@ def load_trace(store, sid, history):
 
 
 def branch_trace(db, sid, history):
+    # Keep the indexed message/sequence order and decode one row at a time.
+    # The compiler needs the restored message, not a second copy of every JSON string.
     rows = db.execute(
-        "SELECT * FROM story_trace WHERE session=? AND message_id IN (SELECT value FROM json_each(?)) "
-        "ORDER BY message_id,seq",
+        "SELECT message_id,seq,window_id,payload FROM story_trace WHERE session=? "
+        "AND message_id IN (SELECT value FROM json_each(?)) ORDER BY message_id,seq",
         (sid, json.dumps([m["id"] for m in history])),
-    ).fetchall()
+    )
     result = []
-    for row in rows:
-        message = json.loads(row["payload"])
+    for mid, seq, window, raw in rows:
+        message = json.loads(raw)
         if "_archive_content" in message:
             message["content"] = message.pop("_archive_content")
-        result.append({**dict(row), "message": message})
+        result.append(
+            {"session": sid, "message_id": mid, "seq": seq, "window_id": window, "message": message}
+        )
     return result
 
 

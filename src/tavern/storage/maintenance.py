@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from tavern.storage.session_deletion import run_owner, runs_directory
-from tavern.storage.store import Conflict, dump
+from tavern.storage.store import Conflict, dump, sql_bytes
 from tavern.storage.turn_retry import RETRY_HEAD
 
 # The preview and cleanup must account for exactly the same events. Streaming
@@ -86,11 +86,11 @@ def clear_request_debug(store):
 
 def _plan(store, db, now, settings):
     rows = db.execute(f"""SELECT t.id,t.status,t.created,({_PROTECTED}) AS protected,
-        coalesce(length(CAST(p.payload AS BLOB)),0) AS preview_bytes,
-        length(CAST(t.draft AS BLOB)) AS draft_bytes,
-        (SELECT coalesce(sum(length(CAST(payload AS BLOB))),0)
+        coalesce({sql_bytes("p.payload")},0) AS preview_bytes,
+        {sql_bytes("t.draft")} AS draft_bytes,
+        (SELECT coalesce(sum({sql_bytes("payload")}),0)
          FROM events WHERE turn=t.id AND {_DETAIL}) AS event_bytes,
-        (SELECT coalesce(sum(length(CAST(a.title AS BLOB))+length(CAST(a.text AS BLOB))),0)
+        (SELECT coalesce(sum({sql_bytes("a.title")}+{sql_bytes("a.text")}),0)
          FROM story_lore_admissions a WHERE a.turn=t.id) AS admission_bytes
         FROM turns t JOIN sessions s ON s.id=t.session
         LEFT JOIN turn_previews p ON p.turn=t.id ORDER BY t.created""").fetchall()
@@ -131,7 +131,7 @@ def _plan(store, db, now, settings):
         if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
             cached.extend(
                 {"table": table, "key": r["key"], "bytes": r["bytes"], "rowid": r["rowid"]}
-                for r in db.execute(f"SELECT rowid,key,length(CAST(value AS BLOB)) AS bytes FROM {table}")
+                for r in db.execute(f"SELECT rowid,key,{sql_bytes('value')} AS bytes FROM {table}")
             )
     cache_total = sum(r["bytes"] for r in cached)
     # Collections record current references. Remove obsolete versions first;
@@ -269,7 +269,7 @@ def cleanup(store, *, vacuum=False):
         compact_text_events(db)
         placeholders = ",".join("?" for _ in PUBLIC_KINDS)
         editor_events = db.execute(
-            f"""SELECT e.seq,length(CAST(e.payload AS BLOB)) AS bytes,r.created,r.workspace
+            f"""SELECT e.seq,{sql_bytes("e.payload")} AS bytes,r.created,r.workspace
             FROM card_edit_events e JOIN card_edit_runs r ON r.id=e.run
             WHERE e.kind NOT IN ({placeholders})
                 AND NOT (e.kind='context_stats' AND json_type(e.payload,'$.usage') IS 'object')
@@ -313,4 +313,7 @@ def cleanup(store, *, vacuum=False):
         with store.connection() as db:
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             db.execute("VACUUM")
+            # VACUUM itself can fill a WAL the size of the database. The app
+            # now keeps an idle connection open until shutdown.
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return report

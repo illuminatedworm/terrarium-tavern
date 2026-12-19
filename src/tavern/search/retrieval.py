@@ -442,20 +442,25 @@ class RetrievalEngine:
 
         collection = (sid, config_key)
         cached = self.dense_cache.get(collection, {})
-        current, vectors, missing = {}, [], []
-        with self.store.connection() as db:
-            for entry, key in zip(entries, keys, strict=True):
-                value = cached.get(key)
-                if value is None:
-                    row = db.execute("SELECT value FROM retrieval_vectors WHERE key=?", (key,)).fetchone()
-                    if row:
-                        value = json.loads(row[0])
-                        value["vectors"] = np.asarray(value["vectors"], dtype=np.float32)
-                if value is None:
-                    missing.append((key, entry))
-                else:
+        current = {key: cached[key] for key in keys if key in cached}
+        if len(current) < len(keys):
+            # Probe the primary key for each distinct miss in one statement.
+            # Stream rows to avoid retaining a second copy of the vector JSON.
+            wanted = list(dict.fromkeys(key for key in keys if key not in current))
+            with self.store.connection() as db:
+                for key, raw in db.execute(
+                    "SELECT v.key,v.value FROM json_each(?) k CROSS JOIN retrieval_vectors v ON v.key=k.value",
+                    (json.dumps(wanted),),
+                ):
+                    value = json.loads(raw)
+                    value["vectors"] = np.asarray(value["vectors"], dtype=np.float32)
                     current[key] = value
-                    vectors.append((entry["id"], value))
+        vectors, missing = [], []
+        for entry, key in zip(entries, keys, strict=True):
+            if key in current:
+                vectors.append((entry["id"], current[key]))
+            else:
+                missing.append((key, entry))
         self.dense_cache[collection] = current
         self.dense_cache.move_to_end(collection)
         while len(self.dense_cache) > 4:

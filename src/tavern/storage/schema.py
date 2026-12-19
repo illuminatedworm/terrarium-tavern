@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 
 
 # Persistent database format; bump together with docs/guides/maintenance.md.
-# v46 separates the request preview from the frequently updated streaming draft.
-SCHEMA_VERSION = 46
+# v47 separates frequently updated progress and counters from frozen stories and cards.
+SCHEMA_VERSION = 47
 SETTINGS_VERSIONS = range(2, 31)
 # Columns added to sessions after schema 1, in introduction order. Missing ones are
 # appended on open; fresh databases get the original CREATE TABLE plus these.
@@ -48,7 +48,6 @@ SESSION_COLUMNS = {
     "media_config": "TEXT NOT NULL DEFAULT '"
     + StoryMediaSettings().model_dump_json().replace("'", "''")
     + "'",
-    "media_sequence": "INTEGER NOT NULL DEFAULT 0",
     "empty_window_id": "TEXT",
 }
 MESSAGE_COLUMNS = {
@@ -194,9 +193,13 @@ def _initialize_core_tables(store: "Store") -> None:
                 operation TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL,
                 draft TEXT NOT NULL DEFAULT '', error TEXT, pending TEXT,
                 created REAL NOT NULL, UNIQUE(session,operation));
+            CREATE INDEX IF NOT EXISTS turns_recent ON turns(session,created);
+            CREATE INDEX IF NOT EXISTS turns_active ON turns(session)
+                WHERE status IN ('queued','running','awaiting_review');
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 turn TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS events_turn ON events(turn,seq);
+            CREATE INDEX IF NOT EXISTS events_input ON events(turn) WHERE kind='input_ready';
             CREATE TABLE IF NOT EXISTS changes(id TEXT PRIMARY KEY, turn TEXT NOT NULL,
                 message TEXT NOT NULL, before_state TEXT NOT NULL, after_state TEXT NOT NULL,
                 reason TEXT NOT NULL);
@@ -211,6 +214,9 @@ def _initialize_core_tables(store: "Store") -> None:
             kind TEXT NOT NULL, status TEXT NOT NULL, expected_revision INTEGER NOT NULL,
             payload TEXT NOT NULL DEFAULT '{}', error TEXT, created REAL NOT NULL,
             UNIQUE(session, operation))""")
+        db.execute("CREATE INDEX IF NOT EXISTS context_recent ON context_operations(session,created)")
+        db.execute("""CREATE INDEX IF NOT EXISTS context_active ON context_operations(session)
+            WHERE status IN ('queued','running')""")
         added = add_columns(db, "sessions", SESSION_COLUMNS)
         add_columns(db, "messages", MESSAGE_COLUMNS)
         add_columns(db, "turns", {"draft_breaks": "TEXT NOT NULL DEFAULT '[]'"})
@@ -238,7 +244,7 @@ def _initialize_story_tables(db: sqlite3.Connection) -> None:
         session TEXT NOT NULL, message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
         seq INTEGER NOT NULL, window_id TEXT NOT NULL, payload TEXT NOT NULL,
         PRIMARY KEY(message_id, seq))""")
-    db.execute("CREATE INDEX IF NOT EXISTS story_trace_session ON story_trace(session)")
+    db.execute("CREATE INDEX IF NOT EXISTS story_trace_branch ON story_trace(session,message_id,seq)")
     db.execute("""CREATE TABLE IF NOT EXISTS story_progress (
         turn TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
         payload TEXT NOT NULL)""")
@@ -287,6 +293,17 @@ def _initialize_feature_tables(store: "Store") -> None:
 
 
 def _migrate_data(db: sqlite3.Connection, previous_schema: int) -> None:
+    if previous_schema < 47:
+        # The queue claims in updated,rowid order, including manually retried jobs.
+        db.execute("DROP INDEX IF EXISTS media_jobs_queue")
+        # story_trace_branch also covers session-wide cleanup and export.
+        db.execute("DROP INDEX IF EXISTS story_trace_session")
+    if previous_schema < 47 and any(
+        row[1] == "media_sequence" for row in db.execute("PRAGMA table_info(sessions)")
+    ):
+        db.execute("""INSERT INTO media_sequences(session,media_sequence)
+            SELECT id,media_sequence FROM sessions WHERE media_sequence<>0""")
+        db.execute("ALTER TABLE sessions DROP COLUMN media_sequence")
     if previous_schema < 46 and any(row[1] == "preview" for row in db.execute("PRAGMA table_info(turns)")):
         # Preserve the exact JSON, including previews of interrupted turns. The copy,
         # column removal and version change commit together without decoding the history.
@@ -358,7 +375,15 @@ def _migrate_data(db: sqlite3.Connection, previous_schema: int) -> None:
                 )
 
     if previous_schema < 41:
-        add_columns(db, "advisor_runs", {"frozen_story": "TEXT"})
-        db.execute("""UPDATE advisor_runs SET frozen_story=json_extract(progress,'$.story'),
+        db.execute("""INSERT INTO advisor_frozen_stories(run,payload)
+            SELECT id,json_extract(progress,'$.story') FROM advisor_runs
+            WHERE progress IS NOT NULL AND json_type(progress,'$.story')='object'""")
+        db.execute("""UPDATE advisor_runs SET
             progress=json_set(json_remove(progress,'$.story'),'$.story_revision',json_extract(progress,'$.story.revision'))
-            WHERE progress IS NOT NULL AND frozen_story IS NULL""")
+            WHERE progress IS NOT NULL AND json_type(progress,'$.story')='object'""")
+    elif previous_schema < 47 and any(
+        row[1] == "frozen_story" for row in db.execute("PRAGMA table_info(advisor_runs)")
+    ):
+        db.execute("""INSERT INTO advisor_frozen_stories(run,payload)
+            SELECT id,frozen_story FROM advisor_runs WHERE frozen_story IS NOT NULL""")
+        db.execute("ALTER TABLE advisor_runs DROP COLUMN frozen_story")

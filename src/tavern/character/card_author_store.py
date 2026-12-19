@@ -26,6 +26,9 @@ def initialize_editor_tables(store):
                 id TEXT PRIMARY KEY, workspace TEXT NOT NULL, operation TEXT NOT NULL,
                 request TEXT NOT NULL, status TEXT NOT NULL, response TEXT NOT NULL DEFAULT '',
                 error TEXT, created REAL NOT NULL, UNIQUE(workspace,operation));
+            CREATE INDEX IF NOT EXISTS card_edit_runs_recent ON card_edit_runs(workspace,created);
+            CREATE INDEX IF NOT EXISTS card_edit_runs_active ON card_edit_runs(workspace)
+                WHERE status IN ('queued','running');
             CREATE TABLE IF NOT EXISTS card_edit_events(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL,
                 kind TEXT NOT NULL, payload TEXT NOT NULL, created REAL NOT NULL);

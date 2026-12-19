@@ -351,7 +351,7 @@ def register_routes(app, service):
             service.listeners[sid].add(queue)
             try:
                 with store.connection() as db:
-                    seq = db.execute("SELECT media_sequence FROM sessions WHERE id=?", (sid,)).fetchone()[0]
+                    seq = storage.current_sequence(db, sid)
                 yield "data: " + json.dumps({"seq": seq, "reset": True}) + "\n\n"
                 while not service.closed and not await request.is_disconnected():
                     try:

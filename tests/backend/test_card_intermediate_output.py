@@ -55,6 +55,8 @@ async def test_native_intermediate_prose_remains_public_after_restart_cleanup(tm
 
 async def test_chat_completions_stream_pagination_and_compaction_preserve_whole_prose(tmp_path, monkeypatch):
     editor = Editor(tmp_path, monkeypatch, "chat_completions")
+    # Exercise real pagination with a short fixture even after grouping deltas.
+    monkeypatch.setattr("tavern.storage.stream_text.MAX_PENDING_DELTAS", 6)
     middle = "完整说明。" * 250 + "末尾不能丢失"
     calls = []
 
@@ -107,7 +109,9 @@ async def test_chat_completions_stream_pagination_and_compaction_preserve_whole_
         assert editor.service.edits.run(run["id"])["status"] == "completed"
         assert editor.service.edits.activity(run["id"])["has_more"]
         events = public_events(editor.service.edits, run["id"])
-        assert "".join(e["payload"]["text"] for e in events if e["kind"] == "text") == middle + "最终说明"
+        chunks = [e["payload"]["text"] for e in events if e["kind"] == "text"]
+        assert chunks[0] == middle[0] and 200 < len(chunks) < len(middle) // 2
+        assert "".join(chunks) == middle + "最终说明"
         assert "PRIVATE_REASONING" not in json.dumps(events)
         first_text = next(e["seq"] for e in events if e["kind"] == "text")
         with editor.store.connection() as db:

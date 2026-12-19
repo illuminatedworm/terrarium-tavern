@@ -46,7 +46,8 @@ def preserve_legacy_consultations(db: sqlite3.Connection, root: Path, old_settin
         for row in db.execute(
             """SELECT r.id,r.session,s.channel_origin,json_extract(r.progress,'$.identity') AS identity
                FROM advisor_runs r JOIN sessions s ON s.id=r.session
-               WHERE r.progress IS NOT NULL AND json_type(r.frozen_story,'$.advisor_window') IS NULL"""
+               LEFT JOIN advisor_frozen_stories f ON f.run=r.id
+               WHERE r.progress IS NOT NULL AND json_type(f.payload,'$.advisor_window') IS NULL"""
         )
     }
     if not runs:

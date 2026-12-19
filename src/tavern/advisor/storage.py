@@ -5,7 +5,7 @@ import time
 
 from tavern.core.errors import NotFound
 from tavern.storage.branch_history import BRANCH_MESSAGES, branch_history
-from tavern.storage.store import Conflict, dump, new_snapshot
+from tavern.storage.store import Conflict, dump, new_snapshot, sql_bytes
 from tavern.story.state import read_story_state
 
 
@@ -20,7 +20,17 @@ def initialize(store):
                 id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 operation TEXT NOT NULL, request TEXT NOT NULL, status TEXT NOT NULL,
                 response TEXT NOT NULL DEFAULT '', error TEXT, created REAL NOT NULL,
-                progress TEXT, frozen_story TEXT, UNIQUE(session,operation));
+                progress TEXT, UNIQUE(session,operation));
+            CREATE INDEX IF NOT EXISTS advisor_runs_recent ON advisor_runs(session,created);
+            CREATE INDEX IF NOT EXISTS advisor_runs_live ON advisor_runs(session)
+                WHERE status IN ('queued','running') OR progress IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS advisor_frozen_stories(
+                run TEXT PRIMARY KEY REFERENCES advisor_runs(id) ON DELETE CASCADE,
+                payload TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS advisor_release_story AFTER UPDATE OF progress ON advisor_runs
+                WHEN NEW.progress IS NULL BEGIN
+                DELETE FROM advisor_frozen_stories WHERE run=NEW.id;
+            END;
             CREATE TABLE IF NOT EXISTS advisor_exchanges(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -45,9 +55,9 @@ def fork(db, source, target):
 def cleanup_plan(db, settings, now):
     rows = [
         dict(r)
-        for r in db.execute("""SELECT r.id,r.created,r.status,r.progress IS NOT NULL AS pending,
-        length(CAST(r.request AS BLOB))+length(CAST(r.response AS BLOB))+
-        coalesce((SELECT sum(length(CAST(e.payload AS BLOB))) FROM advisor_events e WHERE e.run=r.id),0) AS bytes
+        for r in db.execute(f"""SELECT r.id,r.created,r.status,r.progress IS NOT NULL AS pending,
+        {sql_bytes("r.request")}+{sql_bytes("r.response")}+
+        coalesce((SELECT sum({sql_bytes("e.payload")}) FROM advisor_events e WHERE e.run=r.id),0) AS bytes
         FROM advisor_runs r ORDER BY r.created""")
     ]
     total = sum(r["bytes"] for r in rows)
@@ -225,7 +235,9 @@ class AdvisorStore:
             with self.store.connection() as connection:
                 return self.run(rid, private=private, db=connection, reader=reader)
         if private:
-            columns = "*"
+            columns = (
+                "*,(SELECT payload FROM advisor_frozen_stories WHERE run=advisor_runs.id) AS frozen_story"
+            )
         elif reader:
             columns = """id,status,error,progress IS NOT NULL AS resumable,json_extract(progress,'$.story_revision') AS story_revision,
                 CASE WHEN status IN ('queued','running') OR progress IS NOT NULL THEN request ELSE '{}' END AS request"""
@@ -246,6 +258,8 @@ class AdvisorStore:
             frozen = result.pop("frozen_story")
             result["progress"] = json.loads(result["progress"]) if result["progress"] else None
             if result["progress"] is not None:
+                if frozen is None:
+                    raise Conflict("缺少本次咨询冻结的剧情，无法继续；请从备份恢复或丢弃本次进度")
                 result["progress"]["story"] = json.loads(frozen)
         return result
 
@@ -299,7 +313,7 @@ class AdvisorStore:
             ).fetchone():
                 raise Conflict("请先停止参谋 agent")
             db.execute(
-                "UPDATE advisor_runs SET progress=NULL,frozen_story=NULL,status='discarded',error=NULL WHERE session=? AND progress IS NOT NULL",
+                "UPDATE advisor_runs SET progress=NULL,status='discarded',error=NULL WHERE session=? AND progress IS NOT NULL",
                 (sid,),
             )
             db.execute("UPDATE advisor_conversations SET revision=revision+1 WHERE session=?", (sid,))

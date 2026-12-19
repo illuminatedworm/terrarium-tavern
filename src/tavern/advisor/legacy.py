@@ -25,12 +25,12 @@ def resume_identities(cfg, config, *, inherited: bool, prompt, mappings) -> Iter
 def verified_recipient(store, db, rid, session, options, document) -> dict | None:
     """Only label an older stopped task when its saved connection can be verified."""
     row = db.execute(
-        """SELECT json_extract(frozen_story,'$.model_selection') AS selection,
-                  json_type(frozen_story,'$.advisor_window') AS inherited,
+        """SELECT json_extract(f.payload,'$.model_selection') AS selection,
+                  json_type(f.payload,'$.advisor_window') AS inherited,
                   json_extract(progress,'$.identity') AS identity,
                   json_extract(progress,'$.previous_default_prompt') AS prompt,
                   json_extract(progress,'$.previous_adapter_mappings') AS mappings
-           FROM advisor_runs WHERE id=?""",
+           FROM advisor_runs r LEFT JOIN advisor_frozen_stories f ON f.run=r.id WHERE r.id=?""",
         (rid,),
     ).fetchone()
     frozen = {**session, "model_selection": row["selection"]}

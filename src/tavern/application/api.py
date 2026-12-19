@@ -139,17 +139,18 @@ def create_app(data_dir=None):
                         pass  # In-use files are retried at the next idle pass.
                 await asyncio.sleep(3600)
 
-        maintenance = asyncio.create_task(maintain())
-        try:
-            await service.local_models.initialize()
-            yield
-        finally:
-            maintenance.cancel()
-            await asyncio.gather(maintenance, return_exceptions=True)
-            await editor.close()
-            await advisor.close()
-            await service.close()
-            await store.chatgpt.close()
+        with store.keep_wal_open():
+            maintenance = asyncio.create_task(maintain())
+            try:
+                await service.local_models.initialize()
+                yield
+            finally:
+                maintenance.cancel()
+                await asyncio.gather(maintenance, return_exceptions=True)
+                await editor.close()
+                await advisor.close()
+                await service.close()
+                await store.chatgpt.close()
 
     app = FastAPI(title="Terrarium Tavern", version=VERSION, lifespan=lifespan)
     app.state.store, app.state.service = store, service

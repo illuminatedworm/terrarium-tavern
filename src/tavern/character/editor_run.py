@@ -16,6 +16,7 @@ from tavern.core.message_adapter import provider_messages
 from tavern.scripting.native_response import completion_message, message_digest
 from tavern.scripting.request_context import ProviderRequestContext, configure_operation
 from tavern.storage.store import dump
+from tavern.storage.stream_text import TextStream
 from tavern.web.client import WebTools
 from tavern.web.cloud import WebSession
 
@@ -27,6 +28,7 @@ class PendingWrite(ValueError):
 class EditorRun:
     def __init__(self, service, rid, workspace, cfg, request, progress):
         self.service, self.store, self.edits, self.rid = service, service.store, service.edits, rid
+        self.reply_text = TextStream(lambda text, _: service.edits.event(rid, "text", {"text": text}))
         self.wid, self.request, self.cfg = workspace["id"], request, cfg
         self.cache_follow = workspace["cache_follow"]
         self.files = [f for f in workspace.get("files", []) if f.get("message_ref")]
@@ -85,6 +87,7 @@ class EditorRun:
         self.cfg.cache_scope, self.cfg.cache_window = self.wid, self.context.epoch
 
     def event(self, kind, payload):
+        self.reply_text.flush()
         self.edits.event(self.rid, kind, payload)
 
     @staticmethod
@@ -332,7 +335,6 @@ class EditorRun:
             self.event("model_call", {"call": self.requests, "model": self.cfg.model})
             stats = self.context.request_stats(self.context.last_usage)
             self.event("context_stats", stats)
-            text = ""
             options = {"parallel_tool_calls": False}
             if self.context.must_rollover:
                 options["tool_choice"] = {"type": "function", "function": {"name": "new_context"}}
@@ -341,18 +343,14 @@ class EditorRun:
                 if stats["image_count"]
                 else messages
             )
-            async for chunk in self.web_session.chat(
+            chunks = self.web_session.chat(
                 provider,
                 provider_messages(provider, outbound, self.cfg),
                 self.context.request_tools() if self.context.must_rollover else self.base_tools,
                 extra_body=options,
                 on_fallback=self.web_fallback,
-            ):
-                if chunk is None:
-                    text = ""
-                elif chunk:
-                    text += chunk
-                    self.event("text", {"text": chunk})
+            )
+            text = await self.reply_text.collect(chunks)
             self.event(
                 "context_stats",
                 {**self.context.request_stats(self.context.usage()), "usage": self.usage(provider)},

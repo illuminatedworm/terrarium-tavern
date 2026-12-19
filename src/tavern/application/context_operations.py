@@ -146,7 +146,7 @@ class ContextOperations:
                     time.time(),
                 ),
             )
-            db.execute("UPDATE sessions SET opening_locked=1 WHERE id=?", (sid,))
+            db.execute("UPDATE sessions SET opening_locked=1 WHERE id=? AND opening_locked=0", (sid,))
         return self._launch(oid)
 
     def _launch(self, oid):

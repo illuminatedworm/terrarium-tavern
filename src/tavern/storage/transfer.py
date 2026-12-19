@@ -23,6 +23,7 @@ from tavern.core.models import PersonaEdit, WorldbookEdit
 from tavern.core.ooc import story_of, with_ooc
 from tavern.core.settings import SettingsDocument, migrate_settings
 from tavern.core.story_segments import MAX_SEGMENTS, validate_segments
+from tavern.media.storage import current_sequence
 from tavern.search.retrieval_config import ModelProfile
 from tavern.storage.legacy_lore import upgrade_card_record, upgrade_snapshot
 from tavern.storage.legacy_story import OLD_SESSION_FIELDS, supported_package_story, upgrade_package_story
@@ -244,6 +245,7 @@ def export_package(store, selection):
                         raise Conflict("请先完成或取消所选对话的当前回合，再导出")
                     session = decoded(table, row)
                     session.pop("empty_window_id")
+                    session["media_sequence"] = current_sequence(db, identity)
                     session["card_data"] = pin(session["card_data"])
                     bundle = {"session": session}
                     from tavern.media.transfer import export_bundle as export_media
@@ -474,6 +476,9 @@ def validate_package(store, package, blobs):
             for table in ("personas", "story_lore_admissions", *JSON_FIELDS)
         }
         schema["sessions"].pop("empty_window_id")
+        # The portable session still owns this field even though its hot counter
+        # is now stored separately. validate_bundle also checks each job against it.
+        schema["sessions"]["media_sequence"] = {"type": "INTEGER", "notnull": 1}
 
     def identity(value):
         if not isinstance(value, str) or not 1 <= len(value) <= 128 or value in identities:
@@ -1006,7 +1011,13 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
                 source = session_record(bundle, package["version"])
                 message_ids = {m["id"]: uid() for m in bundle["messages"]}
                 row = imported_session(source, library, message_ids, imported_at)
+                media_sequence = row.pop("media_sequence", 0)
                 insert(db, "sessions", row)
+                if media_sequence:
+                    db.execute(
+                        "INSERT INTO media_sequences(session,media_sequence) VALUES (?,?)",
+                        (row["id"], media_sequence),
+                    )
                 for message in bundle["messages"]:
                     insert(
                         db,

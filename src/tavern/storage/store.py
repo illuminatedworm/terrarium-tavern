@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Literal
@@ -48,6 +48,14 @@ def uid():
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False)
+
+
+def sql_bytes(column: str) -> str:
+    """Byte length of a trusted SQL column without loading its overflow pages."""
+    if sqlite3.sqlite_version_info >= (3, 43, 0):
+        return f"octet_length({column})"
+    # Older system SQLite builds need a BLOB cast to count bytes, not characters.
+    return f"length(CAST({column} AS BLOB))"
 
 
 def new_snapshot() -> dict:
@@ -101,6 +109,16 @@ class Store(MessageAdapters):
             raise
         finally:
             db.close()
+
+    @contextmanager
+    def keep_wal_open(self) -> Iterator[None]:
+        """Keep SQLite from checkpointing and reopening the WAL after every short operation."""
+        # Opening the handle alone does not attach to the WAL. Finish one read,
+        # then keep no cursor or transaction that could pin an old snapshot.
+        # Requests still use independent connections and normal durable commits.
+        with self.connection() as db:
+            db.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+            yield
 
     def device_id(self):
         """An application-local opaque identity, never a hardware/user identifier."""
@@ -727,7 +745,11 @@ class Store(MessageAdapters):
             view = "turn"
         with self.connection() as db:
             db.execute("BEGIN")
-            row = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+            row = db.execute(
+                "SELECT s.*,coalesce(ms.media_sequence,0) AS media_sequence FROM sessions s "
+                "LEFT JOIN media_sequences ms ON ms.session=s.id WHERE s.id=?",
+                (sid,),
+            ).fetchone()
             if row is None:
                 raise NotFound("会话不存在")
             turns = [
@@ -850,8 +872,10 @@ class Store(MessageAdapters):
             return [
                 dict(x)
                 for x in db.execute(
-                    "SELECT s.*,COALESCE(c.name,json_extract(s.card_data,'$.name')) AS name "
-                    "FROM sessions s LEFT JOIN cards c ON c.id=s.card ORDER BY s.created DESC, s.rowid DESC"
+                    "SELECT s.*,coalesce(ms.media_sequence,0) AS media_sequence,"
+                    "COALESCE(c.name,json_extract(s.card_data,'$.name')) AS name "
+                    "FROM sessions s LEFT JOIN cards c ON c.id=s.card "
+                    "LEFT JOIN media_sequences ms ON ms.session=s.id ORDER BY s.created DESC, s.rowid DESC"
                 )
             ]
 
@@ -951,7 +975,7 @@ class Store(MessageAdapters):
             if session["revision"] != expected_revision:
                 raise Conflict("会话已改变，请刷新后重试")
             if db.execute(
-                "SELECT 1 FROM turns WHERE session=? AND status IN ('running','queued','awaiting_review')",
+                "SELECT 1 FROM turns WHERE session=? AND status IN ('queued','running','awaiting_review')",
                 (sid,),
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
@@ -1010,7 +1034,7 @@ class Store(MessageAdapters):
             if row["revision"] != expected:
                 raise Conflict("会话已改变，请刷新后重试")
             if db.execute(
-                "SELECT 1 FROM turns WHERE session=? AND status IN ('running','queued','awaiting_review')",
+                "SELECT 1 FROM turns WHERE session=? AND status IN ('queued','running','awaiting_review')",
                 (sid,),
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
@@ -1060,7 +1084,7 @@ class Store(MessageAdapters):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             active = db.execute(
-                "SELECT 1 FROM turns WHERE session=? AND status IN ('running','queued','awaiting_review')",
+                "SELECT 1 FROM turns WHERE session=? AND status IN ('queued','running','awaiting_review')",
                 (sid,),
             ).fetchone()
             if active:
@@ -1179,7 +1203,9 @@ class Store(MessageAdapters):
                 and history[-1]["id"] in reply_ids(history),
             )
         )
-        db.execute("UPDATE sessions SET cache_breakpoint_follow=? WHERE id=?", (dump(follow), sid))
+        encoded = dump(follow)
+        if encoded != row["cache_breakpoint_follow"]:
+            db.execute("UPDATE sessions SET cache_breakpoint_follow=? WHERE id=?", (encoded, sid))
 
     def save_opening(self, session, greeting):
         """Publish text and its initialized state together, after the async sandbox finishes."""
@@ -1284,7 +1310,7 @@ class Store(MessageAdapters):
                     raise Conflict("续接请求的输入或授权已改变，请重新开始本轮")
             tid = uid()
             prior_attempt = db.execute(
-                "SELECT request,status FROM turns WHERE session=? ORDER BY created DESC,rowid DESC LIMIT 1",
+                "SELECT status FROM turns WHERE session=? ORDER BY created DESC,rowid DESC LIMIT 1",
                 (sid,),
             ).fetchone()
             restarts_attempt = bool(
@@ -1302,7 +1328,7 @@ class Store(MessageAdapters):
             )
             if model_task:
                 # The task owns the opening before any async preparation, even if it later fails.
-                db.execute("UPDATE sessions SET opening_locked=1 WHERE id=?", (sid,))
+                db.execute("UPDATE sessions SET opening_locked=1 WHERE id=? AND opening_locked=0", (sid,))
             if request.resume_turn_id:
                 row = db.execute(
                     "SELECT payload FROM story_progress WHERE turn=?", (request.resume_turn_id,)
@@ -1423,36 +1449,30 @@ class Store(MessageAdapters):
         return self.turn(tid, reader=reader)
 
     def save_story_progress(self, tid, progress):
+        # Encoding a long script mirror and trace needs no database state. Only
+        # publishing them and claiming their mail require the same writer lock.
+        payload = dump(progress)
+        deliveries = [
+            item["message"]["_novel_mail"]
+            for item in progress["new_trace"]
+            if "_novel_mail" in item["message"]
+        ]
         destroyed = set()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "INSERT OR REPLACE INTO story_progress(turn,payload) VALUES (?,?)", (tid, dump(progress))
-            )
-            deliveries = [
-                item["message"]["_novel_mail"]
-                for item in progress["new_trace"]
-                if "_novel_mail" in item["message"]
-            ]
-            claimed = False
-            for seq in deliveries:
-                packet = db.execute(
-                    "UPDATE novel_mail SET delivered=? WHERE seq=? AND delivered IS NULL AND revoked=0 "
-                    "AND job IN (SELECT id FROM novel_jobs WHERE session=(SELECT session FROM turns WHERE id=?)) "
-                    "RETURNING job,kind",
-                    (tid, seq, tid),
-                ).fetchone()
-                if packet is None:
-                    continue
-                claimed = True
-                if (
-                    packet["kind"] == "report"
-                    and db.execute(
-                        "SELECT json_extract(config,'$.auto_destroy') FROM novel_jobs WHERE id=?",
-                        (packet["job"],),
-                    ).fetchone()[0]
-                ):
-                    destroyed.add(packet["job"])
+            db.execute("INSERT OR REPLACE INTO story_progress(turn,payload) VALUES (?,?)", (tid, payload))
+            if not deliveries:
+                return destroyed
+            # The trace retains previous deliveries. Probe those sequence numbers
+            # together, checking ownership only for mail that is still unclaimed.
+            claimed = db.execute(
+                """UPDATE novel_mail SET delivered=?
+                   WHERE seq IN (SELECT value FROM json_each(?)) AND delivered IS NULL AND revoked=0
+                   AND EXISTS (SELECT 1 FROM novel_jobs j JOIN turns t ON t.session=j.session
+                               WHERE j.id=novel_mail.job AND t.id=?)
+                   RETURNING job,kind""",
+                (tid, dump(deliveries), tid),
+            ).fetchall()
             if claimed:
                 from tavern.novel.storage import event as novel_event
 
@@ -1460,6 +1480,16 @@ class Store(MessageAdapters):
                 novel_event(db, sid, "delivered")
                 # Only newly claimed reports may trigger destruction. Older
                 # receipts remain in new_trace and must not retrigger on saves.
+                reports = [packet["job"] for packet in claimed if packet["kind"] == "report"]
+                if reports:
+                    destroyed = {
+                        row[0]
+                        for row in db.execute(
+                            "SELECT id FROM novel_jobs WHERE id IN (SELECT value FROM json_each(?)) "
+                            "AND json_extract(config,'$.auto_destroy')",
+                            (dump(reports),),
+                        )
+                    }
                 for job_id in destroyed:
                     db.execute("UPDATE novel_jobs SET status='destroyed' WHERE id=?", (job_id,))
                     db.execute("UPDATE novel_mail SET revoked=1 WHERE job=? AND delivered IS NULL", (job_id,))
