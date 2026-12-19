@@ -94,6 +94,8 @@ Content-Type: application/json
 
 **`shared.unicode_story_enabled`** 是「杂项」页的局部 Unicode 码点传输总开关，接受严格布尔值，默认 `false`。`PUT /api/sessions/{sid}/story/tools` 接收可选布尔 `unicode_story`，省略时保留当前对话值，与工具设置共用 `expected_revision` 及会话互斥检查。新回合在两个值均为 `true` 时采用局部码点格式，失败续接沿用原回合的格式。 [设置指南](../guides/settings.md#unicode-码点传输)
 
+**`shared.openai_text_tools`** 位于 `shared.misc` 页面，接受严格布尔值，默认 `false`。目前只有启用剧情规划的官方故事可使用[原生文本工具](model-api.md#原生文本工具)。生效时 `GET /api/sessions/{sid}/story/tools` 的 `write_plot` 项返回 `type: "custom"` 和 `format: {"type":"text"}`，省去函数的 `parameters`。上下文预览的 `tools` 按实际顺序列出该声明。工具记录和存档仍使用通用的 `content` 参数。
+
 **`shared.kemini`** 位于 `shared.misc` 页面，提供 `enabled` 和 `normal_disclaimer_enabled` 两个开关（默认都关闭）与十项可编辑文本。保存、修订检查和撤回沿用共享设置。
 
 - `enabled` 只允许创建并继续 Kemini 实验对话，本身不改变任何对话。为 `false` 时，`POST /api/sessions` 拒绝 `kemini: true`，已有 Kemini 实验对话的生成回合也被拒绝。
@@ -308,7 +310,7 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 | 格式 | 当前版本 |
 |---|---|
 | 数据库 schema | **45** |
-| 设置文档 | **29** |
+| 设置文档 | **30** |
 | 剧情快照 `story.version` | **4**（handoff 由模型维护，不含章节手工标记） |
 | 个人数据包 | **28** |
 | 剧情回合续接进度 | **14** |
@@ -398,6 +400,7 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 | 26 → 27 | 支持保存 Chat Completions 生图配置，升级保留原媒体协议。 |
 | 27 → 28 | 参谋 agent 改用已提交的剧情窗口，移除近期剧情轮数，按渠道记录模型来源。 |
 | 28 → 29 | 游玩设置新增布尔字段 `story.retrieval.facet_rerank`，缺省为 `true`。升级时游玩修订号加一，保留已保存的通道、重排开关及阈值。仅开启本地重排后才执行[分项重排](../guides/retrieval.md#分项重排与明确查档)。 |
+| 29 → 30 | 新增 `shared.openai_text_tools`，缺省为 `false`。升级时通用设置修订号加一，保留已有连接、剧情规划和工具记录。 |
 
 ### 其他配置迁移
 

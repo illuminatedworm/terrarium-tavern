@@ -54,6 +54,7 @@ def runtime_config(store, session, options, *, document=None):
             raise ValueError("请先选择此渠道的参谋 agent 独立模型，或跟随剧情模型")
         cfg.advisor = profile
         cfg = cfg.for_role("advisor")
+        cfg._story_plot_enabled = bool(session.get("plot_enabled"))
         cfg._image_loader = lambda messages: materialize(messages, store, session["id"])
     else:
         cfg = store.session_settings(session, document=document)
@@ -287,7 +288,9 @@ def consultation_instruction(prompt, definitions, changes, api):
         # Responses adds new names. Give shared functions their consultation
         # semantics without changing the already-declared native schema.
         if api == "responses":
-            original = {d["function"]["name"]: d["function"] for d in changes["base"]}
+            original = {
+                d["function"]["name"]: d["function"] for d in changes["base"] if d["type"] == "function"
+            }
             for f in functions:
                 if f["name"] in original and f != original[f["name"]]:
                     rules += f"\n{f['name']}：{f['description']}"

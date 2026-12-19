@@ -38,7 +38,7 @@ Chat Completions 的非流式响应同样必须提供有效的 `finish_reason`�
 - 所有推理请求采用 `store:false`、`stream:true`。完整结果接口在内部消费 SSE，仅在收到 `response.completed` 后返回成功；中断、失败、额度错误和不完整响应均不提交本轮剧情。
 - 按 `output_index` 汇集 `response.output_item.done` 的完整输出，与最终响应合并去重；完成事件中的空 `output` 不清除已接收的正文、工具调用和加密推理。仅收到未完成项时拒绝提交。
 - system 消息原位转为 developer，保留完整原文和顺序；输入包含全部需要的历史，不发送 `previous_response_id`。
-- 函数工具放入 `tavern` namespace，工具调用及结果保留命名空间；仅接收本轮允许的工具。指定单个工具时只暴露它，并使用 `tool_choice=required`。
+- 函数和[原生文本工具](#原生文本工具)放入 `tavern` 命名空间。函数调用及结果保留命名空间，原生文本调用的结果只按 `call_id` 配对。仅接收本轮允许的工具。指定单个工具时只暴露它，并使用 `tool_choice=required`。
 - SIWC 按允许字段构建请求体，不发送普通采样、最大输出 token、显式缓存及其他通道自定义参数。缓存由服务端管理，仅使用稳定的 `prompt_cache_key`；不发送 `session-id`、`thread-id` 或 `x-codex-turn-state`。
 - 官方渠道的剧情云端 compact（触发条件与重建规则见 [剧情架构](../design/story.md#官方云端-compact)）：独立整理请求发送 `context_management` 与 `compact_threshold`，正文与工具续答不携带自动压缩配置；支持完整加密项续接，不使用独立的 `/responses/compact`。切回本地且需要换窗时，使用专用的 `prepare_handoff` 结构化调用，验证后再更新本地状态，不执行剧情工具。
 - 原生回复按账号、授权代次和模型隔离。正常刷新保留代次，退出或重新授权会使旧代次失效。接收首个事件和确认完成时会核对账号，流中发现本地凭据文件被替换时也会重新核对。运行中的请求不会改用新登录。
@@ -51,7 +51,7 @@ Chat Completions 的非流式响应同样必须提供有效的 `finish_reason`�
 
 `auth_mode=openai_api_key` 与 SIWC 同属 OpenAI 官方渠道。已有 `api_key` 连接仍属普通渠道。官方 API 可自定义主机（默认 `https://api.openai.com`），固定使用 Responses 和 `/v1`。保存或导入与固定协议冲突的连接会报错。当前格式见[设置 API](settings-api.md#当前格式与旧剧情)。
 
-- 使用填写的 API Key，不回退到 `TAVERN_API_KEY`。共享官方流式完成校验、完整原生回放和授权校验；API 使用标准扁平函数列表，SIWC 保留 `tavern` 命名空间；发送 `store:false`，不依赖服务端保存的 response ID，不发送兼容路线的会话路由头。
+- 使用填写的 API Key，不回退到 `TAVERN_API_KEY`。共享官方流式完成校验、完整原生回放和授权校验。API 使用扁平工具列表，SIWC 保留 `tavern` 命名空间。发送 `store:false`，不依赖服务端保存的 response ID，不发送兼容路线的会话路由头。
 - 保留实际 `max_output_tokens`、可选采样及思考参数，始终请求加密推理项。模型目录显式刷新 `/v1/models`，解析 `data[].id`；目录没有声明的能力不推断为已支持。
 - 默认使用隐式缓存，不指定时效。匹配新协议的 Responses 模型可选 `30m` 或 `12h` 最低保留时长。切模型后保留已保存值，不支持时会在请求前提示重选。设置页和缓存侧栏读写同一角色、同一渠道的 `cache.retention`。计费以所选服务为准。
 - 附加缓存 JSON 仅在本地控制模式生效：支持 `prompt_cache_key` 和 `prompt_cache_options.mode`（`implicit` / `explicit`）；请求时效只由 `cache.retention` 控制，JSON 中重复的 `ttl` / `prompt_cache_retention` 明确报错并保留原值供修正。自定义断点固定使用 `prompt_cache_breakpoint`，值为 `mode:explicit`；时效统一由选择器控制，不支持在断点 JSON 中另设 TTL，以免恢复旧断点时重新带回旧时效。生成请求不接受 `prewarm` 或缓存诊断参数。云端默认不读取此前保存的附加 JSON（包括缓存 key）。
@@ -131,6 +131,14 @@ Google GenAI 原生模式不显示自定义断点字段、JSON 值与附加缓�
 - 普通渠道的 Chat Completions、Responses 和 Anthropic Messages 保持原有声明。使用中转时需确认所选协议的支持范围。服务端拒绝参数会报告错误，不会自动降低约束重发。
 
 Chat Completions 回放纯文字回复时省略空的 `tool_calls` 数组，避免接入要求该字段至少有一项时拒绝收尾请求。实际调用与配对结果完整保留。Anthropic Messages 的正文回执、完成标记和纠正提示遵循[剧情消息适配默认值](../guides/message-adapter.md#角色和标签)。
+
+### 原生文本工具
+
+[实验开关](../guides/settings.md#openai-原生文本工具)默认关闭。开启后，剧情规划启用且使用 SIWC 或官方 API Key 直连 `https://api.openai.com/v1` 时，按[模型清单](../../src/tavern/chatgpt/models.py)匹配准确名称及日期快照。普通 API 即使指向同一主机也沿用原声明。未匹配的接入使用函数，已发送的请求若遭拒绝，不自动更换格式重发。
+
+- **声明与接收。** 仅 `write_plot` 改用 [Responses Custom Tool](https://developers.openai.com/api/docs/guides/function-calling#custom-tools)，声明 `type: "custom"` 和 `format: {"type":"text"}`，省去 `parameters` 和 `strict`。SIWC 遵循[订阅工具限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。运行时按本次允许的名称、调用类型和命名空间复核，强制换窗、禁用工具和参谋 agent 的只读权限仍有效。
+- **流式输入。** 按 `output_index` 和输出项身份归集 [`response.custom_tool_call_input` 事件](https://developers.openai.com/api/reference/resources/responses/streaming-events)。参数分片不进入正文预览。收齐并核对整个响应后，把 `input` 原样作为 `content` 字符串交给原有规划校验。即使文字看起来像 JSON 也不再次解码。
+- **续答与恢复。** 同一兼容来源按原顺序回放加密推理和 `custom_tool_call`，用对应 `call_id` 发送 `custom_tool_call_output`。结果类型跟随该批实际调用，普通函数仍配对 `function_call_output`。云端压缩不能跨过未配对调用。模型、凭据或实际工具格式变化时，按通用记录回放完整函数参数和配对结果，重新核对压缩检查点。已执行的规划不会因回放再次写入。
 
 ## 原生回复与用量
 

@@ -4,7 +4,7 @@ import copy
 
 from tavern.core.cache_policy import fingerprint
 from tavern.core.context_usage import apply_usage, context_overflow, exceeds
-from tavern.scripting.native_response import attachment
+from tavern.scripting.native_response import RESPONSE_CALLS, attachment
 from tavern.scripting.request_context import response_origin
 
 REPLAY_VERSION = 3
@@ -64,9 +64,7 @@ def valid(checkpoint, body, settings, signature):
 def checkpoint_items(output):
     # A compaction after an unanswered call may hide the call required by its
     # upcoming result. Use the latest boundary before that batch instead.
-    first_call = next(
-        (i for i, item in enumerate(output) if item.get("type") == "function_call"), len(output)
-    )
+    first_call = next((i for i, item in enumerate(output) if item.get("type") in RESPONSE_CALLS), len(output))
     candidates = [
         i
         for i, item in enumerate(output)

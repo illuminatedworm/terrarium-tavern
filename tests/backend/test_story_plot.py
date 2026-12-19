@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -140,6 +141,85 @@ async def test_failed_empty_and_oversized_plot_leave_current_draft_intact(story)
         ]
         assert errors == ["CONTENT_LIMIT", "CONTENT_LIMIT"]
         assert current["snapshot"]["story"]["plot"] == session["snapshot"]["story"]["plot"]
+    finally:
+        await service.close()
+
+
+async def test_subscription_text_plot_survives_wrong_call_type_and_resume(tmp_path):
+    from tests.backend.chatgpt_fixtures import completed, sse
+    from tests.backend.test_chatgpt_integration import connected_store
+
+    store, _, _ = connected_store(tmp_path)
+    doc = store.settings_document()
+    doc.story.official_model.model = "gpt-6.3-astra"
+    doc.shared.openai_text_tools = True
+    store.save_settings(doc)
+    card = store.import_card(b'{"name":"fixture","first_mes":"Opening"}')
+    session = enable(store, store.new_session(SessionCreate(card_id=card["id"])))
+    service = runtime(store)
+    outline = '  {"content":"这也是大纲原文"}\r\n# 锚点\n路径 C:\\port\\map 🌙\n'
+    call = {
+        "type": "custom_tool_call",
+        "namespace": "tavern",
+        "name": "write_plot",
+        "id": "ctc_plot",
+        "call_id": "call-0",
+        "status": "completed",
+        "input": outline,
+    }
+    key = {"output_index": 0, "item_id": call["id"]}
+    # Only the parameter stream contains the full text. The terminal
+    # projection must not erase it or publish it as assistant prose.
+    sparse = {**call, "input": ""}
+    events = [
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {**sparse, "status": "in_progress"},
+        },
+        {"type": "response.custom_tool_call_input.delta", **key, "delta": outline[:12]},
+        {"type": "response.custom_tool_call_input.delta", **key, "delta": outline[12:]},
+        {"type": "response.custom_tool_call_input.done", **key, "input": outline},
+        {"type": "response.output_item.done", "output_index": 0, "item": sparse},
+        {"type": "response.completed", "response": {**completed(""), "output": [sparse]}},
+    ]
+    wire = []
+    responses = iter(
+        [
+            sse(events=events),
+            sse(completed("", [("write_plot", {"content": "不允许的函数形式"})])),
+            sse(completed("", [("begin_story", {})])),
+            sse(completed("她进了书房。")),
+            sse(completed("完成")),
+        ]
+    )
+
+    def route(request):
+        wire.append(json.loads(request.content))
+        return next(responses)
+
+    store.chatgpt.http_transport = httpx.MockTransport(route)
+    try:
+        failed, unchanged = await turn(service, session, None)
+        assert failed["status"] == "error" and "invalid_tool_call" in failed["error"]
+        assert unchanged["snapshot"]["story"]["plot"]["text"] == ""
+        saved, current = await turn(
+            service, unchanged, None, resume_turn_id=failed["id"], operation_id="resume"
+        )
+        assert saved["status"] == "committed", saved["error"]
+        assert current["snapshot"]["story"]["plot"] == {"text": outline, "revision": 1}
+        assert current["messages"][-1]["raw"] == "她进了书房。"
+        declaration = next(t for t in wire[0]["tools"][0]["tools"] if t["name"] == "write_plot")
+        assert declaration["type"] == "custom" and declaration["format"] == {"type": "text"}
+        for request in wire[1:]:
+            items = request["input"]
+            assert items.count(call) == 1
+            receipt = items[items.index(call) + 1]
+            assert receipt["type"] == "custom_tool_call_output" and receipt["call_id"] == "call-0"
+            assert "namespace" not in receipt and json.loads(receipt["output"])["data"]["saved_to_draft"]
+            assert all(outline not in m.get("content", "") for m in items)
+        # begin_story reused the same call ID in a later batch.
+        assert wire[-2]["input"][-1]["type"] == "function_call_output"
     finally:
         await service.close()
 

@@ -2296,6 +2296,7 @@ useTimedError(error);
             :update-variables="updateVariables"
             :allow-content-edit="allowEdit"
             :unicode-story-enabled="settings?.shared.unicode_story_enabled ?? false"
+            :settings-revisions="settings?.revisions"
             @navigate="followToolSource"
             @settings="
               settingsInitialPage = 'shared.misc';

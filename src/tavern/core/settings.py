@@ -168,6 +168,7 @@ class CardAuthorSettings(CardAuthorOptions):
 class SharedSettings(StrictSettings):
     kemini: KeminiConfig = Field(default_factory=KeminiConfig)
     unicode_story_enabled: bool = Field(default=False, strict=True)
+    openai_text_tools: bool = Field(default=False, strict=True)
     send_shortcut: Literal["enter", "ctrl_enter", "shift_enter", "button_only"] = "ctrl_enter"
     debug_failed_requests: bool = Field(default=False, strict=True)
     debug_story_prefix: bool = Field(default=False, strict=True)
@@ -193,7 +194,7 @@ class SharedSettings(StrictSettings):
 
 
 class SettingsDocument(StrictSettings):
-    version: Literal[29] = 29
+    version: Literal[30] = 30
     story: StorySettings = Field(default_factory=StorySettings)
     shared: SharedSettings = Field(default_factory=SharedSettings)
     revisions: dict[str, int] = Field(default_factory=lambda: {"story": 0, "shared": 0})
@@ -576,6 +577,10 @@ def migrate_settings(raw: dict) -> SettingsDocument:
             # Fill only a missing switch. Restoring a saved false must never enable it.
             raw["version"] = 29
             changed_scopes.add("story")
+        if raw["version"] == 29:
+            # Existing connections keep their function declarations until explicitly enabled.
+            raw["version"] = 30
+            changed_scopes.add("shared")
         doc = SettingsDocument.model_validate(raw)
         # Story and Advisor update the bundled default in slot 1.
         for scope, option, legacy_hashes, default in (

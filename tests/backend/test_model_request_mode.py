@@ -15,7 +15,7 @@ from tavern.chatgpt.errors import response_error as chatgpt_response_error
 from tavern.chatgpt.oauth import metadata
 from tavern.core.kemini import TOOL_NAME, KeminiConfig
 from tavern.core.provider import make_provider
-from tavern.core.settings import SettingsDocument
+from tavern.core.settings import SettingsDocument, migrate_settings
 from tavern.scripting.kemini import split_auxiliary
 from tavern.scripting.model_stream import StreamState
 from tavern.storage.legacy_story import OLD_STORY_KEY
@@ -206,6 +206,7 @@ async def test_prefix_debug_setting_defaults_projection_and_page_undo(tmp_path):
         editor = (await client.post("/api/settings/edit-sessions", json={})).json()
         before = editor["settings"]
         assert before["shared"]["debug_story_prefix"] is False
+        assert before["shared"]["openai_text_tools"] is False
         assert not before["shared"]["kemini"]["enabled"]
         assert not before["shared"]["kemini"]["normal_disclaimer_enabled"]
         assert "debug_story_prefix" in next(p for p in before["pages"] if p["id"] == "shared.misc")["paths"]
@@ -216,6 +217,7 @@ async def test_prefix_debug_setting_defaults_projection_and_page_undo(tmp_path):
                 "edit_session": editor["id"],
                 "changes": {
                     "debug_story_prefix": True,
+                    "openai_text_tools": True,
                     "kemini.normal_disclaimer_enabled": True,
                     "kemini.filler_text": "完整填充末尾",
                 },
@@ -224,6 +226,11 @@ async def test_prefix_debug_setting_defaults_projection_and_page_undo(tmp_path):
         assert changed.status_code == 200, changed.text
         runtime = app.state.store.settings().for_role("story")
         assert runtime.debug_story_prefix
+        assert runtime.openai_text_tools
+        # An opt-in in shared settings must not change a standard API connection.
+        assert all(
+            t["type"] == "function" for t in tool_definitions({"plot_enabled": True}, settings=runtime)
+        )
         assert runtime.kemini.normal_disclaimer_enabled and not runtime.kemini.enabled
         assert runtime.kemini.filler_text.endswith("末尾")
         invalid = await client.patch(
@@ -239,11 +246,17 @@ async def test_prefix_debug_setting_defaults_projection_and_page_undo(tmp_path):
             json={"page": "shared.misc", "expected_revision": changed.json()["revisions"]["shared"]},
         )
         assert undone.status_code == 200 and not undone.json()["shared"]["debug_story_prefix"]
+        assert not undone.json()["shared"]["openai_text_tools"]
         assert not undone.json()["shared"]["kemini"]["normal_disclaimer_enabled"]
         assert runtime.debug_story_prefix
     legacy = SettingsDocument().model_dump()
     del legacy["shared"]["debug_story_prefix"]
     assert SettingsDocument.model_validate(legacy).shared.debug_story_prefix is False
+    legacy["version"] = 29
+    del legacy["shared"]["openai_text_tools"]
+    migrated = migrate_settings(legacy)
+    assert not migrated.shared.openai_text_tools
+    assert migrated.revisions == {"story": 0, "shared": 1}
 
 
 def events(api):

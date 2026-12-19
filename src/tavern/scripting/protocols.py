@@ -75,9 +75,17 @@ def openai_messages(messages, marker=None):
 
 def response_input(messages, marker=None):
     result = []
+    # Only a replayed native call determines the result's wire type. A
+    # portable exchange (e.g. after changing models) is a function pair.
+    custom_calls = set()
     for message in messages:
         native = native_items(message, "responses")
         if native is not None:
+            for item in native:
+                if item.get("type") == "custom_tool_call":
+                    custom_calls.add(item["call_id"])
+                elif item.get("type") in ("function_call", "custom_tool_call_output"):
+                    custom_calls.discard(item["call_id"])
             if marker and message.get("_cache_breakpoint"):
                 for item in reversed(native):
                     if item.get("type") == "message" and item.get("content"):
@@ -90,13 +98,15 @@ def response_input(messages, marker=None):
                 copy.deepcopy(item) for item in message["reasoning"] if item.get("type") == "reasoning"
             )
         if message["role"] == "tool":
+            call_id = message["tool_call_id"]
             result.append(
                 {
-                    "type": "function_call_output",
-                    "call_id": message["tool_call_id"],
+                    "type": "custom_tool_call_output" if call_id in custom_calls else "function_call_output",
+                    "call_id": call_id,
                     "output": message.get("content") or "",
                 }
             )
+            custom_calls.discard(call_id)
             continue
         if message.get("content"):
             content = response_content(message["content"], message["role"])
@@ -117,6 +127,7 @@ def response_input(messages, marker=None):
                 )
         for call in message.get("tool_calls", []):
             function = call["function"]
+            custom_calls.discard(call["id"])
             result.append(
                 {
                     "type": "function_call",
@@ -135,8 +146,13 @@ def definitions(tools):
     ]
 
 
+def tool_spec(tool: dict) -> dict:
+    """Function declarations use a wrapper. Native Responses tools are already flat."""
+    return tool.get("function", tool)
+
+
 def response_tools(tools):
-    return [{"type": "function", **tool.get("function", tool)} for tool in definitions(tools)]
+    return [{"type": "function", **tool_spec(tool)} for tool in definitions(tools)]
 
 
 def advisor_base_tools(messages, tools):

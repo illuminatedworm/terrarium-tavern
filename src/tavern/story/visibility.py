@@ -17,7 +17,7 @@ from tavern.conversation.context import lore_text
 from tavern.core.cache_policy import fingerprint
 from tavern.core.message_adapter import unwrapped
 from tavern.core.model_view import state_for_model
-from tavern.scripting.native_response import native_items
+from tavern.scripting.native_response import RESPONSE_CALLS, native_items, response_arguments
 from tavern.story.content import CHARACTER_FIELDS, card_data, editable_entry, entry_rows, lore_references
 from tavern.story.lore import runtime_lore_entry
 from tavern.story.protocol import encoded, succeeded
@@ -74,17 +74,17 @@ def context_messages(compiled):
         )
         for item in items[start:]:
             kind = item.get("type")
-            if kind == "function_call":
+            if kind in RESPONSE_CALLS:
                 yield {
                     "role": "assistant",
                     "tool_calls": [
                         {
                             "id": item["call_id"],
-                            "function": {"name": item["name"], "arguments": item["arguments"]},
+                            "function": {"name": item["name"], "arguments": response_arguments(item)},
                         }
                     ],
                 }
-            elif kind == "function_call_output":
+            elif kind in ("function_call_output", "custom_tool_call_output"):
                 yield {"role": "tool", "tool_call_id": item["call_id"], "content": item["output"]}
             elif kind == "message" or "role" in item:
                 parts = item.get("content", "")

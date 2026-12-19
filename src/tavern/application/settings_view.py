@@ -96,6 +96,7 @@ def page_catalog():
                 "debug_story_prefix",
                 "kemini",
                 "unicode_story_enabled",
+                "openai_text_tools",
             ],
         ),
     ]:

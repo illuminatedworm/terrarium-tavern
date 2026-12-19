@@ -8,11 +8,51 @@ class ResponsesOutput:
         self.items = {}
         self.completed = set()
         self.covered = set()
+        self.custom_deltas: dict[int, list[str]] = {}
+
+    def _custom_input(self, event: dict, *, done: bool) -> None:
+        index = event.get("output_index")
+        item = self.items.get(index) if type(index) is int else None
+        value = event.get("input" if done else "delta")
+        if (
+            not item
+            or item.get("type") != "custom_tool_call"
+            or not isinstance(item.get("id"), str)
+            or not item["id"]
+            or item["id"] != event.get("item_id")
+            or not isinstance(value, str)
+        ):
+            raise ValueError("Responses 原生文本工具分片与输出项不匹配，本轮未提交")
+        if index in self.completed:
+            if done and value == item.get("input"):
+                return
+            raise ValueError("Responses 已完成的原生文本工具输入被改写，本轮未提交")
+        if not done:
+            self.custom_deltas.setdefault(index, []).append(value)
+            return
+        # A long outline may arrive one character at a time. Assemble at most
+        # once. Input completion alone never completes the output item or turn.
+        fragments = self.custom_deltas.pop(index, [])
+        item["input"] = value or item.get("input") or "".join(fragments)
+
+    @staticmethod
+    def _merge_custom(previous: dict, item: dict) -> None:
+        if "custom_tool_call" not in (previous.get("type"), item.get("type")):
+            return
+        # Never graft accumulated text onto a different call at the same index.
+        for field in ("type", "call_id", "name", "namespace"):
+            if field in previous and field in item and previous[field] != item[field]:
+                raise ValueError("Responses 原生文本工具调用身份冲突，本轮未提交")
+        if previous.get("input") and item.get("input", "") == "":
+            item["input"] = previous["input"]
 
     def accept(self, event):
         kind = event.get("type")
         if kind in ("response.completed", "response.incomplete"):
             self._snapshot(event["response"])
+            return
+        if kind in ("response.custom_tool_call_input.delta", "response.custom_tool_call_input.done"):
+            self._custom_input(event, done=kind.endswith(".done"))
             return
         if kind not in ("response.output_item.added", "response.output_item.done"):
             return
@@ -27,6 +67,8 @@ class ResponsesOutput:
                 raise ValueError("Responses 已完成输出项被改写，本轮未提交")
             return
         self.items[index] = copy.deepcopy(item)
+        if previous:
+            self._merge_custom(previous, self.items[index])
         self.covered.discard(index)
         if kind == "response.output_item.done":
             self.completed.add(index)
@@ -45,6 +87,7 @@ class ResponsesOutput:
                 index = max(self.items, default=-1) + 1
             previous = self.items.get(index, {})
             merged = {**previous, **copy.deepcopy(item)}
+            self._merge_custom(previous, merged)
             # Some summary projections retain item metadata but omit its content.
             for field in ("content", "encrypted_content", "arguments"):
                 if previous.get(field) and not item.get(field):
@@ -58,6 +101,8 @@ class ResponsesOutput:
     def finish(self, response):
         if set(self.items) - self.completed - self.covered:
             raise ValueError("Responses 有输出项未完整接收，本轮未提交")
+        if any(not self.items[index].get("input") for index in self.custom_deltas):
+            raise ValueError("Responses 原生文本工具参数未完整接收，本轮未提交")
         result = copy.deepcopy(response)
         result["output"] = [copy.deepcopy(self.items[index]) for index in sorted(self.items)]
         return result

@@ -232,6 +232,7 @@ export interface StoryRequestContextInput {
 export type StoryContextPreview = JsonObject &
   StoryContextStats & {
     trace: JsonObject[];
+    tools?: JsonObject[];
     usage: JsonObject | null;
     local_estimate?: import('./localEstimate').LocalEstimate;
     compaction_opaque?: boolean;

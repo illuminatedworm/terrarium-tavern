@@ -51,7 +51,7 @@
 
 ## 参数与数据边界
 
-**剧情规划**：`plot` 独立于 note，用 `write_plot({"content":"完整阶段大纲"})` 写入。唯一开关是会话的 `plot_enabled`，默认关闭，工具页不能单独禁用它。正文为 1–64000 字符且非空白，另受 `plot_tokens` 限制（默认 8192 tokens）。当前完整版本通过 `<tavern_plot>` 提供，无需预读或来源引用；成功只返回 `saved_to_draft:true`。开启且大纲为空时，运行时拒绝收尾，要求先成功建纲；之后不要求每轮写入。
+**剧情规划** `plot` 独立于 note。默认通过 `write_plot({"content":"完整阶段大纲"})` 写入。使用[原生文本工具](model-api.md#原生文本工具)时，模型直接传入大纲原文，程序将其映射到同一个 `content` 字段。会话的 `plot_enabled` 单独决定是否提供工具，默认关闭。两种输入格式都要求 1–64000 个 Unicode 码点（含端点），不能纯空白，另受 `plot_tokens` 限制（默认 8192 tokens）。当前完整版本通过 `<tavern_plot>` 提供，无需预读或来源引用。成功只返回 `saved_to_draft:true`。开启且大纲为空时，运行时拒绝收尾，要求先成功建纲。之后不要求每轮写入。
 
 玩家接口 `PUT /api/sessions/{sid}/story/plot` 接收 `expected_revision` 和可选的 `enabled`／`content`（至少一项），空字符串清空大纲。空白故事只能改开关，改大纲须已有剧情节点。关闭时保留内容、暂停使用；修改与运行、待审核和上下文整理互斥。手动编辑后的大纲仍可由模型调整。
 

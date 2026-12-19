@@ -60,6 +60,9 @@ class Settings(BaseModel):
     _image_loader: Any = PrivateAttr(default=None)
     _context_meter: Any = PrivateAttr(default=None)
     _context_generation: str = PrivateAttr(default="")
+    # Session-scoped projections can rule out the sole text tool even when
+    # the global experiment is enabled. Standalone providers have no session.
+    _story_plot_enabled: bool | None = PrivateAttr(default=None)
     _data_root: Any = PrivateAttr(default=None)
     _adapter_lane: str = PrivateAttr(default="story")
     _chatgpt: Any = PrivateAttr(default=None)
@@ -84,6 +87,7 @@ class Settings(BaseModel):
     send_shortcut: Literal["enter", "ctrl_enter", "shift_enter", "button_only"] = "ctrl_enter"
     debug_failed_requests: bool = Field(default=False, strict=True)
     debug_story_prefix: bool = Field(default=False, strict=True)
+    openai_text_tools: bool = Field(default=False, strict=True)
     kemini: KeminiConfig = Field(default_factory=KeminiConfig)
     model_request_mode: Literal["auto", "stream", "non_stream"] = "auto"
 

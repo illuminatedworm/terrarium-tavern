@@ -8,6 +8,7 @@ from itertools import groupby
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from tavern.chatgpt.models import text_tools_enabled
 from tavern.core.cache_policy import fingerprint
 from tavern.core.history_refs import message_ref
 from tavern.core.message_adapter import WIRE_FIELDS
@@ -17,6 +18,7 @@ from tavern.media.routing import StoryMediaSettings, story_key
 from tavern.media.tools import IMAGE_REFS
 from tavern.novel.storage import research_sources
 from tavern.scripting.native_response import portable
+from tavern.scripting.protocols import tool_spec
 from tavern.scripting.request_context import response_origin
 from tavern.story.context import branch_trace, compile_window
 from tavern.story.lore import LoreReplay, recalled_bodies
@@ -242,12 +244,16 @@ def freeze_window(
 def tool_changes(window: dict, definitions: list[dict], cfg: Settings) -> dict | None:
     if not window["inline_tools"]:
         return None
-    main = {d["function"]["name"]: d["function"] for d in window["story_tools"]}
+    # A frozen prefix can outlive a model or protocol change. Never send a
+    # custom declaration to an incompatible consultation connection.
+    if any(d["type"] == "custom" for d in window["story_tools"]) and not text_tools_enabled(cfg):
+        return None
+    main = {spec["name"]: spec for spec in map(tool_spec, window["story_tools"])}
     allowed = {d["function"]["name"]: d["function"] for d in definitions if d["type"] == "function"}
     # Responses adds new names. Shared names already have the same parameter contract;
     # describe their consultation-specific behavior at the role switch.
     if cfg.api_mode == "responses" and any(
-        main[n]["parameters"] != allowed[n]["parameters"] for n in main.keys() & allowed.keys()
+        main[n].get("parameters") != allowed[n]["parameters"] for n in main.keys() & allowed.keys()
     ):
         return None
     added = [f for n, f in allowed.items() if n not in main or (cfg.api_mode == "anthropic" and f != main[n])]

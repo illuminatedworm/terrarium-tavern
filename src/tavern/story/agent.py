@@ -29,6 +29,7 @@ from tavern.media.tools import MediaDraft
 from tavern.scripting.kemini import split_auxiliary
 from tavern.scripting.lore import merge_script_lore, sync_runtime_lore
 from tavern.scripting.native_response import completion_message, message_digest
+from tavern.scripting.protocols import tool_spec
 from tavern.scripting.request_context import ProviderRequestContext, response_origin
 from tavern.storage.story_cache import story_cache_window
 from tavern.story.activity import novel_report_item, observe_report_dispatch
@@ -574,7 +575,7 @@ class StoryAgent:
             if compiled is None:
                 compiled = self.compile()
             if self.must_rollover and not any(
-                t["function"]["name"] == "new_context" for t in self.definitions
+                tool_spec(t)["name"] == "new_context" for t in self.definitions
             ):
                 raise ValueError(
                     "上下文已满，但 new_context 已关闭。请在工具页启用它；已有交接覆盖退出范围时，也可在场景页手动换新窗口。"
@@ -700,7 +701,7 @@ class StoryAgent:
                 # Publish the catalog once per turn/window, after the fixed prefix.
                 # Its contents are user-visible configuration and short resource names.
                 if not any(m.get("_media_catalog") for m in self.continuation) and any(
-                    t["function"]["name"] in ("generate_speech", "generate_image", "view_image")
+                    tool_spec(t)["name"] in ("generate_speech", "generate_image", "view_image")
                     for t in self.definitions
                 ):
                     self.append(

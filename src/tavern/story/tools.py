@@ -8,6 +8,7 @@ import jsonpatch
 import jsonpointer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from tavern.chatgpt.models import text_tools_enabled
 from tavern.core.channels import provider_channel
 from tavern.core.history_refs import SOURCE_REFERENCE_LIMIT, message_at, message_ref, parse_span_ref
 from tavern.core.model_view import state_for_model
@@ -25,6 +26,7 @@ from tavern.media.config import (
 )
 from tavern.novel.tools import MAIN_SPECS
 from tavern.scripting.calculation import CalculationError, calculate
+from tavern.scripting.protocols import tool_spec
 from tavern.scripting.runtime import RuntimeRollbackError
 from tavern.scripting.state_patch import InvalidStatePatch, InvalidStatePath, ProtectedStateField, stage
 from tavern.story.argument_errors import ToolArgumentError
@@ -487,7 +489,24 @@ def tool_definitions(
                 maxItems=limit,
                 description=f"Optional authorized I references, at most {limit}; default none.",
             )
-        function = {"name": name, "description": description + limits.get(name, ""), "parameters": parameters}
+        description += limits.get(name, "")
+        if name == "write_plot" and settings is not None and text_tools_enabled(settings):
+            # Keep the same Plot validation and budget after decoding the native text input.
+            content = parameters["properties"]["content"]
+            result.append(
+                {
+                    "type": "custom",
+                    "name": name,
+                    "description": (
+                        f"{description} Pass the complete outline as raw text without a JSON wrapper. "
+                        f"Use {content['minLength']}–{content['maxLength']} Unicode characters inclusive, "
+                        "including at least one non-whitespace character."
+                    ),
+                    "format": {"type": "text"},
+                }
+            )
+            continue
+        function = {"name": name, "description": description, "parameters": parameters}
         if name == "begin_story" and settings is not None and provider_channel(settings) == "chatgpt":
             # An empty object is fully specified. Other tools allow omitted optional fields.
             parameters["required"] = []
@@ -559,7 +578,7 @@ class AgentTools:
         owner = self.owner
         if name not in SPECS:
             raise ToolError("UNKNOWN_TOOL", f"工具不存在：{name}；请使用本轮提供的工具名称")
-        allowed = {t["function"]["name"] for t in owner.definitions}
+        allowed = {tool_spec(t)["name"] for t in owner.definitions}
         if name not in allowed:
             raise ToolError("PERMISSION_DENIED", "当前模式或授权不允许此工具")
         if name == "patch_state":
@@ -663,7 +682,7 @@ class AgentTools:
                 self.read(row["text"], **({"ref": row["ref"], "role": row["role"]} if include else {}))
                 for row in self.archive(span[0] - 1, span[1])
             ]
-            if any(t["function"]["name"] in ("view_image", "generate_image") for t in owner.definitions):
+            if any(tool_spec(t)["name"] in ("view_image", "generate_image") for t in owner.definitions):
                 sources = owner.source_history[span[0] - 1 : span[1]]
                 images = owner.media.historical_images([m["id"] for m in sources])
                 for item, source in zip(selected, sources, strict=True):

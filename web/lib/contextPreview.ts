@@ -63,12 +63,25 @@ export function contextKind(source: string): string {
   return /^lore(?:_|:|$)/.test(value) ? 'lore' : value.replace(/_.*/, '') || 'other';
 }
 
+// A portable replay of the same named tool uses JSON again. Only a native
+// call within this assistant message proves that the input is plain text.
+function nativeTextInput(item: any, callId: string): string | undefined {
+  return item._native_response?.items?.find(
+    (entry: any) => entry.type === 'custom_tool_call' && entry.call_id === callId,
+  )?.input;
+}
+
 export function contextMessageContent(item: any): string {
   const parts = [];
   if (item.content)
     parts.push(typeof item.content === 'string' ? item.content : JSON.stringify(item.content, null, 2));
   for (const call of item.tool_calls || []) {
     const fn = call.function || {};
+    const input = nativeTextInput(item, call.id);
+    if (input !== undefined) {
+      parts.push(`原生文本工具 · ${fn.name} · ${call.id}\n${input}`);
+      continue;
+    }
     let args = fn.arguments ?? '';
     try {
       args = JSON.stringify(typeof args === 'string' ? JSON.parse(args) : args, null, 2);
@@ -111,7 +124,10 @@ export function contextExcerpt(item: any): { tag: string; attrs: Record<string, 
     typeof item.content === 'string' ? item.content : item.content ? JSON.stringify(item.content) : '';
   if (!text && item.tool_calls?.length)
     text = item.tool_calls
-      .map((call: any) => `${call.function?.name || call.name || '工具'}(${call.function?.arguments ?? ''})`)
+      .map((call: any) => {
+        const args = nativeTextInput(item, call.id) ?? call.function?.arguments ?? '';
+        return `${call.function?.name || call.name || '工具'}(${args})`;
+      })
       .join(' ');
   const tag = /^\s*<([A-Za-z][\w-]*)((?:\s+[\w-]+='[^']*')*)\s*>/.exec(text);
   const attrs: Record<string, string> = {};

@@ -849,7 +849,8 @@ async def test_compact_story_replays_native_tool_reasoning_only_in_the_uncovered
     from tests.backend.test_story_alignment import assistant
 
     settings = Settings(
-        model="fixture",
+        model="gpt-6.3-astra",
+        openai_text_tools=True,
         auth_mode="openai_api_key",
         api_key="fixture-key",
         api_mode="responses",
@@ -857,7 +858,7 @@ async def test_compact_story_replays_native_tool_reasoning_only_in_the_uncovered
         context_strategy="openai_compact",
         cache={"mode": "cloud"},
     )
-    session = {"persona": "玩家", "context_strategy": "openai_compact"}
+    session = {"persona": "玩家", "context_strategy": "openai_compact", "plot_enabled": True}
     tools = tool_definitions(session, settings=settings)
     snapshot, continuation, wire = {"state": {}}, [], []
     history = [{"id": "opening", "role": "assistant", "raw": "开场"}]
@@ -865,6 +866,15 @@ async def test_compact_story_replays_native_tool_reasoning_only_in_the_uncovered
     output["output"][0].pop("namespace")
     reasoning = {"type": "reasoning", "id": "rs_test", "summary": [], "encrypted_content": "opaque"}
     output["output"].insert(0, reasoning)
+    plot = {
+        "type": "custom_tool_call",
+        "id": "ctc_test",
+        "call_id": "call-1",
+        "name": "write_plot",
+        "input": "远景\n\n原文尾部",
+    }
+    output["output"].append(plot)
+    plot_result = {"type": "custom_tool_call_output", "call_id": "call-1", "output": '{"ok":false}'}
 
     def compile_current():
         return compile_window(
@@ -884,18 +894,22 @@ async def test_compact_story_replays_native_tool_reasoning_only_in_the_uncovered
         message["_native_epoch"] = first["context_ledger"]["native_epoch"]
         continuation.extend(first["context_additions"])
         continuation.extend([message, {"role": "tool", "tool_call_id": "call-0", "content": "完整结果"}])
+        continuation.append({"role": "tool", "tool_call_id": "call-1", "content": plot_result["output"]})
         second = compile_current()
         await provider.chat_complete(model_messages(second), tools=tools)
     finally:
         await provider.close()
 
-    assert [f["name"] for f in wire[1]["tools"] if f["strict"]] == ["begin_story"]
+    assert [f["name"] for f in wire[1]["tools"] if f.get("strict")] == ["begin_story"]
+    declaration = next(t for t in wire[1]["tools"] if t["name"] == "write_plot")
+    assert declaration["type"] == "custom" and "strict" not in declaration and "parameters" not in declaration
     result = {"type": "function_call_output", "call_id": "call-0", "output": "完整结果"}
-    assert wire[1]["input"] == [*wire[0]["input"], *output["output"], result]
+    assert wire[1]["input"] == [*wire[0]["input"], *output["output"], result, plot_result]
     assert "encrypted_content" not in json.dumps(second["_compact_body"])
 
     # A checkpoint owns just the covered prefix. Uncovered items keep their exact order.
     checkpoint = {"type": "compaction", "encrypted_content": "checkpoint"}
+    assert checkpoint_items([plot, checkpoint]) is None
     snapshot["story"]["compaction"] = {
         "version": 1,
         "origin": response_origin(settings),
@@ -908,11 +922,15 @@ async def test_compact_story_replays_native_tool_reasoning_only_in_the_uncovered
     # The new checkpoint can append a refreshed notes directory after the result.
     start = projected.index(reasoning)
     assert projected.index(checkpoint) < start
-    assert projected[start : start + 3] == [*output["output"], result]
+    assert projected[start : start + 5] == [*output["output"], result, plot_result]
     settings.api_key = "different-key"
     changed = response_input(model_messages(compile_current()))
     assert checkpoint not in changed and reasoning not in changed
-    assert changed[changed.index(result) - 1]["call_id"] == result["call_id"]
+    index = changed.index(result)
+    assert changed[index - 2]["call_id"] == result["call_id"]
+    assert changed[index - 1]["type"] == "function_call"
+    assert json.loads(changed[index - 1]["arguments"]) == {"content": plot["input"]}
+    assert changed[index + 1] == {**plot_result, "type": "function_call_output"}
 
 
 def test_compact_observation_and_auto_setting_decide_rebuild():

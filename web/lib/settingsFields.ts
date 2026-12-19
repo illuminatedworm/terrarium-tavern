@@ -10,6 +10,12 @@ export const shortcutFields: SettingField[] = [
 ];
 export const experimentFields: SettingField[] = [
   {
+    path: 'openai_text_tools',
+    label: 'OpenAI 原生文本工具',
+    type: 'checkbox',
+    help: '目前仅用于 OpenAI 官方渠道的剧情规划。支持的模型可以直接写大纲原文。普通 API、自定义地址和未识别的模型仍使用 JSON。实际格式见「工具 → 写剧情规划」。',
+  },
+  {
     path: 'unicode_story_enabled',
     label: '启用局部 Unicode 码点传输',
     type: 'checkbox',
@@ -99,6 +105,7 @@ export const keminiTextFields: SettingField[] = [
 ];
 export const miscFields: SettingField[] = [
   ...shortcutFields,
+  ...experimentFields,
   ...debugFields,
   ...keminiFields,
   ...keminiTextFields,

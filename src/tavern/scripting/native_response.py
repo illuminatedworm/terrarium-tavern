@@ -1,6 +1,7 @@
 """Lossless provider attachments beside the portable conversation, not instead of it."""
 
 import copy
+import json
 from dataclasses import dataclass
 from typing import Literal
 
@@ -8,6 +9,16 @@ from tavern.core.cache_policy import fingerprint
 from tavern.scripting.http_errors import upstream_detail
 
 REASONING_FIELDS = ("reasoning", "reasoning_details", "reasoning_content")
+RESPONSE_CALLS = ("function_call", "custom_tool_call")
+
+
+def response_arguments(item: dict) -> str:
+    """All supported free-text tools bind one literal string to the business field content."""
+    if item["type"] == "custom_tool_call":
+        # Keep JSON-looking prose, whitespace and escapes literal. The original
+        # item stays on the native attachment beside this portable argument.
+        return json.dumps({"content": item["input"]}, ensure_ascii=False, separators=(",", ":"))
+    return item["arguments"]
 
 
 @dataclass(frozen=True)

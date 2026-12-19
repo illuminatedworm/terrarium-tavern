@@ -10,6 +10,7 @@ from tavern.core.history_refs import message_positions
 from tavern.core.tokens import count_text
 from tavern.media.config import SPECS as MEDIA_SPECS
 from tavern.novel.tools import MAIN_SPECS
+from tavern.scripting.protocols import tool_spec
 from tavern.storage.store import Conflict, dump
 from tavern.story.activity import compact, message_items, part_page, turn_items
 from tavern.story.handoff import render_text, require_coverage
@@ -79,9 +80,8 @@ def register_story_routes(app, store, context_operations=None):
     def list_tools(sid: str, update_variables: bool = False, allow_content_edit: bool = False):
         session = store.session(sid)
         settings = store.session_settings(session).for_role("story")
-        defined_tools = {
-            t["function"]["name"] for t in tool_definitions(session, settings.story_config, settings=settings)
-        }
+        active = tool_definitions(session, settings.story_config, settings=settings)
+        defined_tools = {tool_spec(t)["name"] for t in active}
         # Authorization only affects UI execution indicators, never the catalog.
         turn_permissions = {"patch_state": update_variables, "revise_content": allow_content_edit}
         definitions = tool_definitions(session, settings.story_config, settings=settings, catalog=True)
@@ -93,38 +93,31 @@ def register_story_routes(app, store, context_operations=None):
         return {
             "tools": [
                 {
-                    **t["function"],
+                    **tool,
                     "enabled": (
-                        t["function"]["name"] in defined_tools
-                        if t["function"]["name"] in MEDIA_SPECS
+                        tool["name"] in defined_tools
+                        if tool["name"] in MEDIA_SPECS
                         else True
-                        if t["function"]["name"] in {"begin_story", "read_lore_full"}
+                        if tool["name"] in {"begin_story", "read_lore_full"}
                         else session["plot_enabled"]
-                        if t["function"]["name"] == "write_plot"
+                        if tool["name"] == "write_plot"
                         else session["novel_enabled"]
-                        if t["function"]["name"] in MAIN_SPECS
-                        else t["function"]["name"] not in session["disabled_tools"]
+                        if tool["name"] in MAIN_SPECS
+                        else tool["name"] not in session["disabled_tools"]
                     ),
-                    **({"controlled_by": "plot_enabled"} if t["function"]["name"] == "write_plot" else {}),
-                    **({"controlled_by": "media"} if t["function"]["name"] in MEDIA_SPECS else {}),
-                    **(
-                        {"controlled_by": "lore_preview"} if t["function"]["name"] == "read_lore_full" else {}
-                    ),
-                    **({"controlled_by": "story_protocol"} if t["function"]["name"] == "begin_story" else {}),
-                    **({"controlled_by": "novel_enabled"} if t["function"]["name"] in MAIN_SPECS else {}),
-                    "available": t["function"]["name"] in defined_tools
-                    and turn_permissions.get(t["function"]["name"], True),
-                    **(
-                        {"edit_capabilities": edit_capabilities}
-                        if t["function"]["name"] == "revise_content"
-                        else {}
-                    ),
+                    **({"controlled_by": "plot_enabled"} if tool["name"] == "write_plot" else {}),
+                    **({"controlled_by": "media"} if tool["name"] in MEDIA_SPECS else {}),
+                    **({"controlled_by": "lore_preview"} if tool["name"] == "read_lore_full" else {}),
+                    **({"controlled_by": "story_protocol"} if tool["name"] == "begin_story" else {}),
+                    **({"controlled_by": "novel_enabled"} if tool["name"] in MAIN_SPECS else {}),
+                    "available": tool["name"] in defined_tools and turn_permissions.get(tool["name"], True),
+                    **({"edit_capabilities": edit_capabilities} if tool["name"] == "revise_content" else {}),
                     "result_options": {
-                        key: result_field(session, t["function"]["name"], key)
-                        for key in RESULT_FIELDS.get(t["function"]["name"], {})
+                        key: result_field(session, tool["name"], key)
+                        for key in RESULT_FIELDS.get(tool["name"], {})
                     },
                 }
-                for t in definitions
+                for tool in map(tool_spec, definitions)
             ]
         }
 

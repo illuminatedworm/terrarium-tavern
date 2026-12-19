@@ -482,7 +482,8 @@ class Store(MessageAdapters):
     def model_session(self, sid: str) -> dict:
         with self.connection() as db:
             row = db.execute(
-                "SELECT id,channel_origin,context_strategy,compact_auto,model_selection,kemini,unicode_story,disabled_tools "
+                "SELECT id,channel_origin,context_strategy,compact_auto,model_selection,kemini,unicode_story,"
+                "plot_enabled,disabled_tools "
                 "FROM sessions WHERE id=?",
                 (sid,),
             ).fetchone()
@@ -498,6 +499,7 @@ class Store(MessageAdapters):
         if not channel and require_origin:
             raise ValueError("请先确认此旧对话的渠道归属")
         settings = self.settings(channel or "standard", document=document)
+        settings._story_plot_enabled = bool(session.get("plot_enabled"))
         settings.context_strategy = session.get("context_strategy", "new_context")
         settings.compact_auto = bool(session.get("compact_auto", True))
         if settings.context_strategy == "openai_compact" and channel != "chatgpt":

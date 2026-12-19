@@ -36,6 +36,7 @@ const props = defineProps<{
 }>();
 
 const contextGroups = computed(() => groupContext(props.preview?.trace || [], contextLabel));
+const textTools = computed(() => props.preview?.tools?.filter((tool) => tool.type === 'custom') ?? []);
 const budgetSources = computed(() =>
   summarizeBudgetSources(
     localEstimateSources(props.preview?.trace || [], props.preview?.local_estimate, (row) =>
@@ -118,6 +119,12 @@ const rows = computed<ContextRowGroup[]>(() =>
       ]"
       :footnote="`${contextUsageDetails(preview, { rows: false })}${localEstimateNote(preview?.local_estimate)}${conversationCacheRateTitle}预览不会加载神经模型，下方诊断会注明不完整的召回。`"
     />
+    <details v-if="textTools.length" class="context-diagnostics">
+      <summary>
+        原生文本工具 <small>{{ textTools.map((tool) => tool.name).join('、') }}</small>
+      </summary>
+      <pre>{{ JSON.stringify(textTools, null, 2) }}</pre>
+    </details>
     <ContextRows :groups="rows" />
     <details class="context-diagnostics">
       <summary>

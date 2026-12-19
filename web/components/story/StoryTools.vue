@@ -12,6 +12,7 @@ const props = defineProps<{
   updateVariables: boolean;
   allowContentEdit: boolean;
   unicodeStoryEnabled: boolean;
+  settingsRevisions?: { story: number; shared: number };
 }>();
 const emit = defineEmits<{ navigate: [page: string]; settings: [] }>();
 const edits = inject(storyEditsKey)!;
@@ -120,6 +121,8 @@ watch(
     props.updateVariables,
     props.allowContentEdit,
     props.unicodeStoryEnabled,
+    props.settingsRevisions?.story,
+    props.settingsRevisions?.shared,
   ],
   async () => {
     const current = ++requestId;
@@ -248,6 +251,13 @@ function toggleUnicodeStory(event: Event) {
           </p>
         </div>
         <div v-if="open.has(tool.name)" class="tool-detail">
+          <p
+            v-if="tool.name === 'write_plot' && tool.enabled && session.channel_origin === 'chatgpt'"
+            class="tool-setting-source"
+          >
+            {{ tool.type === 'custom' ? '原生文本工具 · 直接传入大纲原文' : '函数工具 · 通过 JSON 传入大纲' }}
+            · <button type="button" @click="emit('settings')">实验性功能</button>
+          </p>
           <p v-if="tool.name === 'present_ui'" class="hint">
             开启后允许模型按需生成地图、结构图和关系图。图形随本轮正文保存，旧图保留当时内容；交互仅改变显示或填写输入框，由你发送。
           </p>
@@ -312,7 +322,7 @@ function toggleUnicodeStory(event: Event) {
           </button>
           <template v-if="definitions.has(tool.name)">
             <p class="tool-description" lang="en">{{ tool.description }}</p>
-            <pre lang="en">{{ JSON.stringify(tool.parameters, null, 2) }}</pre>
+            <pre lang="en">{{ JSON.stringify(tool.format ?? tool.parameters, null, 2) }}</pre>
           </template>
         </div>
       </div>

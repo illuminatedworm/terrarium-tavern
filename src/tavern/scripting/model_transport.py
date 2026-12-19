@@ -36,9 +36,11 @@ from tavern.scripting.http_errors import response_error, upstream_message
 from tavern.scripting.image_content import request_preview
 from tavern.scripting.model_stream import StreamState
 from tavern.scripting.native_response import (
+    RESPONSE_CALLS,
     attachment,
     completion_message,
     prepare_messages,
+    response_arguments,
     response_completion,
 )
 from tavern.scripting.protocols import (
@@ -531,7 +533,7 @@ class ModelTransport(BaseLLMProvider):
                 functions = (
                     [tool for group in actual if group.get("type") == "namespace" for tool in group["tools"]]
                     if self.settings.auth_mode == "chatgpt_subscription"
-                    else [tool for tool in actual if tool.get("type") == "function"]
+                    else [tool for tool in actual if tool.get("type") in ("function", "custom")]
                 )
                 names = {tool["name"] for tool in functions}
                 effective_tools = [
@@ -540,7 +542,7 @@ class ModelTransport(BaseLLMProvider):
                     if inline or tool.get("function", tool).get("name") in names
                 ]
                 effective_tools += [
-                    tool for tool in actual if tool.get("type") not in ("namespace", "function")
+                    tool for tool in actual if tool.get("type") not in ("namespace", "function", "custom")
                 ]
             sample = describe(
                 effective, self.settings, effective_tools, instructions=body.get("instructions", "")
@@ -773,9 +775,13 @@ class ModelTransport(BaseLLMProvider):
                 )
             reasoning = []
             for item in payload.get("output", []):
-                if item["type"] == "function_call":
+                if item["type"] in RESPONSE_CALLS:
+                    if item["type"] == "custom_tool_call" and self.settings.auth_mode == "api_key":
+                        raise ValueError("普通 API 返回了未声明的原生文本工具调用，本轮未提交")
                     self._last_tool_calls.append(
-                        NativeToolCall(id=item["call_id"], name=item["name"], arguments=item["arguments"])
+                        NativeToolCall(
+                            id=item["call_id"], name=item["name"], arguments=response_arguments(item)
+                        )
                     )
                 elif item["type"] == "message":
                     text += "".join(p.get("text", "") for p in item.get("content", []))

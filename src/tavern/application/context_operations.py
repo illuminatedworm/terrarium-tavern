@@ -30,7 +30,15 @@ class ContextOperationRequest(BaseModel):
 
 
 def _settings_identity(settings):
-    return fingerprint([settings.model_dump(), adapter_snapshot(settings), response_origin(settings)])
+    # The effective text-tool format is already part of response_origin.
+    # An inactive experiment must not invalidate an unrelated pending operation.
+    return fingerprint(
+        [
+            settings.model_dump(exclude={"openai_text_tools"}),
+            adapter_snapshot(settings),
+            response_origin(settings),
+        ]
+    )
 
 
 class ContextOperations:

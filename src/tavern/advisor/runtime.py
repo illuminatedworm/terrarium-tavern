@@ -183,9 +183,7 @@ class AdvisorService:
                 hosted = [d for d in declared if d["type"] != "function"]
                 top = [*changes["base"], *hosted]
                 result["tool_placement"] = {
-                    "top_level": [
-                        d["function"]["name"] if d["type"] == "function" else d["type"] for d in top
-                    ],
+                    "top_level": [d.get("function", d).get("name", d["type"]) for d in top],
                     "added": [f["name"] for f in changes["add"]],
                     "removed": changes["remove"] if cfg.api_mode == "anthropic" else [],
                 }
