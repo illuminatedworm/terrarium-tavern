@@ -423,6 +423,27 @@ def job(store, sid, jid):
         return _job_views(db, sid, [_job_row(db, sid, jid)])[0]
 
 
+def media_event(store, sid: str, jid: str | None, after: int) -> dict | None:
+    """Project a committed change and its cursor from the same read snapshot."""
+    with store.connection() as db:
+        db.execute("BEGIN")
+        row = db.execute(
+            "SELECT coalesce(m.media_sequence,0) FROM sessions s "
+            "LEFT JOIN media_sequences m ON m.session=s.id WHERE s.id=?",
+            (sid,),
+        ).fetchone()
+        if not row:
+            return None
+        seq = row[0]
+        # Notifications can be reordered across writers. A gap or a different
+        # latest job needs a fresh view of all mounted messages.
+        if jid and seq == after + 1:
+            current = _job_row(db, sid, jid)
+            if current["seq"] == seq:
+                return {"seq": seq, "job": _job_views(db, sid, [current])[0]}
+        return {"seq": seq, "reset": True}
+
+
 def jobs(store, sid, message_ids):
     if not message_ids:
         return []
@@ -501,6 +522,9 @@ def copy_media(db, source, destination, ids):
         insert_row(db, "media_assets", item)
         asset_ids[old] = item["id"]
     job_ids = {row["id"]: uid() for row in source_jobs}
+    # A new reply version in this story is a publishable change even when
+    # every copied job has already completed. A fork has its own initial cursor.
+    sequence = next_sequence(db, destination) if source == destination else None
     for row in source_jobs:
         item = dict(row)
         request = json.loads(item["request"])
@@ -514,6 +538,8 @@ def copy_media(db, source, destination, ids):
             request=dump(request),
             previous=job_ids.get(row["previous"]),
         )
+        if sequence is not None:
+            item["seq"] = sequence
         if item["status"] in ("queued", "running"):
             item.update(status="interrupted", error="复制进度未重复发起付费生成；可手动重试")
         insert_row(db, "media_jobs", item)

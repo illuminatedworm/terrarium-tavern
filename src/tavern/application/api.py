@@ -16,6 +16,7 @@ from tavern.android.platform import is_android
 from tavern.application.event_stream import event_response
 from tavern.application.service import StoryService
 from tavern.character.cards import MAX_BYTES, card_view, export_card
+from tavern.core.async_io import run_io, settled_call
 from tavern.core.errors import Gone, NotFound
 from tavern.core.models import (
     CardScriptPermission,
@@ -92,13 +93,11 @@ def cancel_producers(app):
     service = app.state.service
     service.media.stop()
     service.japanese_dictionary.stop()
-    service.story.novel.closed = True
-    service.story.novel.notify()
+    service.story.novel.stop()
     for owner in (
         service.story,
         app.state.editor,
         app.state.advisor,
-        service.story.novel,
         service.local_models,
         service.context_operations,
     ):
@@ -578,16 +577,17 @@ def create_app(data_dir=None):
 
     @app.post("/api/sessions")
     async def new_session(options: SessionCreate):
-        session = store.new_session(options)
+        # Retain the ID for cleanup even if cancellation races the first commit.
+        session, cancelled = await settled_call(store.new_session, options)
         try:
-            result = await service.story.initialize_session(session["id"])
+            if cancelled is not None:
+                raise cancelled
+            result = await service.story.initialize_session(session["id"], created=session)
             service.prepare_indexes(session["id"])
-            return result
         except BaseException:
-            with store.connection() as db:
-                db.execute("DELETE FROM messages WHERE session=?", (session["id"],))
-                db.execute("DELETE FROM sessions WHERE id=?", (session["id"],))
+            await run_io(store.discard_new_session, session["id"], session["head"])
             raise
+        return await run_in_threadpool(JSONResponse, result)
 
     @app.delete("/api/cards/{cid}")
     async def delete_card(cid: str):
@@ -596,7 +596,7 @@ def create_app(data_dir=None):
 
     @app.put("/api/sessions/{sid}/opening")
     async def edit_opening(sid: str, edit: OpeningEdit):
-        return await service.edit_opening(sid, edit)
+        return await run_in_threadpool(JSONResponse, await service.edit_opening(sid, edit))
 
     @app.get("/api/sessions/{sid}")
     async def session(
@@ -742,9 +742,13 @@ def create_app(data_dir=None):
 
     @app.put("/api/sessions/{sid}/head")
     async def switch_branch(sid: str, change: RevisionRequest):
-        result = store.update_session(sid, change.expected_revision, head=change.head)
+        result, cancelled = await settled_call(
+            store.update_session, sid, change.expected_revision, head=change.head
+        )
         await service.story.novel.cancel_invalidated(sid)
-        return result
+        if cancelled is not None:
+            raise cancelled
+        return await run_in_threadpool(JSONResponse, result)
 
     @app.put("/api/sessions/{sid}/options")
     def session_options(sid: str, options: SessionOptions, changes_only: bool = False):

@@ -169,6 +169,10 @@ class Store(MessageAdapters):
     def device_id(self):
         """An application-local opaque identity, never a hardware/user identifier."""
         with self.connection() as db:
+            existing = db.execute("SELECT value FROM meta WHERE key='provider_device_id'").fetchone()
+            if existing:
+                return existing[0]
+            # Concurrent first requests still agree on one persisted identity.
             db.execute(
                 "INSERT OR IGNORE INTO meta(key,value) VALUES ('provider_device_id',?)",
                 (secrets.token_hex(32),),
@@ -756,6 +760,16 @@ class Store(MessageAdapters):
             self.create_message_adapter(db, "story", sid)
         return self.session(sid)
 
+    def discard_new_session(self, sid: str, opening: str) -> None:
+        """Only undo a failed creation while it still owns the untouched opening."""
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "DELETE FROM sessions WHERE id=? AND head=? AND revision=0 AND opening_locked=0",
+                (sid, opening),
+            ).rowcount:
+                db.execute("DELETE FROM messages WHERE session=?", (sid,))
+
     def fork_session(self, sid, head, expected_revision, *, confirm_novel=False, changes_only=False):
         """Copy a committed assistant prefix into a session with independent message IDs."""
         from tavern.advisor.storage import fork as fork_advisor
@@ -991,6 +1005,19 @@ class Store(MessageAdapters):
                     "COALESCE(c.name,json_extract(s.card_data,'$.name')) AS name "
                     "FROM sessions s LEFT JOIN cards c ON c.id=s.card "
                     "LEFT JOIN media_sequences ms ON ms.session=s.id ORDER BY s.created DESC, s.rowid DESC"
+                )
+            ]
+
+    def session_tasks(
+        self, sid: str, table: Literal["advisor_runs", "context_operations"], candidates: list[str]
+    ) -> list[str]:
+        """Check ownership without loading other stories' replies or replay checkpoints."""
+        with self.connection() as db:
+            return [
+                row[0]
+                for row in db.execute(
+                    f"SELECT t.id FROM json_each(?) ids CROSS JOIN {table} t ON t.id=ids.value WHERE t.session=?",
+                    (dump(candidates), sid),
                 )
             ]
 

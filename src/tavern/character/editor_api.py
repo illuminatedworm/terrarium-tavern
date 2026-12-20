@@ -227,11 +227,14 @@ def register_conversation_routes(app, editor):
     def reload(wid: str, ref: str, payload: Revision, reader: bool = False):
         return workspace_view(editor.edits.reload_card(wid, ref, payload.expected_revision), reader)
 
+    def probe_item(wid: str, ref: str, revision: int) -> dict:
+        with editor.store.connection() as db:
+            workspace = editor.edits.check(db, wid, revision)
+            return editor.edits.item(workspace, ref)
+
     @app.post(base + "/{wid}/drafts/{ref}/test")
     async def test(wid: str, ref: str, payload: Probe):
-        with editor.store.connection() as db:
-            workspace = editor.edits.check(db, wid, payload.expected_revision)
-            item = editor.edits.item(workspace, ref)
+        item = await run_in_threadpool(probe_item, wid, ref, payload.expected_revision)
         reject_worldbook(item, "开场，无法做本地开场验证")
         return await test_card(editor.store, item, payload.index, payload.samples)
 

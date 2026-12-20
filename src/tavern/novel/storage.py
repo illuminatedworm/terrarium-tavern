@@ -102,6 +102,12 @@ def research_enabled(root, binding) -> bool:
     return bool(binding and binding["enabled"] and any(research_sources(root, binding)))
 
 
+def exhausted(job) -> bool:
+    return (
+        job["requests"] >= job["config"]["max_requests"] or job["elapsed"] >= job["config"]["timeout_seconds"]
+    )
+
+
 def job_access_error(enabled, file, web, job) -> str | None:
     if not enabled:
         return DISABLED
@@ -361,9 +367,13 @@ class NovelStore:
                 (sid, before),
             )
         else:
+            # Read the small live partial index and one archive page. An OR
+            # across both sets would walk every retired job on every refresh.
             query, params = (
-                fields + "AND (status!='destroyed' OR id IN "
-                "(SELECT id FROM novel_jobs WHERE session=? AND status='destroyed' ORDER BY ref DESC LIMIT 100)) ORDER BY ref DESC",
+                fields
+                + "AND status!='destroyed' UNION ALL SELECT * FROM ("
+                + fields
+                + "AND status='destroyed' ORDER BY ref DESC LIMIT 100) ORDER BY ref DESC",
                 (sid, sid),
             )
         with self.store.connection() as db:
@@ -390,25 +400,65 @@ class NovelStore:
             ).fetchone()
         return earliest if more else None
 
+    @staticmethod
+    def _job(row):
+        result = dict(row)
+        for key in ("config", "progress", "usage"):
+            if key in result:
+                result[key] = json.loads(result[key])
+        return result
+
     def job(self, job_id):
         with self.store.connection() as db:
             row = db.execute("SELECT * FROM novel_jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             raise NotFound("资料调查者不存在")
-        result = dict(row)
-        for key in ("config", "progress", "usage"):
-            result[key] = json.loads(result[key])
-        return result
+        return self._job(row)
 
-    def resolve(self, sid, ref):
+    def resolve(self, sid, ref, *, details=True):
         # Public handles are branch-local; UUIDs are never accepted from models.
         if not ref.startswith("R") or not ref[1:].isdigit():
             raise ValueError("请使用列表中的 R 编号")
+        # Controls only need the identity and status. Recheck the budget
+        # inside the actual send/resume transaction, after any writer wait.
+        fields = "*" if details else "id,ref,status"
         with self.store.connection() as db:
-            row = db.execute("SELECT id FROM novel_jobs WHERE session=? AND ref=?", (sid, ref[1:])).fetchone()
+            row = db.execute(
+                f"SELECT {fields} FROM novel_jobs WHERE session=? AND ref=?", (sid, ref[1:])
+            ).fetchone()
         if row is None:
             raise ValueError("此分支不存在该调查者")
-        return self.job(row[0])
+        return self._job(row)
+
+    def living_ids(self, sid: str) -> list[str]:
+        with self.store.connection() as db:
+            return [
+                r[0]
+                for r in db.execute(
+                    "SELECT id FROM novel_jobs WHERE session=? AND status!='destroyed'", (sid,)
+                )
+            ]
+
+    def invalidated(self, sid: str, candidates: list[str]) -> tuple[bool, list[str]]:
+        # Rewriting history may also revoke jobs with no local task. Refresh
+        # those observers without enumerating every archived investigator.
+        with self.store.connection() as db:
+            latest = db.execute(
+                "SELECT kind FROM novel_events WHERE session=? ORDER BY seq DESC LIMIT 1", (sid,)
+            ).fetchone()
+            revoked = (
+                [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT j.id FROM json_each(?) ids CROSS JOIN novel_jobs j ON j.id=ids.value "
+                        "WHERE j.session=? AND j.status='destroyed'",
+                        (dump(candidates), sid),
+                    )
+                ]
+                if candidates
+                else []
+            )
+        return bool(latest and latest[0] == "invalidated"), revoked
 
     @staticmethod
     def count_starts(db, sid, position):
@@ -480,6 +530,9 @@ class NovelStore:
         return [{**dict(row), "message": json.loads(row["message"])} for row in rows]
 
     def save(self, job, *, message=None, mail=None, usage=None):
+        progress = dump(job["progress"])
+        usage_json = dump(usage if usage is not None else job["usage"])
+        trace = dump(message) if message is not None else None
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT status,error FROM novel_jobs WHERE id=?", (job["id"],)).fetchone()
@@ -491,18 +544,18 @@ class NovelStore:
                 "UPDATE novel_jobs SET status=?,progress=?,requests=?,elapsed=?,error=?,usage=? WHERE id=?",
                 (
                     job["status"],
-                    dump(job["progress"]),
+                    progress,
                     job["requests"],
                     job["elapsed"],
                     row["error"] if row["status"] == "paused" else job["error"],
-                    dump(usage if usage is not None else job["usage"]),
+                    usage_json,
                     job["id"],
                 ),
             )
-            if message is not None:
+            if trace is not None:
                 db.execute(
                     "INSERT INTO novel_trace(job,message,created) VALUES (?,?,?)",
-                    (job["id"], dump(message), time.time()),
+                    (job["id"], trace, time.time()),
                 )
             if mail:
                 db.execute(
@@ -513,15 +566,18 @@ class NovelStore:
             event(db, job["session"], "updated", job["id"])
         return True
 
-    def send(self, job_id, text, operation):
+    def send(self, job_id, text, operation, *, wake=False):
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT session,status,source,web_enabled FROM novel_jobs WHERE id=?", (job_id,)
+                "SELECT session,status,source,web_enabled,config,requests,elapsed,ref FROM novel_jobs WHERE id=?",
+                (job_id,),
             ).fetchone()
             if row is None or row["status"] == "destroyed":
                 raise ValueError("调查者已销毁，请按需新建")
             self.require_job_access(row, db)
+            if exhausted(self._job(row)):
+                raise ValueError(f"R{row['ref']} 额度已耗尽，不能继续；可销毁后按需新建")
             inserted = db.execute(
                 "INSERT OR IGNORE INTO novel_mail(job,sender,kind,content,operation,created) "
                 "VALUES (?,'main','message',?,?,?)",
@@ -529,20 +585,30 @@ class NovelStore:
             )
             if inserted.rowcount:
                 event(db, row["session"], "message", job_id)
-                return True
-            prior = db.execute(
-                "SELECT delivered,revoked FROM novel_mail WHERE job=? AND sender='main' AND operation=?",
-                (job_id, operation),
-            ).fetchone()
-            return prior["delivered"] is None and not prior["revoked"]
+            else:
+                prior = db.execute(
+                    "SELECT delivered,revoked FROM novel_mail WHERE job=? AND sender='main' AND operation=?",
+                    (job_id, operation),
+                ).fetchone()
+                if prior["delivered"] is not None or prior["revoked"]:
+                    return False
+            if wake:
+                self._resume(db, job_id, row)
+            return True
 
     def receive_worker(self, job):
         with self.store.connection() as db:
+            # A sender wakes the owner even when it races this fast path.
+            # Only a non-empty inbox needs a transaction to claim messages.
+            if not db.execute(
+                "SELECT 1 FROM novel_mail WHERE job=? AND sender='main' "
+                "AND delivered IS NULL AND revoked=0 LIMIT 1",
+                (job["id"],),
+            ).fetchone():
+                return []
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT status FROM novel_jobs WHERE id=?", (job["id"],)).fetchone()[0] in {
-                "destroyed",
-                "paused",
-            }:
+            current = db.execute("SELECT status FROM novel_jobs WHERE id=?", (job["id"],)).fetchone()
+            if current is None or current[0] in {"destroyed", "paused"}:
                 return []
             rows = db.execute(
                 "SELECT * FROM novel_mail WHERE job=? AND sender='main' "
@@ -584,15 +650,27 @@ class NovelStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def destroy(self, job_id):
+    def destroy(self, job_id: str, *, require_delivered: bool = False) -> bool:
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT session FROM novel_jobs WHERE id=?", (job_id,)).fetchone()
+            row = db.execute("SELECT session,status,ref FROM novel_jobs WHERE id=?", (job_id,)).fetchone()
             if row is None:
                 raise NotFound("资料调查者不存在")
+            if (
+                require_delivered
+                and db.execute(
+                    "SELECT 1 FROM novel_mail WHERE job=? AND sender='worker' "
+                    "AND delivered IS NULL AND revoked=0 LIMIT 1",
+                    (job_id,),
+                ).fetchone()
+            ):
+                raise ValueError(
+                    f"R{row['ref']} 还有尚未送达的报告或提问，销毁会丢弃它们；请在下一步收到后再销毁"
+                )
             db.execute("UPDATE novel_jobs SET status='destroyed' WHERE id=?", (job_id,))
             db.execute("UPDATE novel_mail SET revoked=1 WHERE job=? AND delivered IS NULL", (job_id,))
             event(db, row[0], "destroyed", job_id)
+            return row["status"] == "running"
 
     def events(self, after):
         with self.store.connection() as db:
@@ -615,28 +693,40 @@ class NovelStore:
             ).fetchone()
         return dict(row) if row else None
 
-    def mark_running(self, job_id):
+    @staticmethod
+    def _resume(db, job_id, row):
+        if row["status"] != "running":
+            db.execute("UPDATE novel_jobs SET status='running',error=NULL WHERE id=?", (job_id,))
+            event(db, row["session"], "resumed", job_id)
+
+    def mark_running(self, job_id, *, check_only=False, resume=False):
         with self.store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN" if check_only else "BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT session,status,source,web_enabled FROM novel_jobs WHERE id=?", (job_id,)
+                "SELECT session,status,source,web_enabled,config,requests,elapsed FROM novel_jobs WHERE id=?",
+                (job_id,),
             ).fetchone()
             if row is None or row["status"] == "destroyed":
                 raise ValueError("调查者已销毁，不能恢复")
             self.require_job_access(row, db)
-            if row["status"] != "running":
-                db.execute("UPDATE novel_jobs SET status='running',error=NULL WHERE id=?", (job_id,))
-                event(db, row["session"], "resumed", job_id)
+            if resume:
+                if row["status"] not in {"paused", "failed"}:
+                    raise ValueError("只能恢复暂停或失败的调查者")
+                if exhausted(self._job(row)):
+                    raise ValueError("调查者额度已耗尽，不能恢复；可销毁后按需新建")
+            if not check_only:
+                self._resume(db, job_id, row)
 
-    def settle_unstarted_pause(self, job_id):
+    def pause(self, job_id: str, *, elapsed: float | None = None, active_only: bool = True) -> None:
         with self.store.connection() as db:
-            # Task.cancel() before the coroutine's first instruction cannot run its
-            # finally block. Settle that queued case without reviving a destroyed task.
+            # Only advance the clock. The checkpoint and the matching trace
+            # belong to the last successful save, even during a revocation.
+            statuses = "status IN ('running','paused')" if active_only else "status!='destroyed'"
             changed = db.execute(
-                "UPDATE novel_jobs SET status='paused',error='调查已暂停，已用额度保留' "
-                "WHERE id=? AND status='running'",
-                (job_id,),
+                "UPDATE novel_jobs SET status='paused',elapsed=max(elapsed,coalesce(?,0)),"
+                "error=CASE WHEN status='paused' THEN error ELSE '调查已停止，可明确恢复；已用额度保留' END "
+                f"WHERE id=? AND {statuses} RETURNING session",
+                (elapsed, job_id),
             )
-            if changed.rowcount:
-                sid = db.execute("SELECT session FROM novel_jobs WHERE id=?", (job_id,)).fetchone()[0]
-                event(db, sid, "paused", job_id)
+            if row := changed.fetchone():
+                event(db, row[0], "paused", job_id)

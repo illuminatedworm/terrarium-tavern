@@ -439,19 +439,20 @@ class AdvisorService:
                 self.data.event(rid, status, {"message": message}, db=db)
 
     async def cancel(self, rid):
+        if rid not in self.tasks:
+            # Admission can finish before start() registers the task. Recheck
+            # registration after waiting for the database writer.
+            await run_io(self.fail, rid, "cancelled", "已停止，可继续或丢弃本次咨询")
         task = self.tasks.get(rid)
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        else:
-            # accept() runs in a request worker, before start() registers the task.
-            self.fail(rid, "cancelled", "已停止，可继续或丢弃本次咨询")
-        return self.data.run(rid)
+        return await asyncio.to_thread(self.data.run, rid)
 
     async def cancel_session(self, sid):
-        await asyncio.gather(
-            *(self.cancel(rid) for rid in list(self.tasks) if self.data.run(rid)["session"] == sid)
-        )
+        if self.tasks:
+            owned = await run_io(self.store.session_tasks, sid, "advisor_runs", list(self.tasks))
+            await asyncio.gather(*(self.cancel(rid) for rid in owned))
 
     async def close(self):
         await asyncio.gather(*(self.cancel(rid) for rid in list(self.tasks)), return_exceptions=True)

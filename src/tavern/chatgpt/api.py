@@ -3,7 +3,7 @@
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
 
-from tavern.core.settings import SettingsDocument
+from tavern.core.async_io import run_io
 
 
 class LoginRequest(BaseModel):
@@ -74,6 +74,19 @@ def register_chatgpt_routes(app, store):
         accounts.acknowledge()
         return {"ok": True}
 
+    def remove_registration(account_id: str) -> None:
+        # Keep the settings write lock through the vault update. The account
+        # lock is held by the caller until the worker finishes, even on cancel.
+        with store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = store.settings_document(db=db)
+            if any(provider.chatgpt_account_id == account_id for provider in current.shared.providers):
+                raise ValueError("账号在退出期间已被提供商引用，保留注册记录；已退出的会话不会恢复")
+            with accounts.vault.locked():
+                value = accounts.vault.load()
+                value["accounts"].pop(account_id, None)
+                accounts.vault.save(value)
+
     @app.delete("/api/auth/chatgpt/accounts/{account_id}")
     async def forget_account(account_id: str, request: Request):
         boundary(request)
@@ -87,16 +100,5 @@ def register_chatgpt_routes(app, store):
             raise ValueError("请先完成或取消此账号的登录")
         result = await accounts.logout(account_id)
         async with accounts.account_lock(account_id):
-            # A second settings window may bind this account while revocation is in flight.
-            with store.connection() as db:
-                db.execute("BEGIN IMMEDIATE")
-                current = SettingsDocument.model_validate_json(
-                    db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0]
-                )
-                if any(provider.chatgpt_account_id == account_id for provider in current.shared.providers):
-                    raise ValueError("账号在退出期间已被提供商引用，保留注册记录；已退出的会话不会恢复")
-                with accounts.vault.locked():
-                    value = accounts.vault.load()
-                    value["accounts"].pop(account_id, None)
-                    accounts.vault.save(value)
+            await run_io(remove_registration, account_id)
         return result

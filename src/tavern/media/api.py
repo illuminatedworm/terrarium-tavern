@@ -259,7 +259,7 @@ def register_routes(app, service):
     @app.post("/api/sessions/{sid}/media/jobs/{jid}/cancel")
     async def cancel(sid: str, jid: str):
         await service.cancel(sid, jid)
-        return storage.job(store, sid, jid)
+        return await asyncio.to_thread(storage.job, store, sid, jid)
 
     @app.get("/api/sessions/{sid}/media/assets/{aid}")
     def asset(sid: str, aid: str):
@@ -351,24 +351,32 @@ def register_routes(app, service):
 
     @app.get("/api/sessions/{sid}/media/events")
     async def events(sid: str, request: Request):
-        storage.config(store, sid)
+        await asyncio.to_thread(storage.config, store, sid)
 
         async def stream():
-            queue = asyncio.Queue(maxsize=64)
+            queue = asyncio.Queue(maxsize=1)
             service.listeners[sid].add(queue)
             try:
-                with store.connection() as db:
-                    seq = storage.current_sequence(db, sid)
-                yield "data: " + json.dumps({"seq": seq, "reset": True}) + "\n\n"
+                event = await asyncio.to_thread(storage.media_event, store, sid, None, -1)
+                if event is None:
+                    return
+                seq = event["seq"]
+                yield "data: " + json.dumps(event) + "\n\n"
                 while not service.closed and not await request.is_disconnected():
                     try:
-                        event = await asyncio.wait_for(queue.get(), timeout=15)
+                        jid = await asyncio.wait_for(queue.get(), timeout=15)
                     except TimeoutError:
                         yield ": keepalive\n\n"
                         continue
+                    if jid is None:
+                        break
+                    event = await asyncio.to_thread(storage.media_event, store, sid, jid, seq)
                     if event is None:
                         break
-                    yield f"id: {event['seq']}\ndata: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+                    if event["seq"] <= seq:
+                        continue
+                    seq = event["seq"]
+                    yield f"id: {seq}\ndata: " + json.dumps(event, ensure_ascii=False) + "\n\n"
             finally:
                 service.listeners[sid].discard(queue)
                 if not service.listeners[sid]:

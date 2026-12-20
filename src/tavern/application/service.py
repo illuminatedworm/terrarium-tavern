@@ -33,7 +33,7 @@ class StoryService:
     async def edit_opening(self, sid, edit):
         from tavern.scripting.opening import prepare_opening
 
-        session = self.store.session(sid)
+        session = await run_io(self.store.session, sid)
         if session["revision"] != edit.expected_revision:
             raise Conflict("会话已改变，请刷新后重试")
         if not session["opening_editable"]:
@@ -44,24 +44,29 @@ class StoryService:
         # or script side effects. The editor explicitly describes this reset.
         greeting["snapshot"].update(state={}, scopes={})
         greeting = await prepare_opening(
-            self.story.runtime, self.dependencies, session, self.store.session_card(sid), greeting
+            self.story.runtime, self.dependencies, session, session["card_data"], greeting
         )
-        return self.store.save_opening(session, greeting)
+        return await run_io(self.store.save_opening, session, greeting)
 
     async def delete_session(self, sid: str, *, advisor: "AdvisorService | None" = None) -> None:
         async with self.media.deleting_session(sid):
             if advisor is not None:
                 await advisor.cancel_session(sid)
-            for job in self.story.novel.data.jobs(sid, living_only=True):
-                await self.story.novel.destroy(job["id"])
-            for oid in list(self.context_operations.tasks):
-                if self.context_operations.get(oid)["session"] == sid:
+            if self.context_operations.tasks:
+                owned = await run_io(
+                    self.store.session_tasks, sid, "context_operations", list(self.context_operations.tasks)
+                )
+                for oid in owned:
                     await self.context_operations.cancel(oid)
             turn_ids = await run_io(self.store.session_turn_ids, sid)
             for tid in turn_ids:
                 if tid in self.story.tasks:
                     await self.story.cancel(tid)
                     self.story.tasks.pop(tid, None)
+            # Stop the delegator before listing its jobs so a late start
+            # cannot outlive the deletion of its own story.
+            for jid in await run_io(self.story.novel.data.living_ids, sid):
+                await self.story.novel.destroy(jid)
             async with self.dependencies.lock:
                 # A disconnected request must keep both guards until the worker
                 # has finished the transaction and released the story's assets.
@@ -72,7 +77,7 @@ class StoryService:
 
     async def delete_card(self, cid):
         async with self.dependencies.lock:
-            self.store.delete_card(cid)
+            await run_io(self.store.delete_card, cid)
 
     def prepare_indexes(self, sid):
         async def prepare(record):

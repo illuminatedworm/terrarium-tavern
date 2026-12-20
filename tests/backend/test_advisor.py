@@ -151,7 +151,7 @@ async def test_advisor_novel_character_budget_survives_resume(tmp_path):
             ("search_novel", {"query": "A"}),
             ("read_novel", {"length": 20_000}),
             ("read_novel", {"start": 20_000, "length": 20_000}),
-            ("read_novel", {"start": 20_000, "length": 19_799}),
+            ("read_novel", {"start": 20_000, "length": 19_899}),
             ("read_novel", {"start": 40_000, "length": 1}),
         ]
     )
@@ -161,10 +161,11 @@ async def test_advisor_novel_character_budget_survives_resume(tmp_path):
     assert run["status"] == "completed", run
     trace = advisor.public(sid)["exchanges"][0]["trace"]
     results = [json.loads(m["content"]) for m in trace if m["role"] == "tool"]
-    assert len(results[0]["matches"][0]["excerpt"]) == 201
+    # At the start of a file only the 100 characters after the match exist.
+    assert results[0]["matches"][0]["excerpt"] == "A" + "甲" * 100
     assert len(results[1]["text"]) == 20_000
-    assert "剩余 19,799" in results[2]["error"]
-    assert len(results[3]["text"]) == 19_799
+    assert "剩余 19,899" in results[2]["error"]
+    assert len(results[3]["text"]) == 19_899
     assert "已用完 40,000" in results[4]["error"]
 
 

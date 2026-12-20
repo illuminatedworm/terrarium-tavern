@@ -131,14 +131,14 @@ class CardAuthorService:
         return result
 
     async def cancel(self, rid):
-        self.edits.stream_state(rid)
+        if rid not in self.tasks:
+            # The request worker may have admitted the run just before start().
+            await run_io(self.edits.stop_run, rid, "cancelled", "已停止，可继续或丢弃本轮")
         task = self.tasks.get(rid)
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        else:
-            self.edits.stop_run(rid, "cancelled", "已停止，可继续或丢弃本轮")
-        return self.edits.run(rid)
+        return await asyncio.to_thread(self.edits.run, rid)
 
     async def run(self, rid, owner):
         provider = None

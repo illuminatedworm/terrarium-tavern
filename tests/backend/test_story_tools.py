@@ -923,6 +923,8 @@ async def test_media_delete_prevents_claims_until_the_story_is_removed(story, mo
 
 
 async def test_media_cancel_before_workers_start_frees_the_queue(story, monkeypatch):
+    import threading
+
     from tavern.media import storage
     from tavern.media.providers import ADAPTERS
     from tavern.media.service import MediaService
@@ -941,15 +943,108 @@ async def test_media_cancel_before_workers_start_frees_the_queue(story, monkeypa
 
     monkeypatch.setitem(ADAPTERS, "openai_images", Adapter())
     worker = MediaService(store)
+    thread, next_sequence = threading.get_ident(), storage.next_sequence
+
+    def checked_sequence(db, owner):
+        assert threading.get_ident() != thread
+        return next_sequence(db, owner)
+
+    monkeypatch.setattr(storage, "next_sequence", checked_sequence)
     try:
         await worker.start()
-        # This task runs after the dispatcher claims jobs and before the
-        # worker tasks it schedules get their first instructions.
+        # Stop while the dispatcher is claiming a batch in another thread.
         await asyncio.create_task(worker.cancel_running(sid))
         assert [storage.job(store, sid, jid)["status"] for jid in (first, second)] == ["cancelled"] * 2
         await asyncio.wait_for(next_started.wait(), timeout=1)
         assert calls == ["next"]
     finally:
+        await worker.close()
+
+
+async def test_media_shutdown_rolls_back_an_uncommitted_claim(story, monkeypatch):
+    import threading
+
+    from tavern.media import storage
+    from tavern.media.providers import ADAPTERS
+    from tavern.media.service import MediaService
+
+    store, session = story
+    session = media_story(store, session)
+    (jid,) = queue_media_images(store, session, "pending")
+    loop, started, release = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    sequence = storage.next_sequence
+
+    def blocked(db, sid):
+        seq = sequence(db, sid)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(2)
+        return seq
+
+    calls = []
+
+    class Adapter:
+        async def generate(self, payload, **kwargs):
+            calls.append(payload)
+
+    monkeypatch.setattr(storage, "next_sequence", blocked)
+    monkeypatch.setitem(ADAPTERS, "openai_images", Adapter())
+    worker = MediaService(store)
+    try:
+        await worker.start()
+        await asyncio.wait_for(started.wait(), timeout=1)
+        worker.stop()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        await worker.close()
+    assert not calls
+    assert storage.job(store, session["id"], jid)["status"] == "queued"
+
+
+async def test_media_events_reuse_committed_sequences_and_recover_missed_changes(story):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+
+    from tavern.media import storage
+    from tavern.media.api import register_routes
+    from tavern.media.service import MediaService
+
+    store, session = story
+    session = media_story(store, session)
+    sid = session["id"]
+    worker = MediaService(store)
+    app = FastAPI()
+    register_routes(app, worker)
+    endpoint = next(r.endpoint for r in app.routes if r.path == "/api/sessions/{sid}/media/events")
+    response = await endpoint(sid, SimpleNamespace(is_disconnected=AsyncMock(return_value=False)))
+    stream = response.body_iterator
+
+    async def read():
+        frame = await asyncio.wait_for(anext(stream), 1)
+        return json.loads(frame.split("data: ", 1)[1])
+
+    try:
+        initial = await read()
+        first, second = queue_media_images(store, session, "first", "second")
+        # A second commit may already be visible before the first notice arrives.
+        worker.changed(sid, first)
+        assert await read() == {"seq": initial["seq"] + 2, "reset": True}
+        worker.changed(sid, second)
+        await worker.cancel(sid, first)
+        assert await read() == {"seq": initial["seq"] + 3, "reset": True}
+        await worker.cancel(sid, second)
+        event = await read()
+        assert event["seq"] == event["job"]["seq"] == initial["seq"] + 4
+        assert event["job"]["id"] == second and event["job"]["status"] == "cancelled"
+        with store.connection() as db:
+            assert storage.current_sequence(db, sid) == event["seq"]
+        store.delete_session(sid)
+        worker.changed(sid)
+        assert await asyncio.wait_for(anext(stream, None), 1) is None
+    finally:
+        await stream.aclose()
         await worker.close()
 
 
@@ -1506,22 +1601,70 @@ async def test_novel_unstarted_cancel_and_provider_timeout_preserve_remaining_bu
     responses = iter([TimeoutError("provider timeout"), "已查证标题。"])
     research.provider_factory = lambda cfg: Model(next(responses))
     try:
-        research.launch(job)
-        queued = research.tasks[job]
+        await research.launch(job)
+        queued = research.running[job]
         queued.cancel()
-        await asyncio.gather(queued, return_exceptions=True)
+        await research.tasks[job]
+        assert queued.cancelled()
         paused = research.data.job(job)
         assert (paused["status"], paused["requests"]) == ("paused", 0)
-        research.launch(job)
+        await research.launch(job)
         await research.tasks[job]
         failed = research.data.job(job)
         assert failed["status"] == "failed" and failed["error"] == "provider timeout"
         assert failed["requests"] == 1 and failed["elapsed"] < config["timeout_seconds"]
-        research.launch(job)
+        await research.launch(job)
         await research.tasks[job]
         completed = research.data.job(job)
         assert (completed["status"], completed["requests"]) == ("completed", 2)
     finally:
+        await research.close()
+
+
+async def test_novel_pause_joins_report_commit_without_losing_mail(story, monkeypatch):
+    import threading
+
+    from tavern.novel.service import NovelService
+
+    store, session = story
+    sid = session["id"]
+    research = NovelService(store)
+    await research.configure(sid, 0, enabled=True, web_enabled=True, web_guidance="查标题")
+    config = research.snapshot_config(sid)
+    job, _ = research.data.create(sid, "first", 1, "", "核对标题", "", config)
+    model = Model("标题已核对。")
+    research.provider_factory = lambda cfg: model
+    loop = asyncio.get_running_loop()
+    caller, saved, release = threading.get_ident(), asyncio.Event(), threading.Event()
+    save = research.data.save
+
+    def persist(job, **kwargs):
+        assert threading.get_ident() != caller
+        result = save(job, **kwargs)
+        if job["status"] == "completed":
+            loop.call_soon_threadsafe(saved.set)
+            assert release.wait(2)
+        return result
+
+    monkeypatch.setattr(research.data, "save", persist)
+    try:
+        await research.launch(job)
+        await asyncio.wait_for(saved.wait(), timeout=1)
+        with pytest.raises(ValueError, match="尚未送达"):
+            await research.destroy(job, require_delivered=True)
+        pause = asyncio.create_task(research.pause(job))
+        await asyncio.sleep(0)
+        assert not pause.done()
+        release.set()
+        await pause
+        assert research.data.job(job)["status"] == "completed"
+        assert [p["content"] for p in research.data.inbox(sid)] == ["标题已核对。"]
+        assert len(research.data.trace(job)) == len(model.requests) == 1
+        assert model.closed
+        await research.destroy(job)
+        assert research.data.inbox(sid) == []
+    finally:
+        release.set()
         await research.close()
 
 
@@ -1552,7 +1695,7 @@ async def test_novel_web_revocation_cancels_inflight_tool_and_keeps_frozen_sourc
     config = research.snapshot_config(sid)
     old, _ = research.data.create(sid, "web", 1, "", "问钟声", "", config)
     try:
-        research.launch(old)
+        await research.launch(old)
         await asyncio.wait_for(entered.wait(), 1)
         source = uid()
         metadata = import_file(store.root, source, io.BytesIO("钟声来自旧港。".encode()), "原著.txt")
@@ -1564,7 +1707,7 @@ async def test_novel_web_revocation_cancels_inflight_tool_and_keeps_frozen_sourc
         assert research.data.job(mixed)["source"] == source
         assert research.data.job(mixed)["web_guidance"] == "优先作者网站"
 
-        await research.cancel_paused(research.data.configure(sid, 3, web_enabled=False))
+        await research.configure(sid, 3, web_enabled=False)
         paused = research.data.job(old)
         assert cancelled.is_set() and paused["status"] == "paused" and paused["requests"] == 1
         assert paused["progress"]["pending"]
@@ -1572,10 +1715,10 @@ async def test_novel_web_revocation_cancels_inflight_tool_and_keeps_frozen_sourc
         stale["status"] = "completed"
         assert not research.data.save(stale, mail={"kind": "report", "content": "迟到", "operation": "late"})
         with pytest.raises(ValueError, match="重新开启联网"):
-            research.launch(old)
+            await research.launch(old)
         research.data.configure(sid, 4, web_enabled=True)
         assert research.data.job(old)["status"] == "paused"
-        research.launch(old)
+        await research.launch(old)
         await research.tasks[old]
         assert research.data.job(old)["status"] == "completed"
         assert json.loads(investigator.requests[-1]["messages"][1]["content"])["web_guidance"] == guidance

@@ -95,6 +95,9 @@ class ContextOperations:
         return bind_adapter(self.store.session_settings(sid).for_role("story"), self.store, "story", sid)
 
     def start(self, sid, request):
+        return self.launch(self.accept(sid, request))
+
+    def accept(self, sid: str, request: ContextOperationRequest) -> tuple[dict, bool]:
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             session = db.execute(
@@ -114,7 +117,7 @@ class ContextOperations:
                     or previous["expected_revision"] != request.expected_revision
                 ):
                     raise Conflict("相同操作 ID 不能用于不同上下文请求")
-                return self.get(previous["id"])
+                return self.get(previous["id"]), False
             if request.kind == "compact" and session["context_strategy"] != "openai_compact":
                 raise ValueError("请先切换为云端 compact 模式")
             if not session["head"]:
@@ -148,9 +151,21 @@ class ContextOperations:
                 ),
             )
             db.execute("UPDATE sessions SET opening_locked=1 WHERE id=? AND opening_locked=0", (sid,))
-        return self._launch(oid)
+        return self.get(oid), True
 
-    def _launch(self, oid):
+    def _stop_queued(self, oid: str) -> None:
+        with self.store.connection() as db:
+            db.execute(
+                "UPDATE context_operations SET status='cancelled',error=? WHERE id=? AND status='queued'",
+                ("整理已取消，原上下文保持不变", oid),
+            )
+
+    def launch(self, accepted: tuple[dict, bool]) -> dict:
+        operation, created = accepted
+        if not created:
+            return operation
+        oid = operation["id"]
+
         def finished(task):
             # A failed attempt can be resumed while its provider is closing.
             # Its callback must never retire the new task under the same ID.
@@ -159,16 +174,11 @@ class ContextOperations:
             del self.tasks[oid]
             if task.cancelled():
                 # Cancellation before run() first executes bypasses its handlers.
-                with self.store.connection() as db:
-                    db.execute(
-                        "UPDATE context_operations SET status='cancelled',error=? "
-                        "WHERE id=? AND status='queued'",
-                        ("整理已取消，原上下文保持不变", oid),
-                    )
+                self._stop_queued(oid)
 
         self.tasks[oid] = asyncio.create_task(self.run(oid))
         self.tasks[oid].add_done_callback(finished)
-        return self.get(oid)
+        return operation
 
     def save(self, sid, oid, payload, *, status="running", error=None, cache=None):
         with self.store.connection() as db:
@@ -183,7 +193,9 @@ class ContextOperations:
                 self.store.story_cache.finish(db, sid, oid, status)
 
     async def run(self, oid):
-        op = self.get(oid, private=True)
+        op = await asyncio.to_thread(self.get, oid, private=True)
+        if op["status"] != "queued":
+            return  # A stop can reach SQLite between admission and registration.
         payload = op["payload"]
         provider = None
         sid = op["session"]
@@ -194,7 +206,7 @@ class ContextOperations:
             source_settings = payload.get("source_settings")
             if source_settings is None:
                 raise Conflict("无法核对旧整理记录的原始设置，请重新发起整理")
-            settings = self._settings(sid)
+            settings = await asyncio.to_thread(self._settings, sid)
             if _settings_identity(settings) != source_settings:
                 raise Conflict("整理设置或官方连接与原记录不匹配，请重新发起整理")
             strategy = "new_context" if op["kind"] == "enable_local" else "openai_compact"
@@ -363,17 +375,24 @@ class ContextOperations:
                 await provider.close()
 
     async def cancel(self, oid):
+        if oid not in self.tasks:
+            await run_io(self._stop_queued, oid)
         if oid in self.tasks:
             self.tasks[oid].cancel()
             await asyncio.gather(self.tasks[oid], return_exceptions=True)
-        return self.get(oid)
+        return await asyncio.to_thread(self.get, oid)
 
     def resume(self, oid):
-        op = self.get(oid)
-        if op["status"] not in ("error", "cancelled", "interrupted"):
-            raise Conflict("此操作不可恢复")
+        return self.launch(self.accept_resume(oid))
+
+    def accept_resume(self, oid: str) -> tuple[dict, bool]:
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            op = db.execute("SELECT session,status FROM context_operations WHERE id=?", (oid,)).fetchone()
+            if op is None:
+                raise NotFound("上下文操作不存在")
+            if op["status"] not in ("error", "cancelled", "interrupted"):
+                raise Conflict("此操作不可恢复")
             if db.execute(
                 "SELECT 1 FROM turns WHERE session=? AND status IN ('queued','running','awaiting_review')",
                 (op["session"],),
@@ -385,7 +404,7 @@ class ContextOperations:
             ).fetchone():
                 raise Conflict("此对话已有上下文操作")
             db.execute("UPDATE context_operations SET status='queued',error=NULL WHERE id=?", (oid,))
-        return self._launch(oid)
+        return self.get(oid), True
 
     async def close(self):
         tasks = list(self.tasks.values())

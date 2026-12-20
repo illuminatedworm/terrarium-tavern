@@ -274,6 +274,59 @@ async def test_compact_round_trip_preserves_notes_replays_old_tools_and_never_ex
         await service.close()
 
 
+async def test_context_queue_registers_once_after_request_disconnect(tmp_path, monkeypatch):
+    import threading
+
+    from tavern.core.models import SessionCreate
+
+    app = create_app(tmp_path)
+    store, service = app.state.store, app.state.service
+    card = store.import_card(b'{"name":"fixture","first_mes":"opening"}')
+    session = store.new_session(SessionCreate(card_id=card["id"], channel_origin="chatgpt"))
+    operations = service.context_operations
+    base = f"/api/sessions/{session['id']}/context-operations"
+    endpoint = next(r.endpoint for r in app.routes if r.path == "/api/sessions/{sid}/context-operations")
+    request = ContextOperationRequest(kind="enable_compact", operation_id="one", expected_revision=0)
+    loop, thread = asyncio.get_running_loop(), threading.get_ident()
+    queued, release = asyncio.Event(), threading.Event()
+    launched = []
+    accept = operations.accept
+
+    def paused_accept(*args):
+        assert threading.get_ident() != thread
+        accepted = accept(*args)
+        loop.call_soon_threadsafe(queued.set)
+        assert release.wait(timeout=1)
+        return accepted
+
+    async def observe(oid):
+        launched.append(oid)
+        await asyncio.Future()
+
+    monkeypatch.setattr(operations, "accept", paused_accept)
+    monkeypatch.setattr(operations, "run", observe)
+    submitting = asyncio.create_task(endpoint(session["id"], request))
+    try:
+        await asyncio.wait_for(queued.wait(), 1)
+        submitting.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await submitting
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            same = (await client.post(base, json=request.model_dump())).json()
+            assert launched == [same["id"]]
+            result = (await client.post(f"{base}/{same['id']}/cancel")).json()
+            assert result["status"] == "cancelled"
+            assert (await client.post(f"{base}/{same['id']}/resume")).json()["status"] == "queued"
+            assert launched == [same["id"], same["id"]]
+    finally:
+        release.set()
+        await asyncio.gather(submitting, return_exceptions=True)
+        await service.close()
+
+
 async def test_cancelled_replay_is_resumable_and_blocks_story_requests(tmp_path):
     store, _, _ = connected_store(tmp_path)
     session = long_story(store)

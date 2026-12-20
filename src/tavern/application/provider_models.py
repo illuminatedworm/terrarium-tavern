@@ -5,6 +5,7 @@ import time
 
 import httpx
 
+from tavern.core.async_io import run_io
 from tavern.core.cache_policy import API_MODES, endpoint, fingerprint
 from tavern.scripting.genai_transport import GenAITransport
 from tavern.scripting.http_errors import response_error, upstream_message
@@ -48,8 +49,8 @@ def register_model_routes(app, store):
         # This reads local protocol rules only, without refreshing a paid provider.
         return reasoning_capabilities(api_mode, model, official_api=official_api)
 
-    def connection(profile):
-        document = store.settings_document()
+    def connection(profile, db=None):
+        document = store.settings_document(db=db)
         config = document.shared
         provider = next((p for p in config.providers if p.id == profile.provider_id), None)
         if provider is None:
@@ -58,16 +59,17 @@ def register_model_routes(app, store):
             from tavern.chatgpt import API_ROOT
 
             url = API_ROOT + "/models"
+            generation = store.chatgpt.generation(provider.chatgpt_account_id)
             key = "provider_models:" + fingerprint(
                 [
                     provider.id,
                     url,
                     "chatgpt_subscription_v2",
                     provider.chatgpt_account_id,
-                    store.chatgpt.generation(provider.chatgpt_account_id),
+                    generation,
                 ]
             )
-            return document, provider, url, key
+            return document, provider, url, key, generation
         url = endpoint(
             provider.base_url,
             "responses" if provider.auth_mode == "openai_api_key" else profile.api_mode,
@@ -81,12 +83,12 @@ def register_model_routes(app, store):
             [provider.id, provider.base_url, fingerprint(provider.api_key)]
             + ([provider.auth_mode] if provider.auth_mode == "openai_api_key" else [])
         )
-        return document, provider, url, key
+        return document, provider, url, key, None
 
     @app.get("/api/settings/models")
-    async def cached_models(provider_id: str, api_mode: ApiMode = "chat_completions", api_path: str = ""):
+    def cached_models(provider_id: str, api_mode: ApiMode = "chat_completions", api_path: str = ""):
         profile = ModelProfile(provider_id=provider_id, api_mode=api_mode, api_path=api_path)
-        document, provider, _, key = connection(profile)
+        document, provider, _, key, generation = connection(profile)
         with store.connection() as db:
             row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
             if row is None and provider.auth_mode == "api_key":
@@ -97,19 +99,33 @@ def register_model_routes(app, store):
                 ).fetchall()
                 if rows:
                     row = max(rows, key=lambda item: json.loads(item[0]).get("updated_at") or 0)
-                    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", (key, row[0]))
+                    # An explicit refresh can win while legacy entries are being read.
+                    if not db.execute(
+                        "INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)", (key, row[0])
+                    ).rowcount:
+                        row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         result = json.loads(row[0]) if row else {"models": [], "updated_at": None}
         if provider.auth_mode == "chatgpt_subscription" and row:
             store.chatgpt.remember_models(
                 provider.chatgpt_account_id,
-                store.chatgpt.generation(provider.chatgpt_account_id),
+                generation,
                 result.get("model_details", []),
             )
         return result
 
+    def save_catalog(profile, key, result, changed):
+        encoded = json.dumps(result, ensure_ascii=False)
+        with store.connection() as db:
+            # Recheck after acquiring the writer. Settings can change while a
+            # catalogue download or a concurrent long transaction is in flight.
+            db.execute("BEGIN IMMEDIATE")
+            if connection(profile, db)[3] != key:
+                raise ValueError(changed)
+            db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", (key, encoded))
+
     @app.post("/api/settings/models")
     async def refresh_models(profile: ModelProfile, media: bool = False):
-        document, provider, url, key = connection(profile)
+        document, provider, url, key, _ = await run_io(connection, profile)
         config = document.shared
         if media:
             from tavern.media.transport import api_root
@@ -120,14 +136,7 @@ def register_model_routes(app, store):
             url = api_root({"base_url": provider.base_url, "api_path": profile.api_path}) + "/models"
         if provider.auth_mode == "chatgpt_subscription":
             result = await subscription_models(store.chatgpt, provider, url)
-            # Reauthorization/exit while listing must not publish an obsolete account catalogue.
-            if connection(profile)[3] != key:
-                raise ValueError("ChatGPT 账号已改变，请重新更新模型列表")
-            with store.connection() as db:
-                db.execute(
-                    "INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
-                    (key, json.dumps(result, ensure_ascii=False)),
-                )
+            await run_io(save_catalog, profile, key, result, "ChatGPT 账号已改变，请重新更新模型列表")
             return result
         mode = "responses" if provider.auth_mode == "openai_api_key" else profile.api_mode
         headers = (
@@ -186,13 +195,7 @@ def register_model_routes(app, store):
         except json.JSONDecodeError:
             raise ValueError("模型接口未返回有效的 JSON") from None
         # Only a successful refresh replaces the previous list (including an empty list).
-        if connection(profile)[3] != key:
-            raise ValueError("供应商连接已改变，请重新更新模型列表")
-        with store.connection() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)",
-                (key, json.dumps(result, ensure_ascii=False)),
-            )
+        await run_io(save_catalog, profile, key, result, "供应商连接已改变，请重新更新模型列表")
         return result
 
 

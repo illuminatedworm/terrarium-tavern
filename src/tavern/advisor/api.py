@@ -51,7 +51,7 @@ def register_routes(app, advisor):
         return advisor.public(sid, reader=reader)
 
     @app.get("/api/advisor-runs/{rid}")
-    async def run(rid: str):
+    def run(rid: str):
         return advisor.data.run(rid)
 
     @app.post("/api/advisor-runs/{rid}/cancel")

@@ -16,7 +16,7 @@ from tavern.core.story_segments import split_segments
 from tavern.scripting.runtime import ScriptRuntime
 from tavern.scripting.story_display import transform_display
 from tavern.storage.snapshot_documents import SnapshotDocuments
-from tavern.storage.store import dump, uid
+from tavern.storage.store import Conflict, dump, uid
 from tavern.story.agent import StoryAgent
 from tavern.story.delivery import StoryFormat
 from tavern.story.lore import RetrievalLane
@@ -94,18 +94,27 @@ class StoryRuntime:
         if status == "awaiting_review":
             await run_io(self.store.reject_review, tid)
 
-    async def initialize_session(self, sid):
+    async def initialize_session(self, sid: str, *, created: dict | None = None) -> dict:
         from tavern.scripting.opening import prepare_opening
 
-        session = self.store.session(sid)
-        new_opening = session["revision"] == 0 and not session["snapshot"]["state"]
-        card = self.store.session_card(sid)
+        session = created if created is not None else await run_io(self.store.session, sid)
         greeting = await prepare_opening(
-            self.runtime, self.dependencies, session, card, session["messages"][-1]
+            self.runtime, self.dependencies, session, session["card_data"], session["messages"][-1]
         )
+        return await run_io(self._publish_opening, sid, session, greeting)
+
+    def _publish_opening(self, sid: str, session: dict, greeting: dict) -> dict:
+        new_opening = session["revision"] == 0 and not session["snapshot"]["state"]
         variables = greeting["snapshot"]["state"].get("stat_data")
         has_variables = isinstance(variables, dict) and any(key not in STATE_METADATA for key in variables)
         with self.store.connection() as db:
+            # Script initialization can yield to another client or a first model task.
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(
+                "SELECT 1 FROM sessions WHERE id=? AND head=? AND revision=? AND opening_locked=0",
+                (sid, greeting["id"], session["revision"]),
+            ).fetchone():
+                raise Conflict("对话已改变或开场白已锁定，未覆盖当前进度")
             db.execute(
                 "UPDATE messages SET snapshot=?,model=?,display=? WHERE id=?",
                 (

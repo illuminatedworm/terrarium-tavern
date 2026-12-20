@@ -8,6 +8,7 @@ import time
 from pydantic import ValidationError
 
 from tavern.conversation.compaction import checkpoint_items, opaque_message
+from tavern.core.async_io import run_io, settled_call
 from tavern.core.context_usage import context_overflow, context_usage, exceeds
 from tavern.core.message_adapter import provider_messages
 from tavern.core.model_view import HANDLE, ModelView
@@ -33,6 +34,7 @@ class NovelWorker:
         self.request_context = request_context
         self.trace = [r["message"] for r in self.data.trace(job["id"])]
         self.tick = time.monotonic()
+        self.started = self.tick - job["elapsed"]
         instructions = [SYSTEM]
         task = {
             "question": job["task"],
@@ -90,22 +92,31 @@ class NovelWorker:
 
     def live_elapsed(self):
         """Elapsed including the still-unsaved stretch of an in-flight request, for display only."""
-        return self.job["elapsed"] + time.monotonic() - self.tick
+        return time.monotonic() - self.started
 
     def account_time(self):
         now = time.monotonic()
         self.job["elapsed"] += now - self.tick
         self.tick = now
 
-    def save(self, *, message=None, mail=None):
+    async def save(self, *, message=None, mail=None):
         self.account_time()
         self.job["progress"]["reserved_references"] = sorted(self.view.reserved)
         self.job["progress"]["routing"] = self.request_context.saved().get("routing", {})
-        if not self.data.save(self.job, message=message, mail=mail):
+        saved, cancelled = await settled_call(self.data.save, self.job, message=message, mail=mail)
+        if not saved:
             raise asyncio.CancelledError
         if message is not None:
             self.trace.append(message)
         self.service.notify()
+        if cancelled is not None:
+            raise cancelled
+        # An authorization change can have committed in another thread while
+        # its caller is still about to cancel this worker on the server loop.
+        # Do not start the next provider or web call in that gap.
+        if self.service.dispatch_lock.locked():
+            async with self.service.dispatch_lock:
+                pass
 
     def messages(self):
         context = self.job["progress"].get("context", {})
@@ -121,17 +132,17 @@ class NovelWorker:
         body = [m for m in self.trace[context.get("through", 0) :] if not m.get("_novel_compaction")]
         return self.view.messages([*self.header, *prefix, *body])
 
-    def slot(self):
+    async def slot(self):
         self.account_time()
         if self.job["requests"] >= self.job["config"]["max_requests"]:
             raise ValueError("调查者模型请求额度已耗尽；保留部分过程，追问和恢复不会重置额度")
         if self.job["elapsed"] >= self.job["config"]["timeout_seconds"]:
             raise ValueError("调查者累计运行时限已耗尽")
         self.job["requests"] += 1
-        self.save()  # Reserve before network IO; a restart cannot refund a potentially billed request.
+        await self.save()  # Reserve before network IO. A restart cannot refund a potentially billed request.
 
     async def request(self, provider, messages, *, compact=False):
-        self.slot()
+        await self.slot()
         provider.operation_purpose = "novel_maintenance" if compact else "novel_research"
         cloud = compact and self.job["config"]["channel"] == "chatgpt"
         response = await provider.chat_complete(
@@ -149,7 +160,7 @@ class NovelWorker:
             ),
         )
         usage = getattr(provider, "last_usage", None) or getattr(response, "usage", None) or {}
-        self.record_usage(usage)
+        await self.record_usage(usage)
         completion = getattr(provider, "last_completion", None)
         if completion and completion.action == "incomplete":
             raise ValueError(completion_message("资料调查响应未完整结束，进度保留", completion))
@@ -157,7 +168,7 @@ class NovelWorker:
             raise ValueError("资料调查响应被截断或过滤，未保存为报告")
         return response
 
-    def record_usage(self, usage, *, failed=False):
+    async def record_usage(self, usage, *, failed=False):
         measured = observed_usage(usage, self.cfg.api_mode)
         for key in ("tokens", "output_tokens", "thinking_tokens", "cached_input_tokens"):
             value = measured.get(key)
@@ -165,7 +176,7 @@ class NovelWorker:
                 self.job["usage"][key] = self.job["usage"].get(key, 0) + value
         if not failed:
             self.job["progress"]["latest_usage"] = measured
-        self.save()
+        await self.save()
 
     async def compact(self, provider):
         context = self.job["progress"].get("context", {})
@@ -219,7 +230,7 @@ class NovelWorker:
             "checkpoint": checkpoint,
             "origin": response_origin(self.cfg),
         }
-        self.save(
+        await self.save(
             message={
                 "role": "system",
                 "content": summary or "已完成云端压缩；完整阅读过程仍可回查。",
@@ -281,39 +292,48 @@ class NovelWorker:
             message = {"role": "tool", "tool_call_id": call["id"], "content": dump(result)}
             if self.web_sources:
                 message["web_sources"] = self.web_sources
-            self.save(message=message, mail=mail)
+            if len(returned) == len(pending["tool_calls"]):
+                # The last result and the completed pairing share one checkpoint.
+                self.job["progress"].pop("pending")
+                self.job["progress"].pop("returned")
+                await self.save(message=message, mail=mail)
+                return
+            await self.save(message=message, mail=mail)
+        # An older checkpoint may already contain all the results.
         self.job["progress"].pop("pending", None)
         self.job["progress"].pop("returned", None)
-        self.save()
+        await self.save()
 
     async def run(self, provider):
         configure_operation(provider, self.request_context, lambda *_: None, "novel_research")
         provider.failed_usage_capture = lambda payload: self.record_usage(payload["usage"], failed=True)
         await self.execute_pending()
         while True:
-            incoming = self.data.receive_worker(self.job)
+            incoming = await run_io(self.data.receive_worker, self.job)
             self.trace.extend(incoming)
             if self.job["progress"].get("reported"):
                 self.job["status"] = "completed"
-                self.save()
+                await self.save()
                 return
             if self.job["progress"].get("waiting_for_answer") and not incoming:
                 self.job["status"] = "waiting"
-                self.save()
+                await self.save()
                 return
             self.job["status"] = "running"
-            messages = self.messages()
-            usage = context_usage(messages, self.cfg, self.definitions, purpose="novel_research")
+            messages = await run_io(self.messages)
+            usage = await run_io(
+                context_usage, messages, self.cfg, self.definitions, purpose="novel_research"
+            )
             if exceeds(usage, self.cfg.context_tokens * 0.85):
                 await self.compact(provider)
-                messages = self.messages()
+                messages = await run_io(self.messages)
             try:
                 response = await self.request(provider, messages)
             except Exception as error:
                 # Only an explicit context-size rejection authorizes this one compaction retry.
                 if not context_overflow(error) or not await self.compact(provider):
                     raise
-                response = await self.request(provider, self.messages())
+                response = await self.request(provider, await run_io(self.messages))
             calls = getattr(provider, "last_tool_calls", []) or []
             used = {call["id"] for message in self.trace for call in message.get("tool_calls", [])}
             if (
@@ -336,20 +356,20 @@ class NovelWorker:
             assistant["_response_digest"] = message_digest(assistant)
             if calls:
                 self.job["progress"]["pending"] = assistant
-                self.save(message=assistant)
+                await self.save(message=assistant)
                 await self.execute_pending()
                 if self.job["status"] == "waiting":
                     return
                 continue
             completion = getattr(provider, "last_completion", None)
             if completion and completion.action != "end":
-                self.save(message=assistant)
+                await self.save(message=assistant)
                 continue
             if not isinstance(text, str) or not text.strip():
                 raise ValueError("调查者未返回非空报告，进度保留")
             self.job["status"] = "completed"
             self.job["progress"]["reported"] = True
-            self.save(
+            await self.save(
                 message=assistant,
                 mail={
                     "kind": "report",
@@ -359,7 +379,7 @@ class NovelWorker:
             )
             # A message arriving during the final request starts another exchange,
             # never changes that already-completed response or loses the queued follow-up.
-            incoming = self.data.receive_worker(self.job)
+            incoming = await run_io(self.data.receive_worker, self.job)
             if not incoming:
                 return
             self.trace.extend(incoming)

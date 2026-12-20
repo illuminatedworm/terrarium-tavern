@@ -181,3 +181,54 @@ async def test_opening_save_cannot_overwrite_failed_or_concurrent_work(tmp_path)
         release.set()
         await advisor.close()
         await service.close()
+
+
+async def test_failed_opening_discards_only_untouched_new_sessions(tmp_path, monkeypatch):
+    import threading
+
+    from tests.backend.test_story import ScriptHost
+
+    app = create_app(tmp_path)
+    store, service = app.state.store, app.state.service
+    card = store.import_card(b'{"name":"fixture","first_mes":"opening"}')
+    thread, create = threading.get_ident(), store.new_session
+
+    def create_in_worker(options):
+        assert threading.get_ident() != thread
+        return create(options)
+
+    monkeypatch.setattr(store, "new_session", create_in_worker)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class OpeningHost(ScriptHost):
+        async def open(self, *args, **kwargs):
+            if entered.is_set():
+                raise ValueError("invalid opening")
+            entered.set()
+            await release.wait()
+            return await super().open(*args, **kwargs)
+
+    service.story.runtime = OpeningHost()
+    creating = None
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            create_request = {"card_id": card["id"]}
+            creating = asyncio.create_task(client.post("/api/sessions", json=create_request))
+            await asyncio.wait_for(entered.wait(), 1)
+            (pending,) = store.sessions()
+            sid = pending["id"]
+            tid, _ = store.create_turn(
+                sid, TurnRequest(text="continue", operation_id=uid(), expected_revision=0)
+            )
+            release.set()
+            assert (await creating).status_code == 409
+            assert store.turn_status(tid) == "queued"
+            current = store.session(sid)
+            assert current["head"] == pending["head"] and not current["opening_editable"]
+            assert (await client.post("/api/sessions", json=create_request)).status_code == 400
+            assert [s["id"] for s in store.sessions()] == [sid]
+    finally:
+        release.set()
+        if creating:
+            await asyncio.gather(creating, return_exceptions=True)
+        await service.close()
