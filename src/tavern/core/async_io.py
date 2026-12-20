@@ -3,7 +3,7 @@
 import asyncio
 import inspect
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import ParamSpec, TypeVar
 
 P = ParamSpec("P")
@@ -66,6 +66,24 @@ async def run_io(operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -
     if cancelled is not None:
         raise cancelled
     return result
+
+
+def start_queued(run: Callable[[], Awaitable[None]], cancel: Callable[[], None]) -> asyncio.Task[None]:
+    """Install cancellation handling before the caller can see the queued task."""
+
+    async def guarded() -> None:
+        try:
+            # Only this guard starts eagerly. The actual producer still
+            # starts on the next loop iteration, after registration.
+            await asyncio.sleep(0)
+            await run()
+        except asyncio.CancelledError:
+            # A synchronous done callback cannot wait for SQLite without
+            # blocking the server. Settle before joiners observe completion.
+            await run_io(cancel)
+            raise
+
+    return asyncio.Task(guarded(), loop=asyncio.get_running_loop(), eager_start=True)
 
 
 async def call_hook(callback: Callable[P, T], *args: P.args, **kwargs: P.kwargs):

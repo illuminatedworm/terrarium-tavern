@@ -222,7 +222,11 @@ async def test_native_responses_replays_exact_content_block_endpoint():
 
 
 async def test_real_http_body_transmission_persists_before_any_response(tmp_path):
+    import threading
+
     received, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    loop, thread = asyncio.get_running_loop(), threading.get_ident()
+    writing, finish_write = asyncio.Event(), threading.Event()
 
     async def handle(reader, writer):
         try:
@@ -245,21 +249,33 @@ async def test_real_http_body_transmission_persists_before_any_response(tmp_path
     cfg.base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     store, sid = Store(tmp_path), uuid4().hex
     context = operation_context(store, sid, "turn")
+    persist = context.sent_breakpoints.save
+
+    def hold_write(identity, entries):
+        assert threading.get_ident() != thread
+        loop.call_soon_threadsafe(writing.set)
+        assert finish_write.wait(2)
+        persist(identity, entries)
+
+    context.sent_breakpoints.save = hold_write
     provider = ModelTransport(
         cfg, cfg.api_key, request_context=context, http_client=httpx.AsyncClient(trust_env=False)
     )
     task = asyncio.create_task(provider.chat_complete(messages(0)))
     try:
-        await asyncio.wait_for(received.wait(), 5)
-        assert not task.done()
-        with store.connection() as db:
-            assert db.execute("SELECT count(*) FROM sent_cache_breakpoints").fetchone()[0] == 1
+        await asyncio.wait_for(asyncio.gather(received.wait(), writing.wait()), 5)
         task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        finish_write.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        with store.connection() as db:
+            assert db.execute("SELECT count(*) FROM sent_cache_breakpoints").fetchone()[0] == 1
         provider.request_context = operation_context(Store(tmp_path), sid, "retry")
         assert marked((await request_payload(provider, messages(2))), "responses") == ["block 0", "block 2"]
     finally:
+        finish_write.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         release.set()

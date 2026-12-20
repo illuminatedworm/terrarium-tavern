@@ -330,6 +330,8 @@ async def test_library_worldbook_draft_is_a_card_subset_saved_back_with_conflict
 
 
 async def test_interrupt_and_steer_abort_unexecuted_calls_without_repeating_writes(tmp_path, monkeypatch):
+    import threading
+
     store = Store(tmp_path)
     editor = CardAuthorService(store)
     wid = editor.edits.create_conversation()["id"]
@@ -338,6 +340,17 @@ async def test_interrupt_and_steer_abort_unexecuted_calls_without_repeating_writ
     entered = asyncio.Event()
     calls = []
     original = EditorTools.patch_draft
+    loop_thread, event = threading.get_ident(), editor.edits.event
+
+    def observe(rid, kind, payload, *, db=None):
+        assert threading.get_ident() != loop_thread
+        if kind == "draft_change":
+            # The draft shown on SSE must already be paired with its saved tool result.
+            assert db is not None and db.in_transaction
+            assert db.execute("SELECT 1 FROM card_author_progress WHERE run=?", (rid,)).fetchone()
+        return event(rid, kind, payload, db=db)
+
+    monkeypatch.setattr(editor.edits, "event", observe)
 
     async def hold(self, args):
         if args.card_ref == "C3" and not calls.count("resuming"):

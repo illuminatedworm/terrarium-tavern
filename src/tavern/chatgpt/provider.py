@@ -8,9 +8,8 @@ import httpx
 
 from tavern.chatgpt import API_ROOT
 from tavern.chatgpt.errors import ChatGPTError, redact, response_error
-from tavern.core.async_io import call_hook
+from tavern.core.async_io import call_hook, run_io
 from tavern.core.cache_policy import endpoint, validate_openai_cache
-from tavern.core.message_adapter import adapt_messages, adapter_snapshot
 from tavern.core.usage import observed_usage
 from tavern.scripting.model_stream import StreamState
 from tavern.scripting.model_transport import ModelTransport
@@ -222,10 +221,9 @@ class ChatGPTProvider(ModelTransport):
                 self.account_id, use_proxy=self.settings.use_proxy, generation=self.generation
             )
             self.key = account["tokens"]["access_token"]
-        snapshot = adapter_snapshot(self.settings)
-        messages, _, warnings = adapt_messages(messages, self.settings, snapshot)
+        messages, revision, warnings = await run_io(self._adapt, messages)
         if self.subscription:
-            body = self._body(messages, tools, True, None, {}, kwargs)
+            body = await run_io(self._body, messages, tools, True, None, {}, kwargs)
             diagnostic = {
                 "mode": "cloud",
                 "status": "cloud",
@@ -237,30 +235,22 @@ class ChatGPTProvider(ModelTransport):
             }
         else:
             body, diagnostic, _ = await self._prepare(messages, tools, True, kwargs)
-        diagnostic.update(adapter_revision=snapshot["revision"], adapter_warnings=warnings)
+        diagnostic.update(adapter_revision=revision, adapter_warnings=warnings)
         url = endpoint(self.settings.base_url, "responses", api_path="v1")
         request = self.http.build_request(
             "POST", url, json=body, headers={"Authorization": "Bearer " + self.key}
         )
-        if not self.subscription:
-            history, identity = self._breakpoint_history(), self._breakpoint_identity()
-            sent = False
-
-            def remember_sent():
-                nonlocal sent
-                if not sent:
-                    history.remember(identity, diagnostic.get("sent_breakpoints", []))
-                    sent = True
-
-            async def trace(name, info):
-                if name in ("http11.send_request_body.complete", "http2.send_request_body.complete"):
-                    remember_sent()
-
-            request.extensions["trace"] = trace
-        await self._capture(messages, tools, body, diagnostic, str(request.url), request)
-        response = await self._failure_debug.send(self.http, request, stream=True, follow_redirects=False)
-        if not self.subscription:
-            remember_sent()
+        response = await self._dispatch(
+            request,
+            messages,
+            tools,
+            body,
+            diagnostic,
+            str(request.url),
+            track=not self.subscription,
+            stream=True,
+            follow_redirects=False,
+        )
         self._response_headers = {
             key: response.headers[key] for key in ("x-request-id", "request-id") if key in response.headers
         }

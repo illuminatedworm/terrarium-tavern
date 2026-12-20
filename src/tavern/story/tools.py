@@ -9,6 +9,7 @@ import jsonpointer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from tavern.chatgpt.models import native_tool_names
+from tavern.core.async_io import run_io
 from tavern.core.channels import provider_channel
 from tavern.core.history_refs import SOURCE_REFERENCE_LIMIT, message_at, message_ref, parse_span_ref
 from tavern.core.model_view import state_for_model
@@ -681,7 +682,7 @@ class AgentTools:
                 raise ToolError("INVALID_ARGUMENTS", owner.model_view.text(str(error))) from None
         state = owner.state
         if name in MEDIA_SPECS:
-            return owner.media.execute(name, args)
+            return await run_io(owner.media.execute, name, args)
         if name == "present_ui":
             if len(successful_specs(item["message"] for item in owner.new_trace)) >= 3:
                 raise ToolError("CONTENT_LIMIT", "本轮已接收三份图形；保留已有产物，完成正文后结束。")
@@ -772,7 +773,7 @@ class AgentTools:
             ]
             if any(tool_spec(t)["name"] in ("view_image", "generate_image") for t in owner.definitions):
                 sources = owner.source_history[span[0] - 1 : span[1]]
-                images = owner.media.historical_images([m["id"] for m in sources])
+                images = await run_io(owner.media.historical_images, [m["id"] for m in sources])
                 for item, source in zip(selected, sources, strict=True):
                     if source["id"] in images:
                         item["images"] = images[source["id"]]

@@ -70,7 +70,7 @@ def without_failed_tools(messages):
                 failed.setdefault(pending[call_id], set()).add(call_id)
                 results.add(index)
     if not failed:
-        return copy.deepcopy(messages), False
+        return messages, False
     for index, removed in failed.items():
         # A legacy finish from a failed batch cannot finalize a resumed draft.
         removed.update(
@@ -81,9 +81,10 @@ def without_failed_tools(messages):
 
     retained, changed_prefix = [], False
     for index, message in enumerate(messages):
-        item = copy.deepcopy(message)
+        item = message
         if index in failed:
             changed_prefix = True
+            item = message.copy()
             item["tool_calls"] = [call for call in item["tool_calls"] if call["id"] not in failed[index]]
             if not item["tool_calls"] and not item.get("_story_received"):
                 continue
@@ -96,7 +97,9 @@ def without_failed_tools(messages):
 
 
 def resume_progress(progress):
-    result = copy.deepcopy(load_progress(progress))
+    # The store immediately serializes this projection into the new turn.
+    # Share unchanged fields, especially the full mirror and frozen document.
+    result = load_progress(progress).copy()
     terminal_failed = False
     for message in reversed(result["continuation"]):
         if message.get("role") == "assistant":
@@ -112,7 +115,9 @@ def resume_progress(progress):
     ]
     if changed:
         # Opaque provider routing may retain the failed request prefix.
-        result.get("request_context", {}).pop("routing", None)
+        if "request_context" in result:
+            result["request_context"] = result["request_context"].copy()
+            result["request_context"].pop("routing", None)
         if terminal_failed:
             result["model_completed"] = False
         # Earlier tool errors may already have been handled by the model. They

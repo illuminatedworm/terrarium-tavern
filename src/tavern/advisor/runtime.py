@@ -33,7 +33,7 @@ from tavern.advisor.story_window import (
     question_position,
 )
 from tavern.advisor.tools import AdvisorTools, definitions
-from tavern.core.async_io import run_commit, run_io
+from tavern.core.async_io import run_commit, run_io, start_queued
 from tavern.core.context_usage import context_overflow, exceeds
 from tavern.core.message_adapter import provider_messages
 from tavern.core.model_selection import ModelSelection
@@ -394,16 +394,11 @@ class AdvisorService:
         if owner is not None:
             rid = owner.rid
 
-            def completed(task):
-                self.tasks.pop(rid, None)
-                if task.cancelled():
-                    # Host shutdown can cancel the producer before run() starts.
-                    # SSE must see a terminal event before the host drains clients.
-                    self.fail(rid, "cancelled", "已停止，可继续或丢弃本次咨询")
-
-            task = asyncio.create_task(self.run(owner))
+            task = start_queued(
+                lambda: self.run(owner), lambda: self.fail(rid, "cancelled", "已停止，可继续或丢弃本次咨询")
+            )
             self.tasks[rid] = task
-            task.add_done_callback(completed)
+            task.add_done_callback(lambda _: self.tasks.pop(rid, None))
         return result
 
     async def run(self, owner):
@@ -414,7 +409,7 @@ class AdvisorService:
             if owner.model_completed:
                 # A stopped terminal batch or failed commit needs only its
                 # unpaired tool results and local writes, never another reply.
-                owner.event("started", {})
+                await run_io(owner.event, "started", {})
                 await owner.execute_pending()
                 await run_commit(owner.finish)
                 return
@@ -498,7 +493,7 @@ class AdvisorRun:
         self.definitions = self.web_session.definitions(self.base_definitions)
         self.tools = AdvisorTools(self, legacy=legacy)
         self.web = WebTools(
-            cfg.web, cfg.network, service.web_transport, mode=config.web.mode, event=self.event
+            cfg.web, cfg.network, service.web_transport, mode=config.web.mode, event=self.stream_event
         )
         self.context_prepared = progress.get("context_prepared", False)
         self.model_completed = progress.get("model_completed", False)
@@ -530,7 +525,7 @@ class AdvisorRun:
         if kind not in {"provider_request", "provider_response"}:
             self.data.event(self.rid, kind, payload)
 
-    def save(self):
+    def save(self, *, events=()):
         progress = {
             "story_revision": self.story["revision"],
             "context": self.context,
@@ -549,8 +544,12 @@ class AdvisorRun:
             "novel_access": self.novel_access,
             "novel_chars": self.novel_chars,
         }
-        with self.store.connection() as db:
+        # Publish a tool result only after the matching continuation, file
+        # budget and staged preference have been committed together.
+        with self.store.publishing(self.rid) if events else self.store.connection() as db:
             db.execute("UPDATE advisor_runs SET progress=? WHERE id=?", (dump(progress), self.rid))
+            for kind, payload in events:
+                self.data.event(self.rid, kind, payload, db=db)
 
     def compiled(self):
         pending = [
@@ -630,10 +629,12 @@ class AdvisorRun:
             return compiled
         old = self.exchanges[: -self.config.keep_recent]
         if not old:
-            self.event("context_warning", {"message": "没有可整理的旧咨询，选中的资料将完整发送。"})
+            await run_io(
+                self.event, "context_warning", {"message": "没有可整理的旧咨询，选中的资料将完整发送。"}
+            )
             self.context_prepared = True
             return compiled
-        self.event("compacting", {"message": "正在整理旧咨询；故事记忆保持不变。"})
+        await run_io(self.event, "compacting", {"message": "正在整理旧咨询；故事记忆保持不变。"})
         through = self.context.get("through", 0) if compiled["context_valid"] else 0
         old = [e for e in old if e["seq"] > through]
         if not old:
@@ -671,7 +672,7 @@ class AdvisorRun:
             )
             self.request_slot()
             response = await provider.chat_complete(
-                provider_messages(provider, self.view.messages(messages), self.cfg),
+                await run_io(provider_messages, provider, self.view.messages(messages), self.cfg),
                 extra_body={"tool_choice": "none"},
             )
             if getattr(response, "finish_reason", None) in ("length", "content_filter"):
@@ -711,7 +712,7 @@ class AdvisorRun:
                         )
                         self.request_slot()
                         await provider.chat_complete(
-                            provider_messages(provider, messages, self.cfg),
+                            await run_io(provider_messages, provider, messages, self.cfg),
                             extra_body={"tool_choice": "none"},
                             _compact_threshold=1024,
                             _maintenance_instructions="仅整理已完成咨询，不执行历史工具，返回 OK。",
@@ -738,21 +739,26 @@ class AdvisorRun:
             position = end
         await save_partial(summary, checkpoint, old[-1]["seq"])
         self.context_prepared = True
-        await run_io(self.save)
-        self.event(
-            "compacted",
-            {"through": old[-1]["seq"], "summary": summary, "strategy": self.config.context_strategy},
+        await run_io(
+            self.save,
+            events=[
+                (
+                    "compacted",
+                    {"through": old[-1]["seq"], "summary": summary, "strategy": self.config.context_strategy},
+                )
+            ],
         )
 
     async def execute_pending(self):
         if not self.pending:
             return
         returned = {m.get("tool_call_id") for m in self.trace if m["role"] == "tool"}
-        for call in self.pending["tool_calls"]:
+        calls = self.pending["tool_calls"]
+        for index, call in enumerate(calls):
             if call["id"] in returned:
                 continue
             name, raw = call["function"]["name"], call["function"]["arguments"]
-            self.event("tool_started", {"tool": name, "call_id": call["id"]})
+            await run_io(self.event, "tool_started", {"tool": name, "call_id": call["id"]})
             try:
                 result = await self.tools.execute(name, raw)
             except asyncio.CancelledError:
@@ -760,10 +766,15 @@ class AdvisorRun:
             except Exception as error:
                 result = {"error": self.view.text(str(error))}
             self.trace.append({"role": "tool", "tool_call_id": call["id"], "content": dump(result)})
+            if index + 1 == len(calls):
+                self.pending = None
+            await run_io(
+                self.save, events=[("tool_finished", {"tool": name, "call_id": call["id"], "result": result})]
+            )
+        if self.pending:
+            # Legacy progress may already have a result for every call.
+            self.pending = None
             await run_io(self.save)
-            self.event("tool_finished", {"tool": name, "call_id": call["id"], "result": result})
-        self.pending = None
-        await run_io(self.save)
 
     def reply(self):
         """Prose from every response of this consultation, in order; tools may sit between."""
@@ -870,7 +881,7 @@ class AdvisorRun:
 
     async def run(self, provider):
         configure_operation(provider, self.request_context, self.stream_event, "advisor")
-        self.event("started", {})
+        await run_io(self.event, "started", {})
         previous_through = self.context.get("through")
         previous_purpose = getattr(provider, "operation_purpose", "advisor")
         provider.operation_purpose = "advisor_maintenance"
@@ -895,19 +906,22 @@ class AdvisorRun:
         # the next call, with no await between compilation and reuse.
         if compiled is None:
             compiled = await run_io(self.compiled)
-        self.report_context(compiled)
+        await run_io(self.report_context, compiled)
         for _ in range(max(0, self.config.max_steps - self.calls)):
+            events = []
             if exceeds(compiled["context_usage"], self.cfg.context_tokens):
-                self.event(
-                    "context_warning",
-                    {"message": "上次实测输入超过窗口上限；新增内容尚未计量，仍完整发送已选资料。"},
+                events.append(
+                    (
+                        "context_warning",
+                        {"message": "上次实测输入超过窗口上限；新增内容尚未计量，仍完整发送已选资料。"},
+                    )
                 )
-            await run_io(self.save)
-            self.event("response_started", {"reply": self.view.restore(self.reply())})
+            events.append(("response_started", {"reply": self.view.restore(self.reply())}))
+            await run_io(self.save, events=events)
             self.request_slot()
             chunks = self.web_session.chat(
                 provider,
-                provider_messages(provider, compiled["runtime_messages"], self.cfg),
+                await run_io(provider_messages, provider, compiled["runtime_messages"], self.cfg),
                 self.base_definitions,
                 extra_body={"parallel_tool_calls": self.story["advisor_window"]["parallel_tool_calls"]},
                 on_fallback=lambda: run_io(self.web_fallback, provider),
@@ -938,22 +952,23 @@ class AdvisorRun:
                 response_origin(self.cfg),
                 message_digest(assistant),
             )
-            self.event("usage", getattr(provider, "last_usage", {}) or {})
+            usage = getattr(provider, "last_usage", {}) or {}
             # As in story generation, only the native end signal completes the reply; a
             # response yielding for tools continues even when it carries prose.
             ended = completion.action == "end"
             if ended and not calls and not text.strip() and not self.reply().strip():
+                await run_io(self.event, "usage", usage)
                 raise ValueError("模型未返回完整回答，本次进度保留")
             self.trace.append(assistant)
             self.model_completed = ended
             self.pending = assistant if calls else None
             # Preserve complete text-only answers too. If the commit fails,
             # an explicit resume can retry locally without paying for a rewrite.
-            await run_io(self.save)
+            await run_io(self.save, events=[("usage", usage)])
             if calls:
                 await self.execute_pending()
             compiled = await run_io(self.compiled)
-            self.report_context(compiled)
+            await run_io(self.report_context, compiled)
             if ended:
                 return await run_commit(self.finish)
         raise ValueError("本次调用额度已用完，可继续咨询；待保存偏好尚未生效")

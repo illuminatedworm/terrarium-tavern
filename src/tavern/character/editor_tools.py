@@ -27,6 +27,7 @@ from tavern.character.editor_worldbook import (
     worldbook_report,
 )
 from tavern.chatgpt.models import native_tool_names
+from tavern.core.async_io import run_io
 from tavern.core.model_view import hidden_field
 from tavern.core.tokens import count_text
 from tavern.scripting.custom_tools import TEXT_EDITS, TEXT_END, custom_tool
@@ -830,13 +831,13 @@ class EditorTools(DocumentTools, PersonaTools):
 
     async def read_text_file(self, args):
         result = await asyncio.to_thread(
-            read_text_file, self.file_path(args.path), args.offset, args.limit, args.encoding
+            read_text_file, await run_io(self.file_path, args.path), args.offset, args.limit, args.encoding
         )
         result["path"] = args.path
         return result
 
     async def read_document(self, args):
-        result = await read_document(self.file_path(args.path), args.offset, args.limit)
+        result = await read_document(await run_io(self.file_path, args.path), args.offset, args.limit)
         result["path"] = args.path
         return result
 
@@ -943,14 +944,16 @@ class EditorTools(DocumentTools, PersonaTools):
         }
 
     async def create_draft(self, args):
-        confirmation = self.source_message(args.confirmation_ref, "user")
+        confirmation = await run_io(self.source_message, args.confirmation_ref, "user")
         if (
             not self.owner.current_refs
             or args.confirmation_ref != self.owner.current_refs[-1]
             or confirmation.get("discarded")
         ):
             raise ValueError("制作需要本轮最新用户要求或确认的 H 编号，不能使用旧任务授权")
-        proposal = self.source_message(args.proposal_ref, "assistant") if args.proposal_ref else None
+        proposal = (
+            await run_io(self.source_message, args.proposal_ref, "assistant") if args.proposal_ref else None
+        )
         if proposal and args.direct_instruction:
             raise ValueError("已有确认方案时只传 proposal_ref，不要同时声明直接制作")
         if not proposal and not args.direct_instruction:
@@ -972,7 +975,7 @@ class EditorTools(DocumentTools, PersonaTools):
                     self.require_read(source["ref"], card_root(document) + "/" + key)
         data.update(self.view.restore(fields))
         validate_document(document)
-        ref = self.owner.edits.reserve_ref(self.owner.wid)
+        ref = await run_io(self.owner.edits.reserve_ref, self.owner.wid)
         item = {
             "ref": ref,
             "card": None,
@@ -1193,18 +1196,9 @@ class EditorTools(DocumentTools, PersonaTools):
         return {"accepted": True, "message": "交接笔记已保存，继续本轮任务"}
 
     async def search_history(self, args):
-        terms = args.query.casefold().split()
         from tavern.character.editor_attachments import file_metadata
 
-        messages = [
-            m
-            for m in self.owner.edits.messages(self.owner.wid)
-            if args.query == "*"
-            or all(
-                t in (m["content"] + " " + " ".join(f["name"] for f in m.get("attachments", []))).casefold()
-                for t in terms
-            )
-        ]
+        messages = await run_io(self.owner.edits.messages, self.owner.wid, search=(args.query, args.limit))
         return {
             "matches": [
                 {
@@ -1214,13 +1208,13 @@ class EditorTools(DocumentTools, PersonaTools):
                     "discarded": bool(m.get("discarded")),
                     "attachments": file_metadata(m.get("attachments", [])),
                 }
-                for m in messages[-args.limit :]
+                for m in messages
             ],
             "preview_only": True,
         }
 
     async def read_history(self, args):
-        message = self.source_message(args.ref)
+        message = await run_io(self.source_message, args.ref)
         from tavern.character.editor_attachments import file_metadata
 
         # Before commit, the paired results only exist in recoverable progress.
@@ -1228,7 +1222,7 @@ class EditorTools(DocumentTools, PersonaTools):
         trace = (
             self.owner.trace
             if args.ref in self.owner.current_refs
-            else self.owner.edits.message_trace(self.owner.wid, message)
+            else await run_io(self.owner.edits.message_trace, self.owner.wid, message)
         )
         directory, exchanges, calls = [], [], {}
         requested = set(args.calls)

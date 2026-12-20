@@ -95,7 +95,7 @@ class ModelTransport(BaseLLMProvider):
         self.response_capture = None
         self.failed_usage_capture: Callable[[dict], Awaitable[None] | None] | None = None
         self._prepare_story_preview({})
-        self.request_observer: Callable[[httpx.Request], None] | None = None
+        self.request_observer: Callable[[httpx.Request], Awaitable[None] | None] | None = None
         self._response_headers = {}
         self._sent_breakpoints = SentBreakpoints()
         if request_context:
@@ -458,7 +458,9 @@ class ModelTransport(BaseLLMProvider):
                             else "该模型由服务端管理缓存前缀，仅发送时效参数"
                         ),
                     )
-        body = self._body(messages, tools, stream, marker, params, kwargs)
+        # Restoring sent boundaries can read SQLite. Freeze the resulting
+        # request before measuring its actual markers.
+        body = await run_io(self._body, messages, tools, stream, marker, params, kwargs)
         if resource:
             if api == "gemini":
                 body["contents"] = body["contents"][resource["boundary"] :]
@@ -549,7 +551,7 @@ class ModelTransport(BaseLLMProvider):
                 raise cancellation
         self._request_count += 1
         if request is not None and self.request_observer is not None:
-            self.request_observer(request)
+            await call_hook(self.request_observer, request)
         if self.capture:
             # Large native continuations require a full redacted, detached log record.
             # Build it off the event loop and publish it before sending any request.
@@ -590,10 +592,44 @@ class ModelTransport(BaseLLMProvider):
             serialized = serialized.replace(self.key, "[REDACTED]")
         return json.loads(serialized)
 
+    def _adapt(self, messages):
+        snapshot = adapter_snapshot(self.settings)
+        projected, _, warnings = adapt_messages(messages, self.settings, snapshot)
+        return projected, snapshot["revision"], warnings
+
+    async def _dispatch(self, request, messages, tools, body, diagnostic, url, *, track=True, **options):
+        markers = diagnostic.get("sent_breakpoints", [])
+        sent = False
+        if track and markers:
+            history, identity = self._breakpoint_history(), self._breakpoint_identity()
+
+            async def remember_sent():
+                nonlocal sent
+                if not sent:
+                    await run_io(history.remember, identity, markers)
+                    sent = True
+
+            async def trace(name, info):
+                # Body transmission counts even if the response later fails.
+                if name in ("http11.send_request_body.complete", "http2.send_request_body.complete"):
+                    await remember_sent()
+
+            request.extensions["trace"] = trace
+        await self._capture(messages, tools, body, diagnostic, url, request)
+        response = await self._failure_debug.send(self.http, request, **options)
+        if track and markers and not sent:
+            # A custom transport may not expose HTTPcore tracing. Receiving
+            # any response also proves dispatch. We still own it on cancellation.
+            try:
+                await remember_sent()
+            except BaseException:
+                await response.aclose()
+                raise
+        return response
+
     async def _send(self, messages, tools, stream, kwargs):
         cfg, api = self.settings, self.settings.api_mode
-        snapshot = adapter_snapshot(cfg)
-        messages, _, adapter_warnings = adapt_messages(messages, cfg, snapshot)
+        messages, revision, adapter_warnings = await run_io(self._adapt, messages)
         url = endpoint(cfg.base_url, api, cfg.model, stream=stream, api_path=cfg.api_path)
         headers = (
             {"x-api-key": self.key, "anthropic-version": "2023-06-01"}
@@ -610,29 +646,9 @@ class ModelTransport(BaseLLMProvider):
             body, diagnostic, resource = await self._prepare(
                 messages, tools, stream, kwargs, fallback=fallback
             )
-            diagnostic.update(adapter_revision=snapshot["revision"], adapter_warnings=adapter_warnings)
+            diagnostic.update(adapter_revision=revision, adapter_warnings=adapter_warnings)
             request = self.http.build_request("POST", url, headers=headers, json=body)
-            history, identity = self._breakpoint_history(), self._breakpoint_identity()
-            sent = False
-
-            def remember_sent():
-                nonlocal sent
-                if not sent:
-                    history.remember(identity, diagnostic.get("sent_breakpoints", []))
-                    sent = True
-
-            async def trace(name, info):
-                # HTTPcore confirms body transmission even if reading the
-                # response later times out, fails, or is cancelled.
-                if name in ("http11.send_request_body.complete", "http2.send_request_body.complete"):
-                    remember_sent()
-
-            request.extensions["trace"] = trace
-            await self._capture(messages, tools, body, diagnostic, url, request)
-            response = await self._failure_debug.send(self.http, request, stream=stream)
-            # Custom transports may not expose HTTPcore tracing. Receiving a
-            # response still proves dispatch, regardless of status or parsing.
-            remember_sent()
+            response = await self._dispatch(request, messages, tools, body, diagnostic, url, stream=stream)
             if response.status_code < 400:
                 self._response_headers = {
                     k: response.headers[k] for k in ("request-id", "x-request-id") if k in response.headers
@@ -668,16 +684,13 @@ class ModelTransport(BaseLLMProvider):
     async def _gemini_events(self, messages, tools, stream, kwargs):
         """Use public SDK calls; only retry an explicitly rejected cache before output."""
         cfg = self.settings
-        snapshot = adapter_snapshot(cfg)
-        messages, _, warnings = adapt_messages(messages, cfg, snapshot)
+        messages, revision, warnings = await run_io(self._adapt, messages)
         fallback = None
         for attempt in range(2):
             body, diagnostic, resource = await self._prepare(
                 messages, tools, stream, kwargs, fallback=fallback
             )
-            diagnostic.update(
-                adapter_revision=snapshot["revision"], adapter_warnings=warnings, transport="google-genai"
-            )
+            diagnostic.update(adapter_revision=revision, adapter_warnings=warnings, transport="google-genai")
 
             async def capture(request):
                 await self._capture(
@@ -885,17 +898,18 @@ class ModelTransport(BaseLLMProvider):
         messages,
         on_text: Callable[[str], Awaitable[None] | None] | None,
         *,
-        on_usage: Callable[[int, dict, dict, str | None], None] | None = None,
+        on_usage: Callable[[int, dict, dict, str | None], Awaitable[None] | None] | None = None,
         **kwargs,
     ) -> ChatResponse:
         """Preview deltas without losing the authoritative response and metadata."""
         requests_before = self._request_count
         responses_before = len(self.usage_history)
 
-        def report_usage():
+        async def report_usage():
             observation = self.last_response_record.get("context_observation")
             if on_usage and len(self.usage_history) > responses_before and observation is not None:
-                on_usage(
+                await call_hook(
+                    on_usage,
                     self._request_count - requests_before,
                     self.usage_history[-1],
                     observation,
@@ -907,9 +921,9 @@ class ModelTransport(BaseLLMProvider):
         except asyncio.CancelledError:
             # Cancellation can arrive while finish() persists a completed response
             # or while the stream closes. Publish only this call's completed sample.
-            report_usage()
+            await report_usage()
             raise
-        report_usage()
+        await report_usage()
         return response
 
     async def _complete_chat(self, messages, *, on_text=None, **kwargs):

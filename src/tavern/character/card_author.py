@@ -11,7 +11,7 @@ from tavern.character.editor_config import SYSTEM as SYSTEM
 from tavern.character.editor_guides import SKILL_ENTRIES, target_labels
 from tavern.character.editor_run import EditorRun, PendingWrite
 from tavern.character.editor_runtime_config import editor_runtime_config
-from tavern.core.async_io import run_io
+from tavern.core.async_io import run_io, start_queued
 from tavern.core.models import CardAuthorRequest
 from tavern.core.provider import make_provider, require_model_connection
 from tavern.storage.store import Conflict, dump, uid
@@ -122,17 +122,12 @@ class CardAuthorService:
         if owner is None:
             return result
         rid = result["id"]
-        task = asyncio.create_task(self.run(rid, owner))
+        task = start_queued(
+            lambda: self.run(rid, owner),
+            lambda: self.edits.stop_run(rid, "cancelled", "已停止，可继续或丢弃本轮"),
+        )
         self.tasks[rid] = task
-
-        def finished(done):
-            self.tasks.pop(rid, None)
-            # Host shutdown can cancel a queued task before run() starts.
-            # Its own cancellation handler cannot then release the workspace.
-            if done.cancelled():
-                self.edits.stop_run(rid, "cancelled", "已停止，可继续或丢弃本轮")
-
-        task.add_done_callback(finished)
+        task.add_done_callback(lambda _: self.tasks.pop(rid, None))
         return result
 
     async def cancel(self, rid):

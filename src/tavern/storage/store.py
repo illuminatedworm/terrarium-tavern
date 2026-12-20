@@ -924,23 +924,31 @@ class Store(MessageAdapters):
             ).fetchone()
             if row is None:
                 raise NotFound("会话不存在")
-            turns = [
-                dict(r)
-                for r in db.execute(
-                    "SELECT id,status,draft,error,created FROM turns WHERE session=? "
-                    "ORDER BY created DESC,rowid DESC LIMIT 10",
-                    (sid,),
-                )
-            ]
             result = dict(row)
             document = settings_document or self.settings_document(db=db)
             result["persona_data"] = json.loads(result["persona_data"])
             result["card_data"] = json.loads(result["card_data"]) if result["card_data"] else None
-            result["turns"] = turns
             if view in ("full", "reader"):
+                # These are the reader's recovery cards. Compiling a preview
+                # or a model turn never uses earlier attempts' draft text.
+                result["turns"] = [
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT id,status,draft,error,created FROM turns WHERE session=? "
+                        "ORDER BY created DESC,rowid DESC LIMIT 10",
+                        (sid,),
+                    )
+                ]
                 result["work_count"] = db.execute(
                     "SELECT count(*) FROM turns WHERE session=?", (sid,)
                 ).fetchone()[0]
+            opening_unlocked = (
+                not result["opening_locked"]
+                and not db.execute(
+                    "SELECT 1 FROM turns WHERE session=? AND status IN ('queued','running','awaiting_review')",
+                    (sid,),
+                ).fetchone()
+            )
             from tavern.novel.storage import research_enabled
 
             novel = db.execute("SELECT * FROM novel_bindings WHERE session=?", (sid,)).fetchone()
@@ -986,11 +994,10 @@ class Store(MessageAdapters):
             result["snapshot"] = new_snapshot()
             result["snapshot"]["story"]["window"]["id"] = empty_window or sid
         result["opening_editable"] = (
-            not result["opening_locked"]
+            opening_unlocked
             and len(result["messages"]) == 1
             and result["messages"][0]["role"] == "assistant"
             and result["messages"][0]["parent"] is None
-            and not any(t["status"] in ("queued", "running", "awaiting_review") for t in turns)
         )
         from tavern.story.state import read_story_state
 
@@ -1514,14 +1521,18 @@ class Store(MessageAdapters):
                                     time.time(),
                                 ),
                             )
+                        if not message.get("tool_calls"):
+                            continue
                         results = {}
-                        for following in trace[index + 1 :]:
-                            part = following["message"]
+                        # Only this batch can pair with its calls. Slicing the
+                        # entire suffix per assistant makes long resumes quadratic.
+                        for offset in range(index + 1, len(trace)):
+                            part = trace[offset]["message"]
                             if part["role"] == "assistant":
                                 break
                             if part["role"] == "tool":
                                 results[part["tool_call_id"]] = part["content"]
-                        for call_index, call in enumerate(message.get("tool_calls", [])):
+                        for call_index, call in enumerate(message["tool_calls"]):
                             activity = {
                                 "activity_id": f"call-{assistant_seq}-{call_index}",
                                 "order": assistant_seq * 10 + call_index + 1,
@@ -1594,19 +1605,22 @@ class Store(MessageAdapters):
             )
         return self.turn(tid, reader=reader)
 
-    def save_story_progress(self, tid, progress, *, required_mail: set[int] | None = None):
+    def save_story_progress(self, tid, progress, *, required_mail: set[int] | None = None, events=()):
         # Encoding a long script mirror and trace needs no database state. Only
         # publishing them and claiming their mail require the same writer lock.
         payload = dump(progress)
+        activity = [(tid, kind, dump({"purpose": "story", **item}), time.time()) for kind, item in events]
         deliveries = [
             item["message"]["_novel_mail"]
             for item in progress["new_trace"]
             if "_novel_mail" in item["message"]
         ]
         destroyed = set()
-        with self.connection() as db:
+        with self.publishing(tid) if activity else self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT OR REPLACE INTO story_progress(turn,payload) VALUES (?,?)", (tid, payload))
+            if activity:
+                db.executemany("INSERT INTO events(turn,kind,payload,created) VALUES (?,?,?,?)", activity)
             if not deliveries:
                 return destroyed
             # The trace retains previous deliveries. Probe those sequence numbers
@@ -1887,7 +1901,9 @@ class Store(MessageAdapters):
     def commit_turn(self, tid, pending):
         with self.publishing(tid) as db:
             db.execute("BEGIN IMMEDIATE")
-            turn = db.execute("SELECT * FROM turns WHERE id=?", (tid,)).fetchone()
+            # Review already loaded the pending transaction. Recheck its
+            # owner and state under the writer without fetching another copy.
+            turn = db.execute("SELECT session,status,request FROM turns WHERE id=?", (tid,)).fetchone()
             if turn is None:
                 raise NotFound("回合不存在或所属对话已删除")
             if turn["status"] == "committed":

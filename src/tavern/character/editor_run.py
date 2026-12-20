@@ -11,7 +11,7 @@ from tavern.character.editor_images import materialize_images, portrait_digest
 from tavern.character.editor_personas import apply_persona_scope
 from tavern.character.editor_tools import WRITE_TOOLS, EditorTools, tool_definitions
 from tavern.character.editor_worldbook import is_worldbook, validate_worldbook_document
-from tavern.core.async_io import run_commit, run_io
+from tavern.core.async_io import run_commit, run_io, settled_call
 from tavern.core.json_values import same_json
 from tavern.core.message_adapter import provider_messages
 from tavern.scripting.native_response import completion_message, message_digest
@@ -30,6 +30,7 @@ class EditorRun:
     def __init__(self, service, rid, workspace, cfg, request, progress):
         self.service, self.store, self.edits, self.rid = service, service.store, service.edits, rid
         self.reply_text = TextStream(lambda text, _: service.edits.event(rid, "text", {"text": text}))
+        self.draft_events = []
         self.wid, self.request, self.cfg = workspace["id"], request, cfg
         self.cache_follow = workspace["cache_follow"]
         self.files = [f for f in workspace.get("files", []) if f.get("message_ref")]
@@ -65,7 +66,7 @@ class EditorRun:
             self.cfg.network,
             service.web_transport,
             mode=self.cfg.card_author_config.web.mode,
-            event=self.event,
+            event=self.stream_event,
         )
         if progress and self.request.get("text", "").strip():
             cancel_pending_calls(self, saved)
@@ -92,6 +93,11 @@ class EditorRun:
         await run_io(self.event, kind, payload)
 
     def event(self, kind, payload):
+        if kind == "draft_change":
+            # Publish the updated draft only once its paired tool result is
+            # recoverable. One operation can change more than one card.
+            self.draft_events.append((kind, payload))
+            return
         self.edits.event(self.rid, kind, payload)
 
     @staticmethod
@@ -101,7 +107,7 @@ class EditorRun:
         history = getattr(provider, "usage_history", [])
         return copy.deepcopy(history[-1] if history else getattr(provider, "last_usage", {}) or {})
 
-    def save(self):
+    def save(self, *, events=()):
         self.edits.save_progress(
             self.wid,
             self.rid,
@@ -119,7 +125,9 @@ class EditorRun:
                 "rolled": self.rolled,
                 "web_fallback": self.web_session.failed,
             },
+            events=(*self.draft_events, *events),
         )
+        self.draft_events.clear()
 
     def web_fallback(self):
         self.definitions = self.web_session.definitions(self.base_tools)
@@ -160,7 +168,8 @@ class EditorRun:
             name, args = call["function"]["name"], call["function"]["arguments"]
             action = f"{self.rid}:{call['id']}"
             started = time.monotonic()
-            self.event(
+            await run_io(
+                self.event,
                 "tool_started",
                 {
                     "action_id": action,
@@ -179,7 +188,8 @@ class EditorRun:
                     raise ValueError("new_context 必须单独调用，当前混合批次不执行")
                 result = await self.tools.execute(name, args)
             except asyncio.CancelledError:
-                self.event(
+                await run_io(
+                    self.event,
                     "tool_finished",
                     {
                         "action_id": action,
@@ -201,31 +211,35 @@ class EditorRun:
             batch.setdefault("results", []).append(result_message)
             self.context.messages.append(result_message)
             self.trace.append(result_message)
-            # State plus paired result are one persisted fact; resumes skip it.
-            await run_io(self.save)
-            self.event(
-                "tool_finished",
-                {
-                    "action_id": action,
-                    "tool": name,
-                    "status": status,
-                    "result": encoded[:4000],
-                    "detail": result.get("error", ""),
-                    "result_truncated": len(encoded) > 4000,
-                    "duration_ms": round((time.monotonic() - started) * 1000),
-                },
-            )
+            event = {
+                "action_id": action,
+                "tool": name,
+                "status": status,
+                "result": encoded[:4000],
+                "detail": result.get("error", ""),
+                "result_truncated": len(encoded) > 4000,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            }
+            # Rollover and image replay need a durable last result before
+            # further work. Ordinary batches can clear pending in that write.
+            finished = index + 1 == len(calls) and not self.rolled and not batch.get("image_history")
+            if finished:
+                self.pending_calls = None
+            await run_io(self.save, events=[("tool_finished", event)])
+            if finished:
+                return batch["results"]
         for ref in batch.get("image_history", []):
             self.context.recall_images(ref)
         self.pending_calls = None
+        events = []
         if self.rolled:
-            self.context.rollover()
+            await run_io(self.context.rollover)
             self.persona_reads = {}
             self.rolled = False
             self.request_context.window_id = self.context.epoch
             self.cfg.cache_window = self.context.epoch
-            self.event("context_rollover", {"window": self.working["state"].get("window", 0)})
-        await run_io(self.save)
+            events.append(("context_rollover", {"window": self.working["state"].get("window", 0)}))
+        await run_io(self.save, events=events)
         return batch["results"]
 
     def archived_trace(self):
@@ -318,11 +332,34 @@ class EditorRun:
                 db=db,
             )
 
+    def _prepare_request(self):
+        messages = self.context.prepare()
+        events = []
+        if self.context.must_rollover:
+            events.append(
+                ("context_warning", {"message": "编辑上下文达到窗口上限，要求换窗；原文仍完整保留"})
+            )
+        stats = self.context.request_stats(self.context.last_usage)
+        events.extend(
+            [
+                ("model_call", {"call": self.requests, "model": self.cfg.model}),
+                ("context_stats", stats),
+            ]
+        )
+        self.save(events=events)
+        return messages, stats
+
+    def _record_usage(self, provider):
+        self.event(
+            "context_stats",
+            {**self.context.request_stats(self.context.usage()), "usage": self.usage(provider)},
+        )
+
     async def run(self, provider):
         configure_operation(provider, self.request_context, self.stream_event, "card_author")
-        self.event("started", {})
+        await run_io(self.event, "started", {})
         if self.context.reason:
-            self.event("context_baseline", self.request_context.audit())
+            await run_io(self.event, "context_baseline", self.request_context.audit())
         await self.execute_pending()
         maximum = 12 if self.legacy else self.cfg.card_author_config.max_steps
         # Text accompanying a tool call predates its result. Only a later
@@ -332,13 +369,7 @@ class EditorRun:
                 break
             self.calls += 1
             self.requests += 1
-            messages = await run_io(self.context.prepare)
-            if self.context.must_rollover:
-                self.event("context_warning", {"message": "编辑上下文达到窗口上限，要求换窗；原文仍完整保留"})
-            await run_io(self.save)
-            self.event("model_call", {"call": self.requests, "model": self.cfg.model})
-            stats = self.context.request_stats(self.context.last_usage)
-            self.event("context_stats", stats)
+            messages, stats = await run_io(self._prepare_request)
             options = {"parallel_tool_calls": False}
             if self.context.must_rollover:
                 options["tool_choice"] = {"type": "function", "function": {"name": "new_context"}}
@@ -349,17 +380,18 @@ class EditorRun:
             )
             chunks = self.web_session.chat(
                 provider,
-                provider_messages(provider, outbound, self.cfg),
+                await run_io(provider_messages, provider, outbound, self.cfg),
                 self.context.request_tools() if self.context.must_rollover else self.base_tools,
                 extra_body=options,
                 on_fallback=lambda: run_io(self.web_fallback),
             )
             text = await self.reply_text.collect(chunks)
-            self.event(
-                "context_stats",
-                {**self.context.request_stats(self.context.usage()), "usage": self.usage(provider)},
-            )
+            # Do not lose an already accepted tool batch to cancellation
+            # while its usage is being recorded. Save before executing it.
+            _, cancelled = await settled_call(self._record_usage, provider)
             calls = getattr(provider, "last_tool_calls", []) or []
+            if cancelled is not None and not calls:
+                raise cancelled
             completion = provider.last_completion
             if completion.action == "incomplete":
                 raise ValueError(completion_message("模型回复未完整结束，本轮进度保留", completion))
@@ -400,6 +432,8 @@ class EditorRun:
             self.trace.append(assistant)
             self.pending_calls = {"assistant": assistant, "results": [], "forced": self.context.must_rollover}
             await run_io(self.save)
+            if cancelled is not None:
+                raise cancelled
             results = await self.execute_pending()
             if ended:
                 errors = {

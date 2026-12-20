@@ -6,7 +6,7 @@ import copy
 from tavern.character.cards import regex_scripts
 from tavern.conversation.regeneration import turn_start
 from tavern.conversation.update_review import finish_turn
-from tavern.core.async_io import run_commit, run_io
+from tavern.core.async_io import run_commit, run_io, start_queued
 from tavern.core.cache_policy import fingerprint
 from tavern.core.errors import NotFound
 from tavern.core.model_view import STATE_METADATA
@@ -59,13 +59,12 @@ class StoryRuntime:
         record, story_format = accepted
         tid = record["id"]
         if story_format is not None:
-            self.tasks[tid] = asyncio.create_task(self.run(tid, story_format))
+            self.tasks[tid] = start_queued(
+                lambda: self.run(tid, story_format),
+                lambda: self.store.stop_turn(tid, "cancelled", "用户取消，草稿未提交", {}),
+            )
 
-            def completed(task):
-                if task.cancelled():
-                    # A task cancelled before its first step never enters _run.
-                    # Cancellation during cleanup can also get here after commit.
-                    self.store.stop_turn(tid, "cancelled", "用户取消，草稿未提交", {})
+            def completed(_):
                 for key in [k for k, v in self.tasks.items() if v.done()][:-30]:
                     self.tasks.pop(key, None)
 
@@ -90,7 +89,7 @@ class StoryRuntime:
         if task and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        status = await asyncio.to_thread(self.store.turn_status, tid)
+        status = await run_io(self.store.turn_status, tid)
         if status == "awaiting_review":
             await run_io(self.store.reject_review, tid)
 
@@ -137,33 +136,31 @@ class StoryRuntime:
         with self.retrieval.engine.dictionary.bind():
             await self._run(tid, story_format)
 
+    def _turn_input(self, tid: str):
+        with self.store.connection() as db:
+            return db.execute("SELECT session,request FROM turns WHERE id=?", (tid,)).fetchone()
+
+    def _turn_context(self, sid: str, request: TurnRequest):
+        from tavern.core.message_adapter import bind_adapter
+
+        # Resolve media and model connections from one settings revision.
+        # The runtime projection can also read the account vault.
+        document = self.store.settings_document()
+        session = self.store.session(sid, settings_document=document, for_turn=request)
+        settings = self.store.session_settings(session, document=document).for_role("story")
+        return session, bind_adapter(settings.model_copy(deep=True), self.store, "story", sid)
+
     async def _run(self, tid, story_format: StoryFormat):
         script = None
         deadline = asyncio.timeout(None)
         try:
-            with self.store.connection() as db:
-                turn = db.execute("SELECT session,request FROM turns WHERE id=?", (tid,)).fetchone()
+            turn = await run_io(self._turn_input, tid)
             if turn is None:
                 raise NotFound("回合不存在")
             await self.novel.cancel_invalidated(turn["session"])
             async with deadline:
                 request = TurnRequest.model_validate_json(turn["request"])
-                # Resolve inherited media parameters and their provider connections
-                # from the same revision, even if another window edits global settings.
-                settings_document = self.store.settings_document()
-                session = await asyncio.to_thread(
-                    self.store.session, turn["session"], settings_document=settings_document, for_turn=request
-                )
-                from tavern.core.message_adapter import bind_adapter
-
-                settings = bind_adapter(
-                    self.store.session_settings(session, document=settings_document)
-                    .for_role("story")
-                    .model_copy(deep=True),
-                    self.store,
-                    "story",
-                    session["id"],
-                )
+                session, settings = await run_io(self._turn_context, turn["session"], request)
                 deadline.reschedule(
                     asyncio.get_running_loop().time() + settings.story_config.max_duration_seconds
                 )
@@ -172,11 +169,7 @@ class StoryRuntime:
                 start = turn_start(session, request)
                 history, reused, before = start.history, start.reused_user, start.snapshot
                 request.text, request.ooc = start.text, start.ooc
-                progress = (
-                    await asyncio.to_thread(self.store.story_progress, tid)
-                    if request.resume_turn_id
-                    else None
-                )
+                progress = await run_io(self.store.story_progress, tid) if request.resume_turn_id else None
                 snapshot = copy.deepcopy(progress["snapshot"] if progress else before)
                 card = session["card_data"]
                 document = copy.deepcopy(
@@ -268,7 +261,10 @@ class StoryRuntime:
                 # script mirrors; legacy progress used the reserved mirror ID.
                 mirror["messages"][-1]["id"] = output_id
                 await script.call("update", mirror)
-                agent = StoryAgent(
+                # Construction reads the durable trace, versioned documents
+                # and request identity. Register only a fully initialized agent.
+                agent = await run_io(
+                    StoryAgent,
                     self.store,
                     tid,
                     document,
@@ -290,8 +286,8 @@ class StoryRuntime:
                 if not settings.debug_story_prefix:
                     self.prefix_debug.clear()
 
-                def observe_request(request):
-                    agent.event("story_prefix_debug", self.prefix_debug.record(request))
+                async def observe_request(request):
+                    await run_io(agent.event, "story_prefix_debug", self.prefix_debug.record(request))
 
                 text = await agent.run(
                     provider_factory=self.provider_factory,
@@ -415,4 +411,6 @@ class StoryRuntime:
                     # A card script stuck in a busy loop can block browser-context
                     # shutdown. The turn outcome is already recorded above;
                     # cleanup only reports the leak instead of rewriting it.
-                    self.store.event(tid, "runtime_warning", {"message": "卡片脚本上下文关闭超时"})
+                    await run_io(
+                        self.store.event, tid, "runtime_warning", {"message": "卡片脚本上下文关闭超时"}
+                    )

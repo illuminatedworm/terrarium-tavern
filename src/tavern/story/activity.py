@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from itertools import groupby
 from operator import itemgetter
 
+from tavern.core.async_io import call_hook
 from tavern.core.errors import NotFound
 from tavern.story.protocol import failed, succeeded
 
@@ -143,7 +144,7 @@ def observe_report_dispatch(request, reports, emit):
             await previous(name, info)
         if name in ("http11.send_request_body.complete", "http2.send_request_body.complete"):
             for item in reports:
-                emit("story_runtime", {**item, "status": "returned"})
+                await call_hook(emit, "story_runtime", {**item, "status": "returned"})
             reports.clear()  # A retry or duplicate transport notification is not a new delivery.
 
     request.extensions["trace"] = trace

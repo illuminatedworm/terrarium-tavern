@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 
+from tavern.core.async_io import call_hook
 from tavern.scripting.http_errors import DETAIL_LIMIT, upstream_detail, upstream_message
 from tavern.web.mcp import ExaMCP
 from tavern.web.results import READ_DEFAULT_LIMIT, exa_search_rows, read_result, search_result
@@ -291,7 +292,7 @@ class WebTools:
                 "auth_mode": auth_mode,
                 "action_id": f"local-web-{self.serial}",
             }
-            self.event("web_activity", {**info, "status": "started"})
+            await call_hook(self.event, "web_activity", {**info, "status": "started"})
             try:
                 # One timeout bounds the entire MCP handshake and call, not each packet.
                 async with asyncio.timeout(self.config.timeout_seconds):
@@ -307,14 +308,16 @@ class WebTools:
                 reason = self.safe_error(error)
             else:
                 attempts.append({**info, "status": "completed"})
-                self.event("web_activity", {**info, "status": "completed", "attempts": attempts})
+                await call_hook(
+                    self.event, "web_activity", {**info, "status": "completed", "attempts": attempts}
+                )
                 if links:
-                    self.event("web_sources", {"sources": links})
+                    await call_hook(self.event, "web_sources", {"sources": links})
                 # Activity correlation is transport metadata, not model business data.
                 model_attempts = [{k: v for k, v in row.items() if k != "action_id"} for row in attempts]
                 return {**result, "service": name, "auth_mode": auth_mode, "attempts": model_attempts}
             attempts.append({**info, "status": "error", "reason": reason})
-            self.event("web_activity", {**info, "status": "error", "reason": reason})
+            await call_hook(self.event, "web_activity", {**info, "status": "error", "reason": reason})
         prefix = (
             "指定网页提取服务不可用；如需换服务，请从 offset=0 重读："
             if service

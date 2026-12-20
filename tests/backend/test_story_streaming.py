@@ -654,6 +654,8 @@ async def test_story_and_tools_keep_running_until_native_end(tmp_path):
 
 
 async def test_cancel_during_cache_retry_measurement_keeps_billed_requests_once(tmp_path, monkeypatch):
+    import threading
+
     store, service, session = game(tmp_path, "chat_completions")
     provider, sent = connect(
         store,
@@ -667,6 +669,13 @@ async def test_cancel_during_cache_retry_measurement_keeps_billed_requests_once(
     monkeypatch.setattr("tavern.scripting.model_transport.DISABLED", {})
     finish = ContextMeter.finish
     loop = asyncio.get_running_loop()
+    loop_thread, event = threading.get_ident(), store.event
+
+    def observed(tid, kind, payload, **kwargs):
+        assert threading.get_ident() != loop_thread
+        return event(tid, kind, payload, **kwargs)
+
+    monkeypatch.setattr(store, "event", observed)
 
     def cancel_during_finish(meter, current, lane, sequence, usage, response):
         if sequence == 3:

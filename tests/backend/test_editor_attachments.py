@@ -54,7 +54,7 @@ async def test_upload_read_rollover_restore_and_remove(tmp_path):
                     ("read_document", {"path": second["ref"]}),
                 ]
             )
-            result = await run(editor, wid, provider)
+            result = await run(editor, wid, provider, "核对 Straße 中的设定")
             assert result["status"] == "completed", result["error"]
             events = editor.edits.events(result["id"])
             results = [e["payload"] for e in events if e["kind"] == "tool_finished"]
@@ -86,6 +86,8 @@ async def test_upload_read_rollover_restore_and_remove(tmp_path):
             saved_user = workspace["messages"][-2]
             assert saved_user["attachments"] == []
             assert editor.edits.messages(wid, ref=saved_user["ref"]) == [saved_user]
+            assert editor.edits.messages(wid, search=("*", 2)) == workspace["messages"][-2:]
+            assert editor.edits.messages(wid, search=("STRASSE 资料.md", 1)) == [workspace["messages"][0]]
             response = await client.post(
                 endpoint,
                 data={"expected_revision": workspace["revision"]},

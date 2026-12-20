@@ -9,6 +9,7 @@ from pydantic import ConfigDict, Field, StringConstraints, model_validator
 
 from tavern.advisor.context import expanded
 from tavern.character.lore_purpose import NARRATIVE, lore_purpose
+from tavern.core.async_io import run_io
 from tavern.core.history_refs import message_ref, parse_span_ref
 from tavern.core.model_view import HANDLE, state_for_model
 from tavern.novel.source import NovelText
@@ -226,15 +227,16 @@ class AdvisorTools:
 
     async def read_novel(self, name, args):
         o = self.owner
-        self.check_novel_access()
+        await run_io(self.check_novel_access)
         remaining = NOVEL_CHAR_LIMIT - o.novel_chars
         if not remaining:
             raise ValueError("本次咨询已用完 40,000 字符的参考文件读取额度")
         if self.book is None:
-            self.book = NovelText(o.store.root, o.service.novel.source(o.novel_access["source"]))
+            source = await run_io(o.service.novel.source, o.novel_access["source"])
+            self.book = NovelText(o.store.root, source)
         result = await read_book(self.book, name, args, o.view)
         # Authorization can change while the worker thread is reading. Do not publish a late result.
-        self.check_novel_access()
+        await run_io(self.check_novel_access)
         if name == "read_novel":
             characters = len(result["text"])
         elif name == "search_novel":
@@ -418,7 +420,7 @@ class AdvisorTools:
                 "notice": notice + "本次咨询已写出的文字都已显示，请勿重述。没有补充时直接结束回复。",
             }
         if name == "update_turn_preference":
-            o.check_preference_write()
+            await run_io(o.check_preference_write)
             if args.action == "clear" and args.content:
                 raise ValueError("clear 不接受非空 content")
             value = o.view.restore(args.content)

@@ -17,7 +17,7 @@ from tavern.conversation.cache_breakpoint import model_messages
 from tavern.conversation.context import macros, wrap_lorebook
 from tavern.conversation.regeneration import reply_for_regeneration
 from tavern.conversation.variable_rules import collect_variable_rules
-from tavern.core.async_io import run_io
+from tavern.core.async_io import call_hook, run_io, settled_call
 from tavern.core.cache_policy import fingerprint
 from tavern.core.context_usage import exceeds
 from tavern.core.history_refs import message_ref
@@ -195,11 +195,21 @@ class StoryAgent:
             self.tools.reads.restore(progress.get("tool_reads", {}))
             self.patch_state_done = progress["patch_state_done"]
         self.media = MediaDraft(self, (progress or {}).get("media"))
+        self.progress_events: list[tuple[str, dict]] = []
 
     async def save_progress(self, *, script_mirror=None):
         if script_mirror is None:
             script_mirror = await self.script.call("snapshot")
-        return await run_io(self.store.save_story_progress, self.tid, self.progress_record(script_mirror))
+        # Only publish accepted messages and tool results together with
+        # their recoverable state. No other actor mutates this turn draft.
+        result = await run_io(
+            self.store.save_story_progress,
+            self.tid,
+            self.progress_record(script_mirror),
+            events=self.progress_events,
+        )
+        self.progress_events.clear()
+        return result
 
     def progress_record(self, script_mirror: dict) -> dict:
         return {
@@ -290,7 +300,7 @@ class StoryAgent:
         self.story = {"content": text, "auxiliary": all_auxiliary, "breaks": breaks}
         await self.preview.replace(text, breaks=breaks)
         if auxiliary:
-            self.event("kemini_auxiliary", {"items": all_auxiliary})
+            await run_io(self.event, "kemini_auxiliary", {"items": all_auxiliary})
         return {
             "input_id": self.user_message["id"],
             "content_hash": fingerprint(text),
@@ -456,7 +466,8 @@ class StoryAgent:
             self.exiting,
             persist=source == "auto",
         )
-        self.event(
+        await run_io(
+            self.event,
             "retrieval",
             {
                 **{k: v for k, v in result.items() if k != "entries"},
@@ -563,14 +574,16 @@ class StoryAgent:
         seq = len(self.new_trace) + 1
         self.append(assistant, window_id)
         if assistant["content"].strip():
-            self.event(
-                "story_assistant",
-                {
-                    "activity_id": f"text-{seq}",
-                    "order": seq * 10,
-                    "content": assistant["content"],
-                    "is_story": bool(assistant.get("_story_received")),
-                },
+            self.progress_events.append(
+                (
+                    "story_assistant",
+                    {
+                        "activity_id": f"text-{seq}",
+                        "order": seq * 10,
+                        "content": assistant["content"],
+                        "is_story": bool(assistant.get("_story_received")),
+                    },
+                )
             )
         return seq
 
@@ -582,7 +595,7 @@ class StoryAgent:
         compacted = False
         while True:
             mirror = await self.script.call("snapshot")
-            sources = self.novel_sources()
+            sources = await run_io(self.novel_sources)
             enabled = any(sources)
             if self.novel and enabled != self.session.get("novel_enabled", False):
                 self.session["novel_enabled"] = enabled
@@ -607,13 +620,13 @@ class StoryAgent:
                 compacted = True
                 mirror = await self.script.call("snapshot")
                 await self.save_progress(script_mirror=mirror)
-                sources = self.novel_sources()
+                sources = await run_io(self.novel_sources)
                 if any(sources) != enabled:
                     continue
                 compiled = None
 
             if self.novel and await self.novel.deliver(self, sources, script_mirror=mirror):
-                if self.novel_sources() != sources:
+                if await run_io(self.novel_sources) != sources:
                     continue
                 compiled = None
             if compiled is None:
@@ -627,7 +640,7 @@ class StoryAgent:
             # Preserve the final runtime frames even if the first model request fails.
             await self.save_progress(script_mirror=mirror)
             # A permission change can land while the worker commits the checkpoint.
-            if self.novel and self.novel_sources() != sources:
+            if self.novel and await run_io(self.novel_sources) != sources:
                 continue
             return compiled
 
@@ -636,15 +649,23 @@ class StoryAgent:
 
         async def save_replay(value):
             self.state["compact_replay"] = value
-            self.event("context_replay", {key: value[key] for key in ("batches", "processed", "total")})
-            self.event("usage", {"usage": value["usage"][-1], "calls": 1, "context_maintenance": True})
+
+            def record_batch():
+                self.event("context_replay", {key: value[key] for key in ("batches", "processed", "total")})
+                self.event("usage", {"usage": value["usage"][-1], "calls": 1, "context_maintenance": True})
+
+            # A stop while writing the receipt must not lose the paid batch
+            # or make a continuation replay it from the previous boundary.
+            _, cancelled = await settled_call(record_batch)
             await self.save_progress()
+            if cancelled is not None:
+                raise cancelled
 
         self.state["compaction"] = await prepare_turn(
             compiled, self.settings, provider, progress=self.state.get("compact_replay"), save=save_replay
         )
         self.state.pop("compact_replay", None)
-        self.event("context_compacted", {"message": "云端上下文压缩已完成"})
+        await run_io(self.event, "context_compacted", {"message": "云端上下文压缩已完成"})
 
     async def run(self, provider=None, *, provider_factory=None, request_observer=None):
         try:
@@ -708,11 +729,13 @@ class StoryAgent:
             )
             dispatching_reports = []
 
-            def observe_request(request):
+            async def observe_request(request):
                 if request_observer:
-                    request_observer(request)
+                    await call_hook(request_observer, request)
                 if dispatching_reports:
-                    observe_report_dispatch(request, dispatching_reports, self.event)
+                    observe_report_dispatch(
+                        request, dispatching_reports, lambda kind, payload: run_io(self.event, kind, payload)
+                    )
 
             provider.request_observer = observe_request if self.novel else request_observer
             provider.operation_purpose = "narrative"
@@ -725,7 +748,9 @@ class StoryAgent:
             request_number = 0
             previous_context = None
 
-            def record_usage(attempts: int, usage: dict, observation: dict | None, identity: str | None):
+            async def record_usage(
+                attempts: int, usage: dict, observation: dict | None, identity: str | None
+            ):
                 nonlocal request_number, previous_context
                 request_number += attempts
                 payload = {"usage": usage, "calls": 1, "duration_s": time.perf_counter() - started}
@@ -751,7 +776,7 @@ class StoryAgent:
                     previous_context = (comparison, tokens) if identity and tokens is not None else None
                 else:
                     previous_context = None
-                self.event("usage", payload)
+                await run_io(self.event, "usage", payload)
 
             for step in range(self.settings.story_config.max_steps):
                 # Publish the catalog once per turn/window, after the fixed prefix.
@@ -761,7 +786,8 @@ class StoryAgent:
                     for t in self.definitions
                 ):
                     self.append(
-                        {**self.media.context_frame(), "_media_catalog": True}, self.state["window"]["id"]
+                        {**await run_io(self.media.context_frame), "_media_catalog": True},
+                        self.state["window"]["id"],
                     )
                 compiled = await self.prepare_request(provider, step)
                 reports = []
@@ -773,7 +799,7 @@ class StoryAgent:
                         reports.append(item)
                 reports.reverse()
                 for item in reports:
-                    self.event("story_runtime", item)
+                    await run_io(self.event, "story_runtime", item)
                 started = time.perf_counter()
                 writing = self.awaiting_story and not self.must_rollover
                 direct_preview = (
@@ -791,7 +817,9 @@ class StoryAgent:
                 }
                 await self.restore_preview()
                 try:
-                    messages = provider_messages(provider, model_messages(compiled), self.settings)
+                    messages = await run_io(
+                        provider_messages, provider, model_messages(compiled), self.settings
+                    )
                     # Compaction can send requests too; only this narrative/tool
                     # continuation acknowledges forwarding the newly received reports.
                     dispatching_reports = reports.copy()
@@ -813,13 +841,13 @@ class StoryAgent:
                 except Exception as error:
                     record = getattr(provider, "last_response_record", {})
                     if record.get("error"):
-                        self.event("provider_response", record)
+                        await run_io(self.event, "provider_response", record)
                     raise TurnError("PROVIDER_ERROR", str(error) or type(error).__name__) from error
                 finally:
                     dispatching_reports.clear()
                 record = getattr(provider, "last_response_record", {})
                 if not complete:
-                    record_usage(
+                    await record_usage(
                         1,
                         response.usage or {},
                         record.get("context_observation"),
@@ -924,9 +952,11 @@ class StoryAgent:
 
                     # The checkpoint covers the unmodified response, before any tool results.
                     if capture_checkpoint(self.state, compiled, self.settings, provider, assistant):
-                        self.event(
-                            "context_compacted",
-                            {"message": "云端已压缩上下文", "window": self.state["window"]["number"]},
+                        self.progress_events.append(
+                            (
+                                "context_compacted",
+                                {"message": "云端已压缩上下文", "window": self.state["window"]["number"]},
+                            )
                         )
                 window_id = self.state["window"]["id"]
                 if commentary:
@@ -961,7 +991,7 @@ class StoryAgent:
                         # A stuck HTTP connection can hang client shutdown. Closing
                         # only releases it; it must not replace the story already
                         # returned or the real error that ended the loop.
-                        self.event("runtime_warning", {"message": "模型连接关闭超时"})
+                        await run_io(self.event, "runtime_warning", {"message": "模型连接关闭超时"})
 
     async def resume_tools(self):
         records = list(self.new_trace)
@@ -1104,7 +1134,8 @@ class StoryAgent:
             except ToolError as error:
                 result = error.result
                 if error.__cause__ is not None:
-                    self.event(
+                    await run_io(
+                        self.event,
                         "story_tool_diagnostic",
                         {
                             "name": name,
@@ -1144,24 +1175,32 @@ class StoryAgent:
             saved_calculation = name in ROLL_TOOLS and not tool_error
             if saved_calculation:
                 await self.save_progress()
-            self.event(
-                "story_tool",
-                {
-                    **activity,
-                    "result": result,
-                    "duration_s": time.perf_counter() - tool_started,
-                    "message": name + (" · 调用错误" if failed(result) else " · 完成"),
-                },
-            )
+            finished = {
+                **activity,
+                "result": result,
+                "duration_s": time.perf_counter() - tool_started,
+                "message": name + (" · 调用错误" if failed(result) else " · 完成"),
+            }
+            if saved_calculation or rejected_batch:
+                # Rolls already have a durable receipt. A mixed rejected
+                # batch cannot checkpoint even one result until all are paired.
+                await run_io(self.event, "story_tool", finished)
+            else:
+                self.progress_events.append(("story_tool", finished))
             if self.rolled:
                 self.continuation = []
                 self.model_completed = False
                 self.rolled = False
                 self.must_rollover = False
                 self.retain()
-                self.event(
-                    "context_rollover",
-                    {"window": self.state["window"]["number"], "message": "Agent 已保存 handoff 并换新窗口"},
+                self.progress_events.append(
+                    (
+                        "context_rollover",
+                        {
+                            "window": self.state["window"]["number"],
+                            "message": "Agent 已保存 handoff 并换新窗口",
+                        },
+                    )
                 )
             if not rejected_batch and not saved_calculation:
                 await self.save_progress()

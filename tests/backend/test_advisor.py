@@ -40,9 +40,25 @@ async def ask(advisor, sid, provider, text="现在应该怎么办？", resume=No
     return advisor.data.run(run["id"])
 
 
-async def test_readonly_chat_and_complete_history(tmp_path):
+async def test_readonly_chat_and_complete_history(tmp_path, monkeypatch):
+    import threading
+
     _, store, session, advisor = setup(tmp_path)
     before = copy.deepcopy(store.session(session["id"]))
+    loop_thread, event = threading.get_ident(), advisor.data.event
+
+    def observed(rid, kind, payload, *, db=None):
+        assert threading.get_ident() != loop_thread
+        if kind == "tool_finished":
+            assert db is not None and db.in_transaction
+            progress = json.loads(
+                db.execute("SELECT progress FROM advisor_runs WHERE id=?", (rid,)).fetchone()[0]
+            )
+            assert progress["pending"] is None
+            assert progress["trace"][-1]["tool_call_id"] == payload["call_id"]
+        return event(rid, kind, payload, db=db)
+
+    monkeypatch.setattr(advisor.data, "event", observed)
     provider = ToolLLM([("read_history", {"ref": "H1"})])
     result = await ask(advisor, session["id"], provider)
     assert result["status"] == "completed", result

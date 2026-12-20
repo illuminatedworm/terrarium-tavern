@@ -4,6 +4,7 @@ import copy
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from tavern.core.async_io import run_io
 from tavern.core.models import PersonaEdit
 
 ACCESS_NAMES = {
@@ -173,18 +174,20 @@ class PersonaTools:
         return {"persona_ref": args.persona_ref, **self.persona_content(snapshot)}
 
     async def list_personas(self, args):
-        self.require_persona_request(args.request_ref)
+        await run_io(self.require_persona_request, args.request_ref)
         query = self.view.restore(args.query).casefold()
         # A listing only needs names and versions. Keep the order of the
         # snapshot and reserve new handles together, even for a large library.
-        library = self.owner.edits.persona_headers()
+        library = await run_io(self.owner.edits.persona_headers)
         matches = [pid for pid, row in library.items() if query in row["name"].casefold()]
         if not matches and not self.owner.persona_changes:
             return {"personas": []}
         refs = self.persona_refs()
         by_id = {pid: ref for ref, pid in refs.items() if pid is not None}
         missing = [pid for pid in matches if pid not in by_id]
-        reserved = self.owner.edits.reserve_refs(self.owner.wid, len(missing), "P")
+        reserved = (
+            await run_io(self.owner.edits.reserve_refs, self.owner.wid, len(missing), "P") if missing else []
+        )
         for ref, pid in zip(reserved, missing, strict=True):
             by_id[pid], refs[ref] = ref, pid
         rows = {}
@@ -207,13 +210,13 @@ class PersonaTools:
         return {"personas": list(rows.values())}
 
     async def read_persona(self, args):
-        self.require_persona_request(args.request_ref)
+        await run_io(self.require_persona_request, args.request_ref)
         if (
             self.owner.request["persona_access"] == "create"
             and self.persona_refs().get(args.persona_ref) is not None
         ):
             raise ValueError("仅新增权限只能查看本任务新建的用户角色")
-        record, conflict = self.persona_record(args.persona_ref)
+        record, conflict = await run_io(self.persona_record, args.persona_ref)
         self.owner.persona_reads[args.persona_ref] = copy.deepcopy(record)
         result = {"persona_ref": args.persona_ref, **self.persona_content(record)}
         if conflict:
@@ -225,11 +228,11 @@ class PersonaTools:
         return result
 
     async def create_persona(self, args):
-        self.require_persona_request(args.request_ref)
+        await run_io(self.require_persona_request, args.request_ref)
         edit = PersonaEdit(name=self.view.restore(args.name), description=self.view.restore(args.description))
         if not edit.name.strip():
             raise ValueError("用户角色名称不能为空白")
-        ref = self.owner.edits.reserve_ref(self.owner.wid, prefix="P")
+        ref = await run_io(self.owner.edits.reserve_ref, self.owner.wid, prefix="P")
         self.persona_refs()[ref] = None
         data = {"name": edit.name, "description": edit.description}
         self.owner.persona_changes[ref] = {"data": data, "base_version": 0, "request_ref": args.request_ref}
@@ -237,7 +240,7 @@ class PersonaTools:
         return {"persona_ref": ref, **data, "saved_to_library": False, "pending": True}
 
     async def update_persona(self, args):
-        self.require_persona_request(args.request_ref)
+        await run_io(self.require_persona_request, args.request_ref)
         if args.persona_ref not in self.persona_refs():
             raise ValueError("用户角色引用不存在")
         if (
@@ -253,7 +256,7 @@ class PersonaTools:
                 "discarded_pending": removed is not None,
                 "notice": "已保存的用户角色未改变。",
             }
-        record, _ = self.persona_record(args.persona_ref)
+        record, _ = await run_io(self.persona_record, args.persona_ref)
         if self.owner.persona_reads.get(args.persona_ref) != record:
             raise ValueError("修改前请先用 read_persona 完整读取当前版本；用户角色可能已被其他编辑修改")
         data = self.persona_content(record)

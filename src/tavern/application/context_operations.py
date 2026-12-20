@@ -9,7 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from tavern.conversation.compaction import compact_once, completed_context, rebuild
-from tavern.core.async_io import run_commit, run_io
+from tavern.core.async_io import run_commit, run_io, start_queued
 from tavern.core.cache_policy import fingerprint
 from tavern.core.context_usage import context_overflow
 from tavern.core.errors import NotFound
@@ -153,8 +153,13 @@ class ContextOperations:
             db.execute("UPDATE sessions SET opening_locked=1 WHERE id=? AND opening_locked=0", (sid,))
         return self.get(oid), True
 
-    def _stop_queued(self, oid: str) -> None:
+    def _stop_queued(self, oid: str, *, owner: asyncio.Task | None = None) -> None:
         with self.store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            # A newer resume can own this ID by the time the old transport
+            # has closed and this worker acquires its writer lock.
+            if owner is not None and self.tasks.get(oid) is not owner:
+                return
             db.execute(
                 "UPDATE context_operations SET status='cancelled',error=? WHERE id=? AND status='queued'",
                 ("整理已取消，原上下文保持不变", oid),
@@ -172,12 +177,10 @@ class ContextOperations:
             if self.tasks.get(oid) is not task:
                 return
             del self.tasks[oid]
-            if task.cancelled():
-                # Cancellation before run() first executes bypasses its handlers.
-                self._stop_queued(oid)
 
-        self.tasks[oid] = asyncio.create_task(self.run(oid))
-        self.tasks[oid].add_done_callback(finished)
+        task = start_queued(lambda: self.run(oid), lambda: self._stop_queued(oid, owner=task))
+        self.tasks[oid] = task
+        task.add_done_callback(finished)
         return operation
 
     def save(self, sid, oid, payload, *, status="running", error=None, cache=None):
@@ -193,20 +196,20 @@ class ContextOperations:
                 self.store.story_cache.finish(db, sid, oid, status)
 
     async def run(self, oid):
-        op = await asyncio.to_thread(self.get, oid, private=True)
+        op = await run_io(self.get, oid, private=True)
         if op["status"] != "queued":
             return  # A stop can reach SQLite between admission and registration.
         payload = op["payload"]
         provider = None
         sid = op["session"]
         try:
-            session = await asyncio.to_thread(self.store.session, sid, view="preview")
+            session = await run_io(self.store.session, sid, view="preview")
             if session["revision"] != op["expected_revision"] or session["head"] != payload["head"]:
                 raise Conflict("历史已改变，不能继续旧的上下文操作；请重新发起")
             source_settings = payload.get("source_settings")
             if source_settings is None:
                 raise Conflict("无法核对旧整理记录的原始设置，请重新发起整理")
-            settings = await asyncio.to_thread(self._settings, sid)
+            settings = await run_io(self._settings, sid)
             if _settings_identity(settings) != source_settings:
                 raise Conflict("整理设置或官方连接与原记录不匹配，请重新发起整理")
             strategy = "new_context" if op["kind"] == "enable_local" else "openai_compact"
@@ -239,7 +242,7 @@ class ContextOperations:
                 "",
                 settings,
                 tools,
-                trace=await asyncio.to_thread(load_trace, self.store, sid, session["messages"]),
+                trace=await run_io(load_trace, self.store, sid, session["messages"]),
                 replay_all=op["kind"] != "compact",
             )
             if strategy == "openai_compact":

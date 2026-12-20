@@ -270,10 +270,11 @@ class Conversations:
             raise NotFound("制卡对话不存在")
         return json.loads(row[0]) if row[0] else []
 
-    def messages(self, wid, db=None, *, files=None, ref=None):
+    def messages(self, wid, db=None, *, files=None, ref=None, search: tuple[str, int] | None = None):
         if db is None:
             with self.store.connection() as connection:
-                return self.messages(wid, connection, files=files, ref=ref)
+                connection.execute("BEGIN")
+                return self.messages(wid, connection, files=files, ref=ref, search=search)
         if files is None:
             files = self.files(db, wid)
         attachments = {}
@@ -281,15 +282,13 @@ class Conversations:
             if message_ref := file.get("message_ref"):
                 attachments.setdefault(message_ref, []).append(file)
         where = "AND m.seq=substr(?,2) AND 'H'||m.seq=?" if ref is not None else ""
-        return [
-            {
-                **dict(r),
-                "ref": f"H{r['seq']}",
-                "target_labels": json.loads(r["target_labels"] or "[]"),
-                "attachments": attachments.get(f"H{r['seq']}", []),
-            }
-            for r in db.execute(
-                f"""WITH RECURSIVE runs AS MATERIALIZED (
+        # Search returns the latest matching page in chronological order.
+        # Walk backwards and stop at its limit, retaining Unicode casefold
+        # and attachment-name matching instead of SQLite's ASCII lower().
+        order = "DESC" if search else "ASC"
+        terms = search[0].casefold().split() if search and search[0] != "*" else []
+        rows = db.execute(
+            f"""WITH RECURSIVE runs AS MATERIALIZED (
                     SELECT id,status,json_extract(request,'$.resume_run_id') AS prior,
                         json_extract(request,'$.skill') AS skill,json_extract(request,'$._target_labels') AS labels
                     FROM card_edit_runs INDEXED BY card_edit_runs_summary WHERE workspace=?
@@ -302,10 +301,30 @@ class Conversations:
                    CASE WHEN r.id IS NOT NULL AND r.status NOT IN ('queued','running','completed')
                         AND r.id NOT IN (SELECT id FROM live) THEN 1 ELSE 0 END AS discarded
                    FROM card_author_messages m LEFT JOIN runs r ON m.role='user' AND r.id=m.run
-                   WHERE m.workspace=? {where} ORDER BY m.seq""",
-                (wid, wid, wid, ref, ref) if ref is not None else (wid, wid, wid),
+                   WHERE m.workspace=? {where} ORDER BY m.seq {order}""",
+            (wid, wid, wid, ref, ref) if ref is not None else (wid, wid, wid),
+        )
+        result = []
+        for row in rows:
+            message_ref = f"H{row['seq']}"
+            attached = attachments.get(message_ref, [])
+            if terms:
+                text = (row["content"] + " " + " ".join(f["name"] for f in attached)).casefold()
+                if not all(term in text for term in terms):
+                    continue
+            result.append(
+                {
+                    **dict(row),
+                    "ref": message_ref,
+                    "target_labels": json.loads(row["target_labels"] or "[]"),
+                    "attachments": attached,
+                }
             )
-        ]
+            if search and len(result) == search[1]:
+                break
+        if search:
+            result.reverse()
+        return result
 
     def message(self, db, wid, role, text, rid):
         seq = db.execute(
@@ -856,11 +875,14 @@ class Conversations:
             row = db.execute("SELECT payload FROM card_author_progress WHERE workspace=?", (wid,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def save_progress(self, wid, rid, payload):
-        with self.store.connection() as db:
+    def save_progress(self, wid, rid, payload, *, events=()):
+        # A visible tool completion and its resumable result are one fact.
+        with self.store.publishing(rid) if events else self.store.connection() as db:
             db.execute(
                 "INSERT OR REPLACE INTO card_author_progress VALUES (?,?,?)", (wid, rid, dump(payload))
             )
+            for kind, event in events:
+                self.event(rid, kind, event, db=db)
 
     def get(self, wid):
         value = self.conversation(wid)

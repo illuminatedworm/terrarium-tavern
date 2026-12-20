@@ -229,7 +229,9 @@ async def test_concurrent_manual_edit_cannot_be_overwritten_at_commit(tmp_path):
         await ask(advisor, session["id"], ToolLLM([]), "", result["id"])
 
 
-async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path):
+async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path, monkeypatch):
+    import threading
+
     _, store, session, advisor = setup(tmp_path)
     sid = session["id"]
     # A bundled prompt upgrade on reopen must not strand a stopped consultation.
@@ -248,7 +250,20 @@ async def test_cancel_before_start_and_reopen_preserves_progress(tmp_path):
     assert advisor.submit(session["id"], request)["id"] == run["id"]
     # The host stops producers directly before draining their SSE observers.
     task = advisor.tasks[run["id"]]
-    task.cancel()
+    loop, thread, stopping = asyncio.get_running_loop(), threading.get_ident(), asyncio.Event()
+    fail = advisor.fail
+
+    def stopped(*args):
+        assert threading.get_ident() != thread
+        loop.call_soon_threadsafe(stopping.set)
+        fail(*args)
+
+    monkeypatch.setattr(advisor, "fail", stopped)
+    with store.connection() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        task.cancel()
+        await asyncio.wait_for(stopping.wait(), 1)
+        assert not task.done()
     await asyncio.gather(task, return_exceptions=True)
     assert [event["kind"] for event in advisor.data.events(run["id"])] == ["cancelled"]
     assert advisor.data.run(run["id"])["resumable"]
