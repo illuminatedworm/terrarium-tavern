@@ -1,7 +1,7 @@
 """Advisor API and reconnectable event observation."""
 
 from anyio import from_thread
-from fastapi import Query, Request
+from fastapi import BackgroundTasks, Query, Request
 from starlette.concurrency import run_in_threadpool
 
 from tavern.advisor.presentation import exchange_trace, preview_view
@@ -46,8 +46,11 @@ def register_routes(app, advisor):
         return advisor.public(sid, reader=reader, after=after)
 
     @app.post("/api/sessions/{sid}/advisor/clear")
-    def clear(sid: str, payload: AdvisorRevisionRequest, reader: bool = False):
+    def clear(
+        sid: str, payload: AdvisorRevisionRequest, background_tasks: BackgroundTasks, reader: bool = False
+    ):
         advisor.data.clear(sid, payload.expected_revision)
+        background_tasks.add_task(advisor.store.checkpoint_wal)
         return advisor.public(sid, reader=reader)
 
     @app.get("/api/advisor-runs/{rid}")

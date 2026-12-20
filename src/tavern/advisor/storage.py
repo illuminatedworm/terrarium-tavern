@@ -178,7 +178,7 @@ class AdvisorStore:
 
     @staticmethod
     def branch_sources(db, sid, head, ids):
-        from tavern.advisor.context import source_hash
+        from tavern.advisor.context import SourceHasher
 
         if not ids:
             return {}
@@ -196,6 +196,7 @@ class AdvisorStore:
             (sid, head, sid, dump(list(ids))),
         )
         documents = SnapshotDocuments(db, sid)
+        source_hash = SourceHasher()
         return {
             r["id"]: source_hash(
                 {"model": r["model"], "snapshot": documents.decode(r["snapshot"])}, json.loads(r["removed"])
@@ -329,8 +330,7 @@ class AdvisorStore:
             db.execute("UPDATE advisor_conversations SET revision=revision+1 WHERE session=?", (sid,))
 
     def clear(self, sid, expected):
-        with self.store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.bulk_write() as db:
             self.ensure(db, sid, expected)
             # Stop first so no provider task can recreate progress or commit a preference later.
             if db.execute(

@@ -788,8 +788,7 @@ class Conversations:
         return result
 
     def delete(self, wid, revision):
-        with self.store.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.bulk_write() as db:
             workspace = self.check(db, wid, revision)
             candidates = draft_assets(db, wid, workspace["cards"])
             db.execute(

@@ -7,6 +7,7 @@ original. Citations and replayed request traces follow the new message IDs.
 
 import copy
 import json
+import sqlite3
 
 from tavern.storage.lore_admissions import copy_reply_admissions
 from tavern.story.state import remap_sources
@@ -22,7 +23,19 @@ def remap_snapshot(snapshot, ids):
 
 def copy_snapshot(snapshot: dict, ids: dict[str, str]) -> dict:
     """Copy only the parts remap_snapshot mutates. Other data stays read-only."""
-    result = {**snapshot, "story": copy.deepcopy(snapshot["story"])}
+    story = snapshot["story"]
+    state = dict(story)
+    if story:
+        state["handoff"] = copy.deepcopy(story["handoff"])
+        if "model_references" in story:
+            state["model_references"] = dict(story["model_references"])
+        state["notes"] = {
+            key: {**note, "sources": [dict(source) for source in note["sources"]]}
+            if note.get("sources")
+            else note
+            for key, note in story["notes"].items()
+        }
+    result = {**snapshot, "story": state}
     if "lore_injections" in snapshot:
         result["lore_injections"] = [dict(record) for record in snapshot["lore_injections"]]
     remap_snapshot(result, ids)
@@ -59,15 +72,24 @@ def copy_trace(payload: dict, ids: dict[str, str], *, new_story: bool) -> dict:
     return result
 
 
-def copy_traces(db, session, ids, *, new_story):
+def copy_traces(db: sqlite3.Connection, session: str, ids: dict[str, str], *, new_story: bool) -> None:
     """Give each copied message the request trace recorded for its original."""
-    for original, copied in ids.items():
-        copy_reply_admissions(db, original, copied, ids)
-        for row in db.execute(
-            "SELECT seq,window_id,payload FROM story_trace WHERE message_id=?", (original,)
-        ):
-            payload = copy_trace(json.loads(row["payload"]), ids, new_story=new_story)
-            db.execute(
-                "INSERT INTO story_trace VALUES (?,?,?,?,?)",
-                (session, copied, row["seq"], row["window_id"], json.dumps(payload, ensure_ascii=False)),
-            )
+    originals = json.dumps(list(ids))
+    copy_reply_admissions(db, originals, ids)
+    # Walk only original IDs. The new messages have disjoint keys even when
+    # a manual edit copies one reply within the same session.
+    rows = db.execute(
+        "SELECT t.message_id,t.seq,t.window_id,t.payload FROM json_each(?) p "
+        "CROSS JOIN story_trace t ON t.message_id=p.value",
+        (originals,),
+    )
+
+    def copied():
+        for mid, seq, window, raw in rows:
+            source = json.loads(raw)
+            payload = copy_trace(source, ids, new_story=new_story)
+            if payload != source:
+                raw = json.dumps(payload, ensure_ascii=False)
+            yield session, ids[mid], seq, window, raw
+
+    db.executemany("INSERT INTO story_trace VALUES (?,?,?,?,?)", copied())

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from anyio import from_thread
-from fastapi import File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
@@ -117,8 +117,9 @@ def register_conversation_routes(app, editor):
         )
 
     @app.delete(base + "/{wid}")
-    def delete(wid: str, payload: Revision):
+    def delete(wid: str, payload: Revision, background_tasks: BackgroundTasks):
         editor.edits.delete(wid, payload.expected_revision)
+        background_tasks.add_task(editor.store.checkpoint_wal)
         return {"deleted": True}
 
     @app.post(base + "/{wid}/references")

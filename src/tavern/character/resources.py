@@ -2,7 +2,8 @@
 
 import json
 import re
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import Collection, Iterator
 from itertools import chain
 
 
@@ -11,6 +12,18 @@ def references(card, manifest):
     blobs.update(resource.get("hash") for resource in manifest.get("resources", {}).values())
     blobs.update(manifest.get("scripts", {}).values())
     return blobs, set(manifest.get("scripts", {}))
+
+
+def card_sessions(db: sqlite3.Connection, cards: Collection[str] | None = None) -> dict[str, list[str]]:
+    """Group manifests in the same newest-first order as a single shelf lookup."""
+    where = "" if cards is None else "WHERE card IN (SELECT value FROM json_each(?))"
+    result: dict[str, list[str]] = {}
+    for card, sid in db.execute(
+        f"SELECT card,id FROM sessions {where} ORDER BY created DESC,rowid DESC",
+        () if cards is None else (json.dumps(list(cards)),),
+    ):
+        result.setdefault(card, []).append(sid)
+    return result
 
 
 def _stored_sources(db, table, value, root, where="", params=()) -> Iterator[dict]:
@@ -74,20 +87,37 @@ def prune_assets(store, candidates: set, sources: set) -> None:
         return
     with store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        candidates.difference_update(row[0] for row in db.execute("SELECT blob FROM media_assets"))
+        if candidates:
+            candidates.difference_update(
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT blob FROM media_assets WHERE blob IN (SELECT value FROM json_each(?))",
+                    (json.dumps(list(candidates)),),
+                )
+            )
+        if not candidates and not sources:
+            return
         checked = set()
+        siblings = None
         for survivor in _survivors(db):
             # The live manifest is shared by many drafts, while each snapshot
             # owns an independent set of pinned dependencies.
-            manifests = [survivor.get("dependencies", {})]
+            blobs, scripts = references(survivor, survivor.get("dependencies", {}))
+            candidates.difference_update(blobs)
+            sources.difference_update(scripts)
+            if not candidates and not sources:
+                return
             key = (survivor.get("session_id"), survivor.get("id"))
-            if any(key) and key not in checked:
-                manifests.append(store.card_manifest(survivor))
-                checked.add(key)
-            for current in manifests:
-                blobs, scripts = references(survivor, current)
-                candidates.difference_update(blobs)
-                sources.difference_update(scripts)
+            if not any(key) or key in checked:
+                continue
+            checked.add(key)
+            if siblings is None and not key[0]:
+                siblings = card_sessions(db)
+            related = siblings.get(key[1], ()) if siblings else ()
+            manifest = store.card_manifest(survivor, siblings=related)
+            blobs, scripts = references(survivor, manifest)
+            candidates.difference_update(blobs)
+            sources.difference_update(scripts)
             if not candidates and not sources:
                 return
         blob_root = (store.root / "blobs").resolve()

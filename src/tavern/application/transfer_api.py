@@ -4,7 +4,7 @@ import hashlib
 import json
 from datetime import datetime
 
-from fastapi import File, Form, UploadFile
+from fastapi import BackgroundTasks, File, Form, UploadFile
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
@@ -75,11 +75,13 @@ def register_transfer_routes(app, store):
         return {
             **preview(package),
             "sha256": digest,
-            "settings_revisions": store.settings_document().revisions,
+            "settings_revisions": (await run_in_threadpool(store.settings_document)).revisions,
         }
 
     @app.post("/api/data-transfer/import")
-    async def restore(file: UploadFile = File(...), options: str = Form(...)):
+    async def restore(
+        background_tasks: BackgroundTasks, file: UploadFile = File(...), options: str = Form(...)
+    ):
         try:
             config = json.loads(options)
         except json.JSONDecodeError:
@@ -87,7 +89,7 @@ def register_transfer_routes(app, store):
         if not isinstance(config, dict) or type(config.get("restore_settings", False)) is not bool:
             raise ValueError("导入选项无效")
         _, (package, blobs) = await read(file, expected=config.get("sha256"))
-        return await run_in_threadpool(
+        result = await run_in_threadpool(
             import_package,
             store,
             package,
@@ -95,3 +97,5 @@ def register_transfer_routes(app, store):
             config.get("restore_settings", False),
             config.get("settings_revisions"),
         )
+        background_tasks.add_task(store.checkpoint_wal)
+        return result

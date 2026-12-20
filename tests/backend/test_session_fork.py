@@ -45,6 +45,15 @@ def story(tmp_path):
 def test_fork_copies_only_selected_prefix_and_survives_original_deletion(story):
     store, original = story
     selected = original["messages"][2]
+    with store.connection() as db:
+        # Admission order need not agree with entry ID order. The message
+        # carrying an admission and its historical anchor have separate IDs.
+        db.executemany(
+            "INSERT INTO story_lore_admissions(message_id,anchor_id,id,title,text) VALUES (?,?,?,?,?)",
+            [(selected["id"], selected["parent"], key, key, key * 4096) for key in ("z", "a")]
+            + [(original["head"], selected["parent"], "later", "later", "excluded")],
+        )
+    original = store.session(original["id"])
     fork = store.fork_session(original["id"], selected["id"], original["revision"])
     assert fork["id"] != original["id"]
     assert [m["raw"] for m in fork["messages"]] == [m["raw"] for m in original["messages"][:3]]
@@ -56,7 +65,16 @@ def test_fork_copies_only_selected_prefix_and_survives_original_deletion(story):
     assert fork["turns"] == [] and fork["revision"] == 0
     assert store.session(original["id"]) == original
     store.delete_session(original["id"])
-    assert store.session(fork["id"])["messages"][-1]["raw"] == selected["raw"]
+    copied = store.session(fork["id"])["messages"][-1]
+    assert copied["raw"] == selected["raw"]
+    assert copied["lore_admissions"] == [
+        {"id": key, "anchor_id": copied["parent"], "title": key} for key in ("z", "a")
+    ]
+    with store.connection() as db:
+        assert [
+            tuple(row)
+            for row in db.execute("SELECT message_id,text FROM story_lore_admissions ORDER BY rowid")
+        ] == [(copied["id"], key * 4096) for key in ("z", "a")]
 
 
 def test_session_titles_are_persisted_and_forks_get_distinct_titles(story):
@@ -127,10 +145,26 @@ def test_fork_rejects_stale_foreign_and_running_requests_without_partial_writes(
     assert len(store.sessions()) == 1
 
 
-async def test_fork_endpoint_returns_independent_conversation(story):
+async def test_fork_endpoint_returns_independent_conversation(story, monkeypatch):
     store, original = story
     app = create_app(store.root)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+    order = []
+    checkpoint = app.state.store.checkpoint_wal
+
+    def after_commit():
+        order.append("checkpoint")
+        checkpoint()
+
+    async def observe(scope, receive, send):
+        async def record(message):
+            if message["type"] == "http.response.body" and message.get("body"):
+                order.append("body")
+            await send(message)
+
+        await app(scope, receive, record)
+
+    monkeypatch.setattr(app.state.store, "checkpoint_wal", after_commit)
+    async with AsyncClient(transport=ASGITransport(app=observe), base_url="http://testserver") as client:
         response = await client.post(
             f"/api/sessions/{original['id']}/fork",
             json={"message_id": original["messages"][2]["id"], "expected_revision": 2},
@@ -138,6 +172,7 @@ async def test_fork_endpoint_returns_independent_conversation(story):
         assert response.status_code == 201
         assert len(response.json()["messages"]) == 3
         assert response.json()["id"] != original["id"]
+        assert order == ["body", "checkpoint"]
 
 
 async def test_session_reader_preserves_historical_rendering_data(story):

@@ -72,7 +72,7 @@ class Bundle(Model):
     jobs: list[Job]
 
 
-def export_bundle(store, db, sid, include_files, files):
+def export_bundle(store, db, sid, include_files, files, source_hashes):
     binding = db.execute("SELECT * FROM novel_bindings WHERE session=?", (sid,)).fetchone()
     if binding is None:
         return None
@@ -84,30 +84,15 @@ def export_bundle(store, db, sid, include_files, files):
         source = {**dict(row), "blob": None}
         path = directory(store.root, source["id"]) / "original"
         if include_files and path.is_file():
-            with path.open("rb") as handle:
-                digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            # Forks can share the same immutable source. Hash once per
+            # export, then verify the bytes again as they enter the ZIP.
+            if path not in source_hashes:
+                with path.open("rb") as handle:
+                    source_hashes[path] = hashlib.file_digest(handle, "sha256").hexdigest()
+            digest = source_hashes[path]
             source["blob"] = digest
             files[digest] = path
         sources.append(source)
-    jobs = []
-    for row in db.execute("SELECT * FROM novel_jobs WHERE session=? ORDER BY ref", (sid,)):
-        job = dict(row)
-        job.pop("session")
-        job["web_enabled"] = bool(job["web_enabled"])
-        for key in ("config", "progress", "usage"):
-            job[key] = json.loads(job[key])
-        job["trace"] = [
-            json.loads(r[0])
-            for r in db.execute("SELECT message FROM novel_trace WHERE job=? ORDER BY seq", (job["id"],))
-        ]
-        job["mail"] = [
-            dict(r)
-            for r in db.execute(
-                "SELECT sender,kind,content,operation,delivered,revoked,created FROM novel_mail WHERE job=? ORDER BY seq",
-                (job["id"],),
-            )
-        ]
-        jobs.append(job)
     return {
         "source": binding["source"],
         "enabled": bool(binding["enabled"]),
@@ -115,8 +100,29 @@ def export_bundle(store, db, sid, include_files, files):
         "web_guidance": binding["web_guidance"],
         "next_ref": binding["next_ref"],
         "sources": sources,
-        "jobs": jobs,
+        "jobs": _jobs(db, sid),
     }
+
+
+def _jobs(db, sid):
+    for row in db.execute("SELECT * FROM novel_jobs WHERE session=? ORDER BY ref", (sid,)):
+        job = dict(row)
+        job.pop("session")
+        job["web_enabled"] = bool(job["web_enabled"])
+        for key in ("config", "progress", "usage"):
+            job[key] = json.loads(job[key])
+        job["trace"] = (
+            json.loads(r[0])
+            for r in db.execute("SELECT message FROM novel_trace WHERE job=? ORDER BY seq", (job["id"],))
+        )
+        job["mail"] = (
+            dict(r)
+            for r in db.execute(
+                "SELECT sender,kind,content,operation,delivered,revoked,created FROM novel_mail WHERE job=? ORDER BY seq",
+                (job["id"],),
+            )
+        )
+        yield job
 
 
 def validate_bundle(raw, blobs, channel, known_sources):

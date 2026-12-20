@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import re
 import secrets
 import shutil
 import sqlite3
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import Literal
 
 from tavern.character.cards import card_view, parse_card, upgrade_card_purposes
+from tavern.character.resources import card_sessions
 from tavern.core.async_io import check_commit
 from tavern.core.errors import NotFound
 from tavern.core.model_selection import story_connection_missing
@@ -27,6 +29,7 @@ from tavern.storage.branch_history import (
     HistoryView,
     branch_history,
     branch_path,
+    message_graph,
     reader_prefix,
     version_group,
 )
@@ -165,6 +168,17 @@ class Store(MessageAdapters):
         """Copy committed pages back without waiting for active readers or writers."""
         with self.connection() as db:
             db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+
+    @contextmanager
+    def bulk_write(self) -> Iterator[sqlite3.Connection]:
+        """Commit durably to WAL. The API checkpoints after sending its response."""
+        # A large copy or secure deletion can dirty most pages in a story.
+        # Avoid copying them a second time on the request path. Only this
+        # connection opts out. Other writers and last-close still checkpoint.
+        with self.connection() as db:
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
 
     def device_id(self):
         """An application-local opaque identity, never a hardware/user identifier."""
@@ -364,7 +378,7 @@ class Store(MessageAdapters):
         """Physically delete a card; existing stories own their required data."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM cards WHERE id=?", (cid,)).fetchone()
+            row = db.execute("SELECT id,original,resources FROM cards WHERE id=?", (cid,)).fetchone()
             if row is None:
                 raise NotFound("角色卡不存在或已删除")
             if db.execute(
@@ -373,10 +387,8 @@ class Store(MessageAdapters):
                 (cid,),
             ).fetchone():
                 raise Conflict("请先完成或取消使用此角色卡的当前回合")
-            card = dict(row)
-            for key in ("document", "report", "resources"):
-                card[key] = json.loads(card[key])
-            manifest = self.card_manifest(card)
+            card = {**dict(row), "resources": json.loads(row["resources"])}
+            manifest = self.card_manifest(card, siblings=card_sessions(db, [cid]).get(cid, ()))
             db.execute("DELETE FROM cards WHERE id=?", (cid,))
         self.prune_card_assets(card, manifest)
 
@@ -420,19 +432,36 @@ class Store(MessageAdapters):
                 card["document"] = SnapshotDocuments(db, sid).display(row[0], scripts=True)
             return card
 
+    @staticmethod
+    def _manifest_name(card: dict) -> str:
+        return f"session-{card['session_id']}" if card.get("session_id") else card["id"]
+
     def card_manifest_path(self, card):
-        filename = f"session-{card['session_id']}" if card.get("session_id") else card["id"]
+        filename = self._manifest_name(card)
         directory = (self.root / "dependencies").resolve()
         path = directory / f"{filename}.json"
         if path.resolve().parent != directory:
             raise ValueError("角色依赖缓存路径无效")
         return path
 
-    def card_manifest(self, card):
+    def _existing_manifest(self, card: dict) -> Path | None:
+        # A shelf can contain thousands of cards with no downloaded files.
+        # Skip full path resolution only on a confirmed missing generated
+        # name. Existing entries, symlinks and legacy IDs retain all checks.
+        name = self._manifest_name(card)
+        if re.fullmatch(r"(?:session-)?[a-f0-9]{32}", name):
+            try:
+                (self.root / "dependencies" / f"{name}.json").lstat()
+            except FileNotFoundError:
+                return None
         path = self.card_manifest_path(card)
+        return path if path.exists() else None
+
+    def card_manifest(self, card, *, siblings: Collection[str] | None = None):
+        path = self._existing_manifest(card)
         manifest = (
             json.loads(path.read_text(encoding="utf-8"))
-            if path.exists()
+            if path is not None
             else copy.deepcopy(card.get("dependencies", {"resources": {}, "scripts": {}}))
         )
         if card.get("session_id"):
@@ -449,16 +478,12 @@ class Store(MessageAdapters):
         }
         # A session may have resolved resources after the library card was imported.
         # Reuse its pinned blobs when creating another conversation from that card.
-        with self.connection() as db:
-            siblings = [
-                row[0]
-                for row in db.execute(
-                    "SELECT id FROM sessions WHERE card=? ORDER BY created DESC, rowid DESC", (card["id"],)
-                )
-            ]
+        if siblings is None:
+            with self.connection() as db:
+                siblings = card_sessions(db, [card["id"]]).get(card["id"], ())
         for sid in siblings:
-            sibling_path = self.card_manifest_path({"session_id": sid})
-            if not sibling_path.exists():
+            sibling_path = self._existing_manifest({"session_id": sid})
+            if sibling_path is None:
                 continue
             try:
                 sibling = json.loads(sibling_path.read_text(encoding="utf-8"))
@@ -777,8 +802,7 @@ class Store(MessageAdapters):
         from tavern.storage.message_copy import copy_traces, remap_snapshot
 
         new_sid = uid()
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.bulk_write() as db:
             if db.execute(
                 "SELECT 1 FROM context_operations WHERE session=? AND status IN ('queued','running')", (sid,)
             ).fetchone():
@@ -809,10 +833,14 @@ class Store(MessageAdapters):
                 card_data["session_id"] = new_sid
             base_title = (source["title"] or (card_data or {}).get("name") or "对话")[:90]
             title, suffix = f"{base_title} · 副本", 2
-            while db.execute("SELECT 1 FROM sessions WHERE title=?", (title,)).fetchone():
+            titles = {row[0] for row in db.execute("SELECT title FROM sessions")}
+            while title in titles:
                 title, suffix = f"{base_title} · 副本 {suffix}", suffix + 1
             ids = {m["id"]: uid() for m in prefix}
-            copies = [{"id": ids[m["id"]], "parent": ids.get(m["parent"]), "role": m["role"]} for m in prefix]
+            copies = {
+                m["id"]: {"id": ids[m["id"]], "parent": ids.get(m["parent"]), "role": m["role"]}
+                for m in prefix
+            }
             # Every story setting carries over; only identity, progress and references are rewritten.
             insert_row(
                 db,
@@ -828,15 +856,18 @@ class Store(MessageAdapters):
                     # A breakpoint outside the copied prefix has no counterpart in the fork.
                     "cache_breakpoint_message": ids.get(source["cache_breakpoint_message"]),
                     "cache_breakpoint_follow": dump(
-                        reset_follow(copies, json.loads(source["cache_breakpoint_follow"]))
+                        reset_follow(copies.values(), json.loads(source["cache_breakpoint_follow"]))
                     ),
                 },
             )
             # Materialize one selected snapshot at a time. The remaining JSON
             # columns need no identity rewrites and can be copied byte for byte.
             copied_documents = set()
-            for original, copied in zip(prefix, copies, strict=True):
-                row = db.execute("SELECT * FROM messages WHERE id=?", (original["id"],)).fetchone()
+            rows = db.execute(
+                "SELECT m.* FROM json_each(?) p CROSS JOIN messages m ON m.id=p.value WHERE m.session=?",
+                (dump(list(ids)), sid),
+            )
+            for row in rows:
                 snapshot = json.loads(row["snapshot"])
                 ref = (snapshot.get("content") or {}).get("document")
                 if type(ref) is int and ref not in copied_documents:
@@ -850,7 +881,11 @@ class Store(MessageAdapters):
                         raise ValueError("剧情快照引用的角色文档缺失，未创建分支")
                     copied_documents.add(ref)
                 remap_snapshot(snapshot, ids)
-                insert_row(db, "messages", {**row, **copied, "session": new_sid, "snapshot": dump(snapshot)})
+                insert_row(
+                    db,
+                    "messages",
+                    {**row, **copies[row["id"]], "session": new_sid, "snapshot": dump(snapshot)},
+                )
             self.copy_message_adapter(db, "story", sid, new_sid)
             fork_advisor(db, sid, new_sid)
             from tavern.novel.storage import fork as fork_novel
@@ -918,12 +953,21 @@ class Store(MessageAdapters):
                 replay_reply = for_turn.message_id or result["head"]
             scripts = bool((result["card_data"] or {}).get("permission"))
             prefix = []
+            graph = None
             if view == "reader" and reader_base and not scripts:
                 # Script-bearing displays may need to resolve newly available assets.
-                prefix = reader_prefix(db, sid, result["head"], result["revision"], reader_base)
+                graph = message_graph(db, sid)
+                prefix = reader_prefix(graph, result["head"], result["revision"], reader_base)
             # Cache anchors, editability and H labels still see the complete ancestry.
             tail = branch_history(
-                db, sid, result["head"], view, scripts, replay_reply=replay_reply, reader_offset=len(prefix)
+                db,
+                sid,
+                result["head"],
+                view,
+                scripts,
+                replay_reply=replay_reply,
+                reader_offset=len(prefix),
+                graph=graph,
             )
             result["messages"] = prefix + tail if prefix else tail
             if result["messages"]:
@@ -1029,12 +1073,7 @@ class Store(MessageAdapters):
 
     def delete_session(self, sid: str) -> None:
         """Delete all database state owned by a session in one transaction."""
-        with self.connection() as db:
-            # Secure deletion can rewrite hundreds of MiB. Commit them durably to
-            # the WAL once. The API checkpoints after responding, and standalone
-            # callers still checkpoint when their last connection closes.
-            db.execute("PRAGMA wal_autocheckpoint=0")
-            db.execute("BEGIN IMMEDIATE")
+        with self.bulk_write() as db:
             row = db.execute("SELECT card_data FROM sessions WHERE id=?", (sid,)).fetchone()
             if row is None:
                 raise NotFound("会话不存在")
@@ -1109,8 +1148,9 @@ class Store(MessageAdapters):
             ]
 
     def remove_lore_injection(self, sid, anchor_id, entry_id, expected_revision, *, changes_only=False):
-        with self.connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+        from tavern.storage.lore_admissions import remove_injection
+
+        with self.bulk_write() as db:
             if db.execute(
                 "SELECT 1 FROM context_operations WHERE session=? AND status IN ('queued','running')", (sid,)
             ).fetchone():
@@ -1126,47 +1166,7 @@ class Store(MessageAdapters):
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
             branch = branch_path(db, sid, session["head"])
-            found = reached_anchor = False
-            for message in branch:
-                reached_anchor = reached_anchor or message["id"] == anchor_id
-                if not reached_anchor:
-                    continue
-                row = db.execute(
-                    "SELECT m.id,m.snapshot,EXISTS(SELECT 1 FROM story_lore_admissions a "
-                    "WHERE a.message_id=m.id AND a.anchor_id=? AND a.id=?) AS archived "
-                    "FROM messages m WHERE m.id=?",
-                    (anchor_id, entry_id, message["id"]),
-                ).fetchone()
-                snapshot = json.loads(row["snapshot"])
-                changed = False
-                for record in snapshot.get("lore_injections", []):
-                    if record["id"] == entry_id and record["anchor_id"] == anchor_id:
-                        # Keep its anchor and usage state until the original window exits.
-                        record.clear()
-                        record.update(id=entry_id, anchor_id=anchor_id, manually_removed=True)
-                        changed = found = True
-                if row["archived"]:
-                    # A same-turn edit can retire the active copy before the reply commits.
-                    # End the pre-admission markers here without restoring its presence.
-                    db.execute(
-                        "DELETE FROM story_lore_admissions WHERE message_id=? AND anchor_id=? AND id=?",
-                        (row["id"], anchor_id, entry_id),
-                    )
-                    found = True
-                # The anchor/user snapshot predates compilation of its first injection.
-                # Record the removal there too, so regenerating that reply cannot revive it.
-                if not found:
-                    snapshot.setdefault("lore_injections", []).append(
-                        {"id": entry_id, "anchor_id": anchor_id, "manually_removed": True}
-                    )
-                    snapshot.setdefault("lore", {})[entry_id] = {"present": True}
-                    changed = True
-                if changed:
-                    db.execute("UPDATE messages SET snapshot=? WHERE id=?", (dump(snapshot), row["id"]))
-            if not reached_anchor:
-                raise ValueError("只能移除当前分支中的世界书注入")
-            if not found:
-                raise ValueError("世界书注入不存在")
+            remove_injection(db, [m["id"] for m in branch], anchor_id, entry_id)
             db.execute("UPDATE sessions SET revision=revision+1 WHERE id=?", (sid,))
         return {"revision": expected_revision + 1} if changes_only else self.session(sid)
 

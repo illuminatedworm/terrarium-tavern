@@ -8,6 +8,7 @@ import sqlite3
 import time
 import zipfile
 import zlib
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from tavern.character.card_workflow import validate_document
 from tavern.character.cards import card_view, diagnose
 from tavern.character.lore_purpose import upgrade_lore_purposes
+from tavern.character.resources import card_sessions
 from tavern.character.worldbooks import REGISTRY, validate_book
 from tavern.core.kemini import AuxiliaryPart
 from tavern.core.message_adapter import MessageAdapterConfig
@@ -28,9 +30,9 @@ from tavern.search.retrieval_config import ModelProfile
 from tavern.storage.legacy_lore import upgrade_card_record, upgrade_snapshot
 from tavern.storage.legacy_story import OLD_SESSION_FIELDS, supported_package_story, upgrade_package_story
 from tavern.storage.message_copy import copy_snapshot, copy_trace
-from tavern.storage.snapshot_documents import SnapshotDocuments, pack_history, unpack_history
+from tavern.storage.snapshot_documents import SnapshotDocuments, read_document, unpack_history
 from tavern.storage.store import Conflict, dump, insert_row, uid, write_blob
-from tavern.storage.worldbooks import read_defaults, write_defaults
+from tavern.storage.worldbooks import cards_defaults, write_defaults
 
 MAX_UPLOAD = 256 * 1024 * 1024
 MAX_UNPACKED = 512 * 1024 * 1024
@@ -155,36 +157,214 @@ def hashes(card):
     }
 
 
-def export_package(store, selection):
-    if not (
-        selection.settings
-        or selection.personas
-        or selection.worldbooks
-        or selection.cards
-        or selection.sessions
-    ):
-        raise ValueError("请至少选择一种数据")
-    package = {
-        "format": FORMAT,
-        "version": PACKAGE_VERSION,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "includes_api_keys": selection.settings and selection.include_api_keys,
-        "settings": None,
-        "personas": [],
-        "worldbooks": [],
-        "cards": [],
-        "sessions": [],
-    }
-    blobs = set()
-    novel_files = {}
+def _dataset_bytes(package: dict) -> bytes:
+    """Encode one database row at a time, enforcing the exact UTF-8 limit."""
+    buffer = io.BytesIO()
 
-    def pin(card):
-        card["dependencies"] = store.card_manifest(card)
-        blobs.update(hashes(card))
+    def append(data: bytes) -> None:
+        if buffer.tell() + len(data) > MAX_DATASET:
+            raise ValueError("数据清单超过 64 MiB，请分批导出")
+        buffer.write(data)
+
+    def encode(value) -> None:
+        # Only envelopes containing cursor iterators need incremental encoding.
+        # Keep authored records on the standard JSON encoder, including spacing,
+        # escaping, arbitrary key names and nested data.
+        if isinstance(value, Iterator):
+            append(b"[")
+            for index, row in enumerate(value):
+                if index:
+                    append(b", ")
+                encode(row)
+            append(b"]")
+        elif isinstance(value, dict) and any(isinstance(v, Iterator) for v in value.values()):
+            append(b"{")
+            for index, (key, field) in enumerate(value.items()):
+                if index:
+                    append(b", ")
+                append(dump(key).encode() + b": ")
+                encode(field)
+            append(b"}")
+        else:
+            append(dump(value).encode())
+
+    # Release storage immediately even if the recursive encoder itself
+    # survives until the next garbage collection.
+    with buffer:
+        encode(package)
+        return buffer.getvalue()
+
+
+def _story_records(db, sid: str, table: str):
+    # Sort only small rowids via the session index. A direct ORDER BY rowid
+    # on the filtered table can materialize every large snapshot in a temp tree.
+    for row in db.execute(
+        f"SELECT * FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE session=?) ORDER BY rowid",
+        (sid,),
+    ):
+        yield decoded(table, row)
+
+
+def _story_history(db, sid: str):
+    """Allocate package-local numbers by first use, then stream each document once."""
+    references: list[int | str] = []
+    numbers: dict[int, int] = {}
+
+    def messages():
+        for item in _story_records(db, sid, "messages"):
+            if content := item["snapshot"].get("content"):
+                document = content["document"]
+                if type(document) is int:
+                    if document not in numbers:
+                        references.append(document)
+                        numbers[document] = len(references)
+                    content["document"] = numbers[document]
+                else:
+                    # Legacy inline snapshots own their individual documents.
+                    references.append(item["id"])
+                    content["document"] = len(references)
+            yield item
+
+    def documents():
+        for ref in references:
+            if type(ref) is int:
+                yield read_document(db, sid, ref)
+            else:
+                row = db.execute(
+                    "SELECT snapshot FROM messages WHERE id=? AND session=?", (ref, sid)
+                ).fetchone()
+                yield json.loads(row[0])["content"]["document"]
+
+    return messages(), documents()
+
+
+class _Export:
+    """One SQLite read snapshot and the resource inventory for its ZIP."""
+
+    def __init__(self, store, db: sqlite3.Connection, selection: ExportSelection):
+        self.store, self.db, self.selection = store, db, selection
+        self.blobs = set()
+        self.novel_files = {}
+        self.source_hashes = {}
+
+    def pin(self, card, siblings=None):
+        card["dependencies"] = self.store.card_manifest(card, siblings=siblings)
+        self.blobs.update(hashes(card))
         return card
 
-    with store.connection() as db:
-        db.execute("BEGIN")  # All selected database rows share one read snapshot.
+    def session(self, row):
+        from tavern.advisor.transfer import export_bundle as export_advisor
+        from tavern.media.transfer import export_bundle as export_media
+        from tavern.novel.transfer import export_bundle as export_novel
+
+        db, sid = self.db, row["id"]
+        if db.execute(
+            "SELECT 1 FROM turns WHERE session=? AND status IN ('queued','running','awaiting_review')", (sid,)
+        ).fetchone():
+            raise Conflict("请先完成或取消所选对话的当前回合，再导出")
+        session = decoded("sessions", row)
+        session.pop("empty_window_id")
+        session["media_sequence"] = current_sequence(db, sid)
+        session["card_data"] = self.pin(session["card_data"])
+        adapter = db.execute(
+            "SELECT * FROM message_adapter_configs WHERE owner_kind='story' AND owner_id=?", (sid,)
+        ).fetchone()
+        messages, documents = _story_history(db, sid)
+        # Field order matters here. Consuming messages establishes the document
+        # numbers before the documents iterator is opened.
+        return {
+            "session": session,
+            "media": export_media(db, sid, self.blobs),
+            "advisor": export_advisor(db, sid),
+            "novel": export_novel(
+                self.store, db, sid, self.selection.include_novel_files, self.novel_files, self.source_hashes
+            ),
+            "messages": messages,
+            "story_trace": _story_records(db, sid, "story_trace"),
+            "lore_admissions": (
+                dict(item)
+                for item in db.execute(
+                    "SELECT message_id,anchor_id,id,ref,title,text FROM story_lore_admissions WHERE rowid IN ("
+                    "SELECT a.rowid FROM messages m JOIN story_lore_admissions a ON a.message_id=m.id "
+                    "WHERE m.session=?) ORDER BY rowid",
+                    (sid,),
+                )
+            ),
+            "adapter": decoded("message_adapter_configs", adapter) if adapter else None,
+            "documents": documents,
+        }
+
+    def selected_rows(self, table, selected):
+        # Shelf order is reverse insertion order. Sort just rowids and
+        # stream the matching rows in one query, regardless of selection size.
+        if table in ("worldbooks", "cards"):
+            keys = f"SELECT item.rowid FROM json_each(?) ids JOIN {table} item ON item.id=ids.value"
+            params = (dump(selected),)
+            if self.db.execute(f"SELECT count(*) FROM ({keys})", params).fetchone()[0] != len(selected):
+                raise ValueError("选中的数据已被删除，请刷新后重试")
+            yield from self.db.execute(
+                f"SELECT * FROM {table} WHERE rowid IN ({keys}) ORDER BY rowid DESC", params
+            )
+            return
+
+        # User personas follow selection order. Stories follow creation time.
+        order = "ids.key" if table == "personas" else "item.created DESC,item.rowid DESC"
+        rows = self.db.execute(
+            f"SELECT item.rowid FROM json_each(?) ids JOIN {table} item ON item.id=ids.value ORDER BY {order}",
+            (dump(selected),),
+        ).fetchall()
+        if len(rows) != len(selected):
+            raise ValueError("选中的数据已被删除，请刷新后重试")
+        for (rowid,) in rows:
+            yield self.db.execute(f"SELECT * FROM {table} WHERE rowid=?", (rowid,)).fetchone()
+
+    def records(self, table):
+        selected = list(dict.fromkeys(getattr(self.selection, table)))
+        if not selected:
+            return
+        rows = self.selected_rows(table, selected)
+        if table == "sessions":
+            for row in rows:
+                yield self.session(row)
+        elif table == "cards":
+            if self.db.execute(
+                "SELECT 1 FROM card_edit_runs r JOIN card_edits e ON r.workspace=e.id "
+                "WHERE r.status IN ('queued','running') AND e.card IN (SELECT value FROM json_each(?)) LIMIT 1",
+                (dump(selected),),
+            ).fetchone():
+                raise Conflict("请等待制卡 agent 任务完成后导出")
+            siblings = card_sessions(self.db, selected)
+            defaults = cards_defaults(self.store, selected, db=self.db)
+            personas, books = set(self.selection.personas), set(self.selection.worldbooks)
+            for row in rows:
+                cid = row["id"]
+                card = self.pin(decoded(table, row), siblings.get(cid, ()))
+                current = defaults[cid]
+                if current["version"]:
+                    # Defaults travel only with the personas and books packed beside them.
+                    persona = current["persona_id"]
+                    card["defaults"] = {
+                        "persona_id": persona if persona in personas else None,
+                        "worldbook_ids": [wid for wid in current["worldbook_ids"] if wid in books],
+                    }
+                yield card
+        else:
+            for row in rows:
+                yield decoded(table, row)
+
+    def dataset(self) -> bytes:
+        db, selection = self.db, self.selection
+        package = {
+            "format": FORMAT,
+            "version": PACKAGE_VERSION,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "includes_api_keys": selection.settings and selection.include_api_keys,
+            "settings": None,
+            "personas": self.records("personas"),
+            "worldbooks": self.records("worldbooks"),
+            "cards": self.records("cards"),
+            "sessions": self.records("sessions"),
+        }
         if selection.settings:
             document = SettingsDocument.model_validate_json(
                 db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0]
@@ -199,102 +379,31 @@ def export_package(store, selection):
                 "document": raw,
                 "browser": browser_preferences(selection.browser_preferences),
             }
-        for table in ("personas", "worldbooks", "cards", "sessions"):
-            selected = list(dict.fromkeys(getattr(selection, table)))
-            order = {
-                "personas": "selected.key",
-                "sessions": "item.created DESC, item.rowid DESC",
-            }.get(table, "item.rowid DESC")
-            # Sort IDs in list order before loading the full card and story records.
-            rows = db.execute(
-                f"SELECT item.id FROM json_each(?) AS selected JOIN {table} AS item ON item.id=selected.value "
-                f"ORDER BY {order}",
-                (dump(selected),),
-            ).fetchall()
-            if len(rows) != len(selected):
-                raise ValueError("选中的数据已被删除，请刷新后重试")
-            for (identity,) in rows:
-                row = db.execute(f"SELECT * FROM {table} WHERE id=?", (identity,)).fetchone()
-                if table == "personas":
-                    package[table].append(dict(row))
-                elif table == "worldbooks":
-                    package[table].append(decoded(table, row))
-                elif table == "cards":
-                    if db.execute(
-                        "SELECT 1 FROM card_edit_runs r JOIN card_edits e ON r.workspace=e.id "
-                        "WHERE e.card=? AND r.status IN ('queued','running')",
-                        (identity,),
-                    ).fetchone():
-                        raise Conflict("请等待制卡 agent 任务完成后导出")
-                    card = pin(decoded(table, row))
-                    defaults = read_defaults(db, identity)
-                    if defaults["version"]:
-                        # Defaults travel only with the personas and books packed beside them.
-                        persona = defaults["persona_id"]
-                        card["defaults"] = {
-                            "persona_id": persona if persona in selection.personas else None,
-                            "worldbook_ids": [
-                                wid for wid in defaults["worldbook_ids"] if wid in selection.worldbooks
-                            ],
-                        }
-                    package[table].append(card)
-                else:
-                    if db.execute(
-                        "SELECT 1 FROM turns WHERE session=? AND status IN ('queued','running','awaiting_review')",
-                        (identity,),
-                    ).fetchone():
-                        raise Conflict("请先完成或取消所选对话的当前回合，再导出")
-                    session = decoded(table, row)
-                    session.pop("empty_window_id")
-                    session["media_sequence"] = current_sequence(db, identity)
-                    session["card_data"] = pin(session["card_data"])
-                    bundle = {"session": session}
-                    from tavern.media.transfer import export_bundle as export_media
+        return _dataset_bytes(package)
 
-                    bundle["media"] = export_media(db, identity, blobs)
-                    from tavern.advisor.transfer import export_bundle as export_advisor
 
-                    bundle["advisor"] = export_advisor(db, identity)
-                    from tavern.novel.transfer import export_bundle as export_novel
-
-                    bundle["novel"] = export_novel(
-                        store, db, identity, selection.include_novel_files, novel_files
-                    )
-                    for related in ("messages", "story_trace"):
-                        bundle[related] = [
-                            decoded(related, item)
-                            for item in db.execute(
-                                f"SELECT * FROM {related} WHERE session=? ORDER BY rowid", (identity,)
-                            )
-                        ]
-                    bundle["lore_admissions"] = [
-                        dict(item)
-                        for item in db.execute(
-                            "SELECT a.message_id,a.anchor_id,a.id,a.ref,a.title,a.text "
-                            "FROM messages m JOIN story_lore_admissions a ON a.message_id=m.id "
-                            "WHERE m.session=? ORDER BY a.rowid",
-                            (identity,),
-                        )
-                    ]
-                    adapter = db.execute(
-                        "SELECT * FROM message_adapter_configs WHERE owner_kind='story' AND owner_id=?",
-                        (identity,),
-                    ).fetchone()
-                    bundle["adapter"] = decoded("message_adapter_configs", adapter) if adapter else None
-                    documents = SnapshotDocuments(db, identity)
-                    for message in bundle["messages"]:
-                        documents.resolve(message["snapshot"])
-                    package[table].append(pack_history(bundle))
-    resources = blobs | novel_files.keys()
+def export_package(store, selection):
+    if not (
+        selection.settings
+        or selection.personas
+        or selection.worldbooks
+        or selection.cards
+        or selection.sessions
+    ):
+        raise ValueError("请至少选择一种数据")
+    with store.connection() as db:
+        db.execute("BEGIN")  # Consume every cursor inside one read snapshot.
+        export = _Export(store, db, selection)
+        dataset = export.dataset()
+    novel_files = export.novel_files
+    resources = export.blobs | novel_files.keys()
     if len(resources) + 1 > MAX_FILES:
         raise ValueError("数据包文件数量超过 20000 个，请分批导出")
-    dataset = dump(package).encode("utf-8")
-    if len(dataset) > MAX_DATASET:
-        raise ValueError("数据清单超过 64 MiB，请分批导出")
     unpacked = len(dataset)
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("dataset.json", dataset)
+        del dataset
         for digest in sorted(resources):
             if not re.fullmatch(r"[a-f0-9]{64}", digest):
                 raise ValueError("角色资源标识无效")
@@ -311,6 +420,8 @@ def export_package(store, selection):
                         raise ValueError("数据包解压大小超过 512 MiB，请分批导出")
                     checksum.update(chunk)
                     target.write(chunk)
+                    if output.tell() > MAX_UPLOAD:
+                        raise ValueError("数据包超过 256 MiB，请分批导出")
             if checksum.hexdigest() != digest:
                 raise ValueError("数据包资源校验失败，文件可能已损坏")
     result = output.getvalue()
@@ -896,8 +1007,7 @@ def preview(package):
 
 @contextmanager
 def import_transaction(store):
-    with store.connection() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with store.bulk_write() as db:
         written = []
         try:
             yield db, written

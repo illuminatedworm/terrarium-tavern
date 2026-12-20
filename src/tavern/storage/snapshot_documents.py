@@ -16,6 +16,14 @@ def _encode(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def read_document(db: sqlite3.Connection, sid: str, ref: int) -> dict:
+    """Resolve a single version without retaining it across streamed records."""
+    row = db.execute("SELECT document FROM story_documents WHERE session=? AND ref=?", (sid, ref)).fetchone()
+    if row is None:
+        raise ValueError("剧情快照引用的角色文档缺失，无法恢复此版本")
+    return json.loads(row[0])
+
+
 class SnapshotDocuments:
     """One read snapshot or write transaction. Never share a cache across sessions."""
 
@@ -63,12 +71,7 @@ class SnapshotDocuments:
     def read(self, ref: int) -> dict:
         """Read-only within this operation. Head snapshots get their own mutable copy."""
         if ref not in self._loaded:
-            row = self.db.execute(
-                "SELECT document FROM story_documents WHERE session=? AND ref=?", (self.sid, ref)
-            ).fetchone()
-            if row is None:
-                raise ValueError("剧情快照引用的角色文档缺失，无法恢复此版本")
-            self._loaded[ref] = json.loads(row[0])
+            self._loaded[ref] = read_document(self.db, self.sid, ref)
         return self._loaded[ref]
 
     def resolve(self, snapshot: dict) -> dict:

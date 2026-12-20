@@ -494,6 +494,33 @@ async def test_advisor_sends_authorized_tools_at_supported_anthropic_boundary(tm
         assert all(m["role"] in {"user", "assistant"} for m in body["messages"])
 
 
+def test_shared_story_document_keeps_existing_consultation_source_hashes():
+    import hashlib
+
+    from tavern.advisor.context import prepare_history
+
+    document = {"name": "共享的设定", "extra": {"z": True, "a": ["原文", 0]}}
+    messages, expected = [], {}
+    for mid, reason in enumerate((1, 1, True, "修改"), 1):
+        content = {"reason": reason, "document": document, "by": "测试"}
+        state = {"地点": str(mid)}
+        snapshot = {"state": state, "content": content}
+        values = ["相同的正文", state, content]
+        if mid == 2:
+            snapshot["lore_injections"] = [
+                {"id": key, "anchor_id": str(mid), "manually_removed": True} for key in ("z", "a")
+            ]
+            values.append(["a", "z"])
+        messages.append({"id": str(mid), "snapshot": snapshot, "model": values[0]})
+        # Older consultations stored a digest of the complete canonical array.
+        expected[str(mid)] = hashlib.sha256(
+            json.dumps(values, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest()
+    assert prepare_history({"messages": messages}, []) == expected
+    document["name"] = "下一次读取"
+    assert prepare_history({"messages": messages}, []) != expected
+
+
 async def test_long_source_reaches_final_request_without_ids(tmp_path):
     from tests.backend.test_lore_removal import seed
 

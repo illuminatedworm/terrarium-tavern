@@ -85,17 +85,46 @@ def recipient(cfg) -> dict:
     }
 
 
-def source_hash(message, removed):
-    # Hash stored text AND its macro inputs: a displayed identical template can
-    # describe a different event after its snapshot variables have changed.
-    snap = message.get("snapshot", {})
-    if isinstance(snap, str):
-        snap = json.loads(snap)
-    payload = [message.get("model", message.get("raw", "")), snap.get("state", {}), snap.get("content")]
-    if removed:
-        # Unaffected snapshots retain their existing hash across the upgrade.
-        payload.append(sorted(removed))
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+def _source_json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
+
+
+class SourceHasher:
+    """One immutable branch read. Keep at most one encoded card version."""
+
+    def __init__(self) -> None:
+        self._document = None
+        self._metadata = None
+        self._encoded = b""
+
+    def _content(self, content: dict | None) -> bytes:
+        if not content or not isinstance(document := content.get("document"), dict):
+            return _source_json(content)
+        # SnapshotDocuments shares only the document. A turn or reason beside
+        # it can still differ, including JSON values that compare equal in Python.
+        metadata = _source_json({k: v for k, v in content.items() if k != "document"})
+        if self._document is not document or self._metadata != metadata:
+            self._encoded = _source_json(content)
+            self._document, self._metadata = document, metadata
+        return self._encoded
+
+    def __call__(self, message: dict, removed: list[str]) -> str:
+        snap = message.get("snapshot", {})
+        if isinstance(snap, str):
+            snap = json.loads(snap)
+        # Stream the exact sorted JSON array used by saved consultations. The
+        # text, macro inputs and optional withdrawals all affect staleness.
+        digest = hashlib.sha256(b"[")
+        digest.update(_source_json(message.get("model", message.get("raw", ""))))
+        digest.update(b", ")
+        digest.update(_source_json(snap.get("state", {})))
+        digest.update(b", ")
+        digest.update(self._content(snap.get("content")))
+        if removed:
+            digest.update(b", ")
+            digest.update(_source_json(sorted(removed)))
+        digest.update(b"]")
+        return digest.hexdigest()
 
 
 def prepare_history(
@@ -103,6 +132,7 @@ def prepare_history(
 ) -> dict[str, str]:
     """Use the same withdrawal evidence for tool replay, stale labels and summary validity."""
     sources = {} if precomputed is None else precomputed
+    source_hash = SourceHasher()
     removed = set()
     for message in story["messages"]:
         ids = removed_ids(message)

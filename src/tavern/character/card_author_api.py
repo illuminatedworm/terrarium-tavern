@@ -1,5 +1,5 @@
 from anyio import from_thread
-from fastapi import Query, Request
+from fastapi import BackgroundTasks, Query, Request
 from starlette.concurrency import run_in_threadpool
 
 from tavern.application.event_stream import event_response
@@ -53,8 +53,9 @@ def register_editor_routes(app, editor):
         return editor.edits.update(wid, payload.document, payload.expected_revision)
 
     @app.delete("/api/card-edits/{wid}")
-    def discard(wid: str, payload: CardAuthorRevision):
+    def discard(wid: str, payload: CardAuthorRevision, background_tasks: BackgroundTasks):
         editor.edits.delete(wid, payload.expected_revision)
+        background_tasks.add_task(editor.store.checkpoint_wal)
         return {"deleted": True}
 
     @app.post("/api/card-edits/{wid}/undo")

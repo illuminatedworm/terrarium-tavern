@@ -51,12 +51,16 @@ class JobRecord(StrictModel):
 
 
 def export_bundle(db, sid, blobs):
-    assets = [dict(row) for row in db.execute("SELECT * FROM media_assets WHERE session=?", (sid,))]
-    jobs = [dict(row) for row in db.execute("SELECT * FROM media_jobs WHERE session=?", (sid,))]
-    for job in jobs:
-        job["request"] = json.loads(job["request"])
-    blobs.update(a["blob"] for a in assets)
-    return {"assets": assets, "jobs": jobs}
+    def assets():
+        for row in db.execute("SELECT * FROM media_assets WHERE session=?", (sid,)):
+            blobs.add(row["blob"])
+            yield dict(row)
+
+    def jobs():
+        for row in db.execute("SELECT * FROM media_jobs WHERE session=?", (sid,)):
+            yield {**dict(row), "request": json.loads(row["request"])}
+
+    return {"assets": assets(), "jobs": jobs()}
 
 
 def validate_bundle(bundle, messages, blobs, identity):

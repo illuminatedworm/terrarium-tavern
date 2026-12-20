@@ -672,7 +672,9 @@ def create_app(data_dir=None):
         )
 
     @app.post("/api/sessions/{sid}/fork", status_code=201)
-    def fork_session(sid: str, payload: SessionFork, changes_only: bool = False):
+    def fork_session(
+        sid: str, payload: SessionFork, background_tasks: BackgroundTasks, changes_only: bool = False
+    ):
         result = store.fork_session(
             sid,
             payload.message_id,
@@ -680,6 +682,7 @@ def create_app(data_dir=None):
             confirm_novel=payload.confirm_novel,
             changes_only=changes_only,
         )
+        background_tasks.add_task(store.checkpoint_wal)
         return JSONResponse(result, status_code=201)
 
     @app.put("/api/sessions/{sid}/messages/{mid}/version")
@@ -692,7 +695,12 @@ def create_app(data_dir=None):
 
     @app.delete("/api/sessions/{sid}/lore-injections/{anchor_id}/{entry_id:path}")
     async def remove_lore_injection(
-        sid: str, anchor_id: str, entry_id: str, change: LoreInjectionRemoval, reader: bool = False
+        sid: str,
+        anchor_id: str,
+        entry_id: str,
+        change: LoreInjectionRemoval,
+        background_tasks: BackgroundTasks,
+        reader: bool = False,
     ):
         result = await run_in_threadpool(
             store.remove_lore_injection,
@@ -702,6 +710,7 @@ def create_app(data_dir=None):
             change.expected_revision,
             changes_only=reader,
         )
+        background_tasks.add_task(store.checkpoint_wal)
         return await session(sid, reader=True) if reader else await run_in_threadpool(JSONResponse, result)
 
     @app.get("/api/sessions/{sid}/story/messages/{mid}/lore-previews")

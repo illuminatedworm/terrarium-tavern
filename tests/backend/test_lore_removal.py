@@ -79,7 +79,11 @@ def test_removal_checks_revision_scope_and_active_turn(tmp_path):
         store.remove_lore_injection(*args, 99)
     with pytest.raises(ValueError):
         store.remove_lore_injection(session["id"], "other", "e", 0)
-    with pytest.raises(ValueError):
+    # A missing entry must not rewrite an entire branch just to roll it back.
+    with store.connection() as db:
+        db.execute("""CREATE TRIGGER reject_spurious_removal BEFORE UPDATE OF snapshot ON messages
+            BEGIN SELECT RAISE(ABORT, 'unexpected snapshot write'); END""")
+    with pytest.raises(ValueError, match="世界书注入不存在"):
         store.remove_lore_injection(session["id"], session["head"], "missing", 0)
     assert store.session(session["id"])["snapshot"] == session["snapshot"]
     store.create_turn(
@@ -87,6 +91,42 @@ def test_removal_checks_revision_scope_and_active_turn(tmp_path):
     )
     with pytest.raises(Conflict):
         store.remove_lore_injection(*args, 0)
+
+
+def test_removal_preserves_other_anchors_and_sibling_replies(tmp_path):
+    store = Store(tmp_path)
+    session = seed(store)
+    sid, anchor = session["id"], session["head"]
+    key = '章节."一"[0]/灯塔'
+    marker = {"id": key, "anchor_id": anchor, "manually_removed": True}
+    retained = {"id": key, "anchor_id": "later", "content": "另一位置"}
+    source = {"id": key, "anchor_id": anchor, "content": "仅移除这里"}
+    usage = {key: {"present": True, "last_used": 3}}
+    original = session["snapshot"] | {"lore": usage, "lore_injections": [source]}
+    latest = original | {"lore_injections": [retained, source]}
+    with store.connection() as db:
+        db.executemany(
+            "INSERT INTO messages(id,session,parent,role,raw,model,display,snapshot,created) "
+            "VALUES (?,?,?,?,'','','',?,1)",
+            [
+                ("input", sid, anchor, "user", dump(session["snapshot"])),
+                ("selected", sid, "input", "assistant", dump(original)),
+                ("sibling", sid, "input", "assistant", dump(original)),
+                ("later", sid, "selected", "user", dump(original)),
+                ("last", sid, "later", "assistant", dump(latest)),
+            ],
+        )
+        db.execute("UPDATE sessions SET head='last' WHERE id=?", (sid,))
+    store.remove_lore_injection(sid, anchor, key, 0, changes_only=True)
+    with store.connection() as db:
+        rows = {mid: json.loads(raw) for mid, raw in db.execute("SELECT id,snapshot FROM messages")}
+    assert rows["sibling"] == original
+    assert rows["last"]["lore_injections"] == [retained, marker]
+    assert rows["last"]["lore"] == usage
+    for mid in (anchor, "input"):
+        assert rows[mid]["lore_injections"] == [*session["snapshot"]["lore_injections"], marker]
+        assert rows[mid]["lore"][key] == {"present": True}
+    assert rows["selected"]["lore_injections"] == rows["later"]["lore_injections"] == [marker]
 
 
 async def test_removal_api(tmp_path):

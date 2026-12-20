@@ -60,14 +60,20 @@ def branch_path(db: sqlite3.Connection, sid: str, head: str | None) -> list[sqli
     return _path({row["id"]: row for row in rows}, head)
 
 
+def message_graph(db: sqlite3.Connection, sid: str) -> dict[str, sqlite3.Row]:
+    """One ordered set of links for both the reader cursor and sibling versions."""
+    rows = db.execute("SELECT id,parent,role FROM messages WHERE session=? ORDER BY created,rowid", (sid,))
+    return {row["id"]: row for row in rows}
+
+
 def reader_prefix(
-    db: sqlite3.Connection, sid: str, head: str | None, revision: int, base: tuple[str, int]
+    graph: dict[str, sqlite3.Row], head: str | None, revision: int, base: tuple[str, int]
 ) -> list[dict]:
     """Reuse only the exact old head or one ordinary exchange appended to it."""
     previous, seen = base
     if not previous or revision - seen not in (0, 1):
         return []
-    path = branch_path(db, sid, head)
+    path = _path(graph, head)
     if revision == seen:
         return [dict(m) for m in path] if head == previous else []
     if (
@@ -96,16 +102,15 @@ def branch_history(
     *,
     replay_reply: str | None = None,
     reader_offset: int = 0,
+    graph: dict[str, sqlite3.Row] | None = None,
 ) -> list[dict]:
     if not head:
         return []
     if view in ("preview", "turn"):
         path = branch_path(db, sid, head)
     else:
-        rows = db.execute(
-            "SELECT id,parent,role FROM messages WHERE session=? ORDER BY created,rowid", (sid,)
-        )
-        graph = {row["id"]: row for row in rows}
+        if graph is None:
+            graph = message_graph(db, sid)
         path = _path(graph, head)[reader_offset:]
     if not path:
         return []

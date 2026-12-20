@@ -38,6 +38,23 @@ def package(store, **options):
     return read_package(export_package(store, ExportSelection(**options)), store)
 
 
+def test_export_limit_counts_encoded_bytes_and_stops_reading_at_overflow(monkeypatch):
+    from tavern.storage import transfer
+
+    message = {"content": '首行\n"原文" 🌙', "snapshot": {"value": [True, 1, None]}}
+    expected = dump({"sessions": [{"messages": [message]}]}).encode()
+    monkeypatch.setattr(transfer, "MAX_DATASET", len(expected))
+    assert transfer._dataset_bytes({"sessions": iter([{"messages": iter([message])}])}) == expected
+
+    def records():
+        yield message
+        pytest.fail("超出清单上限后仍在读取后续消息")
+
+    monkeypatch.setattr(transfer, "MAX_DATASET", len(expected) - 5)
+    with pytest.raises(ValueError, match="数据清单超过"):
+        transfer._dataset_bytes({"sessions": iter([{"messages": records()}])})
+
+
 def test_pre_media_imports_open_with_an_upgraded_sqlite_default(tmp_path, monkeypatch):
     from tavern.storage import schema
 
@@ -102,6 +119,36 @@ def test_package_round_trip_preserves_list_order(tmp_path):
         assert [row["name"] for row in rows[: len(selected[key])]] == [
             row["name"] for row in original[key][::2]
         ]
+
+
+def test_card_export_uses_one_snapshot_and_newest_shared_dependency(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    first, _, earlier = seed(store)
+    later = store.new_session(SessionCreate(card_id=first["id"]))
+    other = store.import_card(dump({"name": "无关联故事"}).encode())
+    url = "https://cards.example/shared"
+    directory = store.root / "dependencies"
+    directory.mkdir(exist_ok=True)
+    for story, resource in ((earlier, b"earlier"), (later, b"later")):
+        manifest = {"resources": {url: {"hash": store.blob(resource)}}, "scripts": {}}
+        store.card_manifest_path(story["card_data"]).write_text(dump(manifest), encoding="utf-8")
+    original = store.connection
+    reads = []
+
+    @contextmanager
+    def counted():
+        with original() as db:
+            reads.append(True)
+            yield db
+
+    monkeypatch.setattr(store, "connection", counted)
+    archive = export_package(store, ExportSelection(settings=False, cards=[first["id"], other["id"]]))
+    assert len(reads) == 1
+    payload, blobs = read_package(archive, store)
+    by_id = {c["id"]: c["dependencies"] for c in payload["cards"]}
+    assert by_id[other["id"]]["resources"] == {}
+    assert blobs[by_id[first["id"]]["resources"][url]["hash"]] == b"later"
+    assert b"earlier" not in blobs.values()
 
 
 def previous_story_keys(bundle):
@@ -287,6 +334,7 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
     # Text and variable keys can coincide with record IDs. Only references
     # managed by the runtime should follow the new identity on import.
     snapshot["state"] = {"hp": 75, first["id"]: persona["id"]}
+    snapshot["story"]["model_references"] = {"@D1": first["id"]}
     frozen = {**card["document"], "name": "历史称谓", "description": "旧设定" * 1000}
     snapshot["content"] = {"document": frozen, "reason": "本轮设定"}
     snapshot["lore_injections"] = [
@@ -366,6 +414,10 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
     assert restored["cache_breakpoint_message"] == message["id"]
     assert restored["title"] == card["id"]
     assert message["snapshot"]["state"] == snapshot["state"]
+    assert message["snapshot"]["story"]["model_references"] == {"@D1": message["id"]}
+    assert payload["sessions"][0]["messages"][0]["snapshot"]["story"]["model_references"] == {
+        "@D1": first["id"]
+    }
     assert message["auxiliary"] == []
     assert message["snapshot"]["lore_injections"][0]["anchor_id"] == message["id"]
     with store.connection() as db:
