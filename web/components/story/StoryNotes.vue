@@ -9,7 +9,10 @@ import ContextStrategyControls from './ContextStrategyControls.vue';
 import StoryPlot from './StoryPlot.vue';
 import { historyRefLabel } from '../../lib/storyHistory';
 
-const props = defineProps<{ session: Session; disabled: boolean; active?: boolean }>();
+// Dialogs mount only while visible. The sidebar stays mounted and supplies its visibility.
+const props = withDefaults(defineProps<{ session: Session; disabled: boolean; active?: boolean }>(), {
+  active: true,
+});
 const edits = inject(storyEditsKey)!;
 const records = ref<any>(null);
 const loadedRevision = ref<number | null>(null);
@@ -50,8 +53,7 @@ const notes = computed(() =>
 watch(
   [() => props.session.id, () => props.session.revision, () => props.active],
   ([id, revision, active]) => {
-    if (active !== false && (displayedSession !== id || loadedRevision.value !== revision))
-      void refreshNotes();
+    if (active && (displayedSession !== id || loadedRevision.value !== revision)) void refreshNotes();
   },
   { immediate: true },
 );

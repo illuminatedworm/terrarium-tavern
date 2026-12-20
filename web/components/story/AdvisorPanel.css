@@ -152,12 +152,10 @@
 }
 .advisor-context-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 6px 12px;
   min-width: 0;
-}
-.advisor-context-actions {
-  gap: 12px;
   margin-left: auto;
 }
 .advisor-controls {

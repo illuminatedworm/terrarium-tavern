@@ -11,6 +11,7 @@ from playwright.async_api import async_playwright, expect
 
 from tavern.application.api import create_app
 from tavern.desktop_browser import system_browser
+from tests.backend.test_card_author import ToolLLM
 from tests.backend.test_story import Model, handoff
 
 
@@ -74,9 +75,8 @@ async def main():
                 await expect(page.locator(".message.assistant").nth(1)).to_contain_text("她点头应下")
                 assert "工作过程" not in await page.locator(".message.assistant").nth(1).inner_text()
                 activity = page.locator(".agent-message-activity")
-                await expect(activity.locator(".activity-name")).to_have_text(
-                    ["read_history", "read_history", "write_note", "new_context"]
-                )
+                expected_tools = ["read_history", "read_history", "write_note", "new_context", "begin_story"]
+                await expect(activity.locator(".activity-name")).to_have_text(expected_tools)
                 assert await activity.locator("details[open]").count() == 0
                 assert await page.evaluate("""() => {
                     const activity = document.querySelector('.agent-message-activity');
@@ -151,9 +151,7 @@ async def main():
                     finally:
                         await context.close()
                 await page.reload()
-                await expect(page.locator(".activity-name")).to_have_text(
-                    ["read_history", "read_history", "write_note", "new_context"]
-                )
+                await expect(page.locator(".activity-name")).to_have_text(expected_tools)
                 assert await page.locator(".agent-message-activity details[open]").count() == 0
                 await page.get_by_role("button", name="Agent 工作记录", exact=True).click()
                 await expect(page.locator(".work-toolbar h2")).to_contain_text("Debug")
@@ -240,8 +238,35 @@ async def main():
                 await tool_item("召回设定").get_by_role("button", name="查看发送给模型的定义").click()
                 await page.screenshot(path=str(output / "tools-mobile.png"))
                 assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                # The review shortcut must keep the player's question and wait for an explicit send.
+                review = ToolLLM([("read_skill", {})])
+                app.state.advisor.provider_factory = lambda: review
+                await page.get_by_role("tab", name="参谋", exact=True).click()
+                question = page.get_by_label("咨询参谋 agent", exact=True)
+                await question.fill("想聊聊钟楼那一段。")
+                shortcut = page.get_by_role("button", name="复盘游玩", exact=True)
+                await shortcut.click()
+                await shortcut.click()
+                await expect(question).to_be_focused()
+                draft = await question.input_value()
+                assert draft.count("复盘") == 1 and draft.endswith("想聊聊钟楼那一段。")
+                assert not review.call_log
+                await page.screenshot(path=str(output / "advisor-mobile.png"))
+                await page.get_by_role("button", name="发送咨询", exact=True).click()
+                await expect(page.locator(".advisor-user-message")).to_have_text(draft)
+                await page.locator(".advisor-tool-record summary").click()
+                await expect(page.locator(".advisor-tool-record pre")).to_contain_text("play-experience")
                 await page.set_viewport_size({"width": 1440, "height": 900})
+                await page.get_by_role("tab", name="工具", exact=True).click()
                 await page.get_by_role("button", name="展开左侧栏", exact=True).click()
+                # Tool changes advance the revision while the scene sidebar is hidden.
+                note_reads = []
+
+                def observe_notes(request):
+                    if request.method == "GET" and request.url.endswith("/story"):
+                        note_reads.append(request.url)
+
+                page.on("request", observe_notes)
                 await state_read.check()
                 await expect(state_read).to_be_enabled()
                 await expect(update_variables).to_be_enabled()
@@ -255,6 +280,7 @@ async def main():
                 await search_toggle.check()
                 await expect(search_toggle).to_be_checked()
                 await expect(search_toggle).to_be_enabled()
+                assert not note_reads
                 await page.get_by_role("tab", name="场景", exact=True).click()
                 notes = page.get_by_role("region", name="窗口与笔记")
                 await expect(notes.locator(".window-number")).to_have_text("2")
@@ -266,14 +292,19 @@ async def main():
                 handoff_view = notes.get_by_role("region", name="交接笔记（handoff）", exact=True)
                 await expect(handoff_view.locator("textarea")).to_have_count(0)
                 await expect(handoff_view).to_contain_text("约定明天钟楼见面")
+                assert note_reads
+                page.remove_listener("request", observe_notes)
                 await expect(notes.locator(".stepper output")).to_have_text("2")
                 await notes.get_by_role("button", name="换新窗口", exact=True).click()
                 await expect(notes.locator(".window-number")).to_have_text("3")
-                await page.get_by_role("button", name="变量与记忆", exact=True).click()
                 modal = page.get_by_role("dialog")
-                await expect(
-                    modal.get_by_role("region", name="交接笔记（handoff）", exact=True)
-                ).to_contain_text("约定明天钟楼见面")
+                for entry in ("窗口与笔记", "变量与记忆"):
+                    await page.get_by_role("button", name=entry, exact=True).click()
+                    await expect(
+                        modal.get_by_role("region", name="交接笔记（handoff）", exact=True)
+                    ).to_contain_text("约定明天钟楼见面")
+                    if entry == "窗口与笔记":
+                        await modal.get_by_role("button", name="关闭", exact=True).click()
                 await page.set_viewport_size({"width": 390, "height": 844})
                 await page.screenshot(path=str(output / "mobile.png"))
                 assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -300,7 +331,7 @@ async def main():
                 # chronological message order when checking native tool pairs.
                 entries = history.locator(".context-entry")
                 await expect(entries.locator(".badge")).to_have_text(
-                    ["user", "assistant", "user", "assistant", "tool", "assistant", "tool"]
+                    ["user", "assistant", "user", "assistant", "tool", "assistant", "tool", "assistant"]
                 )
                 await entries.nth(3).locator("summary").click()
                 await expect(entries.nth(3).locator("pre")).to_contain_text("read_note")

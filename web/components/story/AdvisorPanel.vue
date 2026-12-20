@@ -235,6 +235,13 @@ watch(
   },
 );
 onMounted(initialize);
+function reviewPlay() {
+  const question = '请用内置指引复盘游玩体验。';
+  if (!draft.value.startsWith(question)) {
+    draft.value = draft.value ? question + '\n' + draft.value : question;
+  }
+  input.value?.focus();
+}
 async function submit() {
   if (!draft.value.trim() || pending.value || unavailable.value || loading.value) return;
   const text = draft.value;
@@ -404,6 +411,13 @@ const starters = computed(() => [
     <div class="advisor-context-bar">
       <small class="muted">{{ scopeLabel }}</small>
       <div class="advisor-context-actions">
+        <button
+          title="在咨询草稿开头填入复盘问题，编辑后再发送"
+          :disabled="loading || running || pending"
+          @click="reviewPlay"
+        >
+          复盘游玩
+        </button>
         <button
           :disabled="running || pending"
           :aria-expanded="showContextOptions"

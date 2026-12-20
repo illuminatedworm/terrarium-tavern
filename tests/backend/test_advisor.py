@@ -3,6 +3,7 @@
 import copy
 import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -80,6 +81,37 @@ async def test_readonly_chat_and_complete_history(tmp_path, monkeypatch):
     assert not names & {"write_handoff", "write_note", "write_plot", "patch_state", "revise_content"}
     assert not names & {"novel_outline", "search_novel", "read_novel"}
     assert "search_notes" in names
+
+
+async def test_play_experience_guides_are_scoped_complete_and_replayed(tmp_path):
+    _, store, session, advisor = setup(tmp_path)
+    sid = session["id"]
+    root = Path(__file__).parents[2] / "src/tavern/skills/play-experience"
+    guides = {p.relative_to(root).as_posix(): p.read_text("utf-8") for p in root.rglob("*.md")}
+    entry = guides.pop("SKILL.md")
+    assert guides and all(f"]({name})" in entry for name in guides)
+    review = ToolLLM(
+        [
+            ("read_skill", {}),
+            *(("read_skill", {"resource": name}) for name in guides),
+            ("read_skill", {"resource": "../card-authoring/card-guide.md"}),
+        ]
+    )
+    result = await ask(advisor, sid, review, "和我一起复盘游玩体验。")
+    assert result["status"] == "completed", result
+    assert "read_skill" in {tool.name for tool in review.schemas[0]}
+    expected = {"SKILL.md": entry, **guides}
+    first = dump(review.call_log[0])
+    assert all(text.splitlines()[0] not in first for text in guides.values())
+    assert "name: play-experience" not in first
+    followup = ToolLLM([])
+    result = await ask(advisor, sid, followup, "那一段其实是我在圆场，先别保存。")
+    assert result["status"] == "completed", result
+    for messages in (review.call_log[-1], followup.call_log[0]):
+        returned = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        assert "error" in returned.pop()
+        assert {r["resource"]: r["text"] for r in returned} == expected
+    assert store.session(sid)["revision"] == session["revision"]
 
 
 async def test_advisor_novel_revocation_rejects_an_inflight_excerpt(tmp_path, monkeypatch):

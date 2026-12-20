@@ -23,7 +23,7 @@
 | `scripting/` | 共享模型传输、原生回复、隔离脚本、依赖和 MVU 处理 |
 | `android/` | Android 专属的本地模型、文档解析与启动；桌面只导入其中的平台判断 `platform.py`，分叉点见 [Android 开发](android.md#与桌面的边界) |
 
-`skills/`、`tokenizer_data/` 是随包资源，`static/` 保存生成的界面与脚本。制卡 agent 的内置指引分为[制卡](../../src/tavern/skills/card-authoring/card-guide.md)与[适配](../../src/tavern/skills/adapt-card-to-tavern/SKILL.md)两组，读取链路见[制卡 agent 设计](../design/card-author.md#内置指引)。
+`skills/`、`tokenizer_data/` 是随包资源，`static/` 保存生成的界面与脚本。参谋 agent 按需读取[游玩体验分析](../design/advisor.md#游玩体验分析)指引。制卡 agent 的内置指引分为[制卡](../../src/tavern/skills/card-authoring/card-guide.md)与[适配](../../src/tavern/skills/adapt-card-to-tavern/SKILL.md)两组，读取链路见[制卡 agent 设计](../design/card-author.md#内置指引)。
 
 ## 前端与生成资源
 

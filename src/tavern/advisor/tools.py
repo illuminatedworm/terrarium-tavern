@@ -2,6 +2,7 @@
 
 from functools import cached_property
 from heapq import nlargest
+from pathlib import Path
 from typing import Annotated, Literal
 
 import jsonpointer
@@ -27,6 +28,22 @@ class ContextRead(Arguments):
     field: Literal["handoff", "plot", "turn_preference", "persona", "title"] = Field(
         description="Current story information to read; missing data is not generated."
     )
+
+
+class PlayExperienceGuide(Arguments):
+    resource: Literal[
+        "SKILL.md",
+        "references/interaction.md",
+        "references/style.md",
+        "references/preference.md",
+    ] = Field(default="SKILL.md", description="先读 SKILL.md，再按需用其中的相对路径读取专题。")
+
+    def read(self) -> str:
+        path = Path(__file__).parents[1] / "skills" / "play-experience" / self.resource
+        try:
+            return path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise ValueError(f"无法读取游玩体验分析指引 {self.resource}，请检查安装文件") from error
 
 
 class PreferenceUpdate(Arguments):
@@ -97,6 +114,11 @@ NOVEL_CHAR_LIMIT = 40_000
 SPECS = {name: STORY_SPECS[name] for name in READ_NAMES}
 SPECS.update(
     {
+        "read_skill": (
+            PlayExperienceGuide,
+            "读取游玩体验分析的内置指引全文。和玩家复盘游玩、分析哪里不顺或定制文风时使用。"
+            "窗口中已有的指引无需重读。普通剧情问答和简单偏好编辑不用调用。",
+        ),
         "read_story_context": (
             ContextRead,
             "Read the current story handoff, future plot, turn preference, user persona or conversation title. Read-only; missing values stay absent. For handoff and plot, available means the field exists; content may be empty.",
@@ -216,6 +238,9 @@ class AdvisorTools:
         if name not in {d.get("function", {}).get("name") for d in owner.definitions}:
             raise ValueError("参谋 agent 没有此工具权限")
         args = SPECS[name][0].model_validate_json(raw)
+        if name == "read_skill":
+            text = await run_io(args.read)
+            return {"resource": args.resource, "text": owner.view.protocol_text(text)}
         return owner.view.expose(await self.dispatch(name, args))
 
     def check_novel_access(self):

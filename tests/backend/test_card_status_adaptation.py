@@ -161,7 +161,10 @@ async def test_skill_is_whitelisted_and_full_resource_reaches_editor_model(tmp_p
         Skill(resource="../editor_config.py")
     # Guides point to each other by resource name; every named guide must stay readable.
     root = Path(__file__).parents[2] / "src/tavern/skills"
-    texts = [SYSTEM, *(path.read_text(encoding="utf-8") for path in root.rglob("*.md"))]
+    paths = [
+        p for folder in ("card-authoring", "adapt-card-to-tavern") for p in (root / folder).rglob("*.md")
+    ]
+    texts = [SYSTEM, *(path.read_text(encoding="utf-8") for path in paths)]
     named = {
         name
         for text in texts
@@ -183,7 +186,7 @@ async def test_skill_is_whitelisted_and_full_resource_reaches_editor_model(tmp_p
             path.relative_to(
                 path.parents[1] if path.parent.name == "references" else path.parent
             ).as_posix(): path.read_text(encoding="utf-8")
-            for path in root.rglob("*.md")
+            for path in paths
         }
         saved_view = editor.edits.context(wid)["view"]
         view = ModelView()

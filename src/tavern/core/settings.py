@@ -67,6 +67,7 @@ LEGACY_ADVISOR_PROMPT_HASHES = {
     "7fcffe8be2d2a71e5a631f6a4a7bd2387321e95519d1cc7de455a5c28ec61e05",
     "28a812d6b0a58f07fe62828a35f0ac1f582d86502ad5a179bbaa35d556213b67",
     "ec9863561e1d7e64bbfd65d751d4682cdd5da22a5fc033c89126c43290c2bcfb",
+    "35b235a6b0e6cbb15950d753f85e1058d97e2ff0982f2a28c9f102a6ff06d8bf",
 }
 
 # Previous built-in Card Author prompts replaced by the current rules.

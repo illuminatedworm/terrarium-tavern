@@ -78,6 +78,7 @@ export const toolLabels: Record<string, string> = {
   search_notes: '查找笔记',
   read_note: '读取笔记',
   search_memory: '查找记忆',
+  read_skill: '读取游玩体验分析指引',
   read_story_context: '读取故事背景',
   search_consultation: '查找旧咨询',
   read_consultation: '读取旧咨询',
