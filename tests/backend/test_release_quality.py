@@ -28,6 +28,37 @@ def test_database_version_is_stable_and_newer_database_is_untouched(tmp_path):
         assert db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [("meta",)]
 
 
+def test_event_index_upgrade_counts_only_reclaimable_bytes_and_tracks_compaction(tmp_path):
+    from tavern.storage.maintenance import cleanup, storage_report
+    from tavern.storage.store import dump
+
+    store = Store(tmp_path)
+    card = store.import_card(b'{"name":"fixture"}')
+    session = store.new_session(SessionCreate(card_id=card["id"]))
+    tid, _ = store.create_turn(session["id"], TurnRequest(operation_id="legacy", expected_revision=0))
+    store.set_turn(tid, status="committed")
+    body = {"messages": ["中文正文 🕯" * 1000], "nested": {"detail_expired": True}}
+    store.event(tid, "provider_request", body)
+    store.event(tid, "usage", {"usage": {"prompt_tokens": 42}})
+    store.event(tid, "story_tool", {"detail_expired": True, "message": "已清理"})
+    with store.connection() as db:
+        db.execute("UPDATE turns SET created=1")
+        db.execute("DROP INDEX events_turn")
+        db.execute("CREATE INDEX events_turn ON events(turn,seq)")
+        db.execute("UPDATE meta SET value='48' WHERE key='schema_version'")
+    events = store.events(tid)
+    upgraded = Store(tmp_path)
+    assert list(tmp_path.glob("before-upgrade-schema48-*.sqlite3"))
+    assert upgraded.events(tid) == events
+    chunk = {"text": "继续"}
+    upgraded.event(tid, "text", chunk)
+    expected = sum(len(dump(value).encode()) for value in (body, chunk))
+    assert storage_report(upgraded)["reclaimable_bytes"] == expected
+    cleanup(upgraded)
+    assert storage_report(upgraded)["detail_bytes"] == 0
+    assert upgraded.latest_usage(session["id"]) == {"prompt_tokens": 42}
+
+
 @pytest.mark.parametrize("reranker", ["ready", "failed"])
 async def test_recursive_admission_and_degradation_use_original_query(tmp_path, reranker):
     from tavern.search.retrieval import RetrievalEngine

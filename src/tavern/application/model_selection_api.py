@@ -4,7 +4,6 @@ import json
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from tavern.character.editor_view import workspace_view
 from tavern.core.channels import Channel
 from tavern.core.errors import NotFound
 from tavern.core.model_selection import ModelSelection, select_runtime
@@ -73,7 +72,7 @@ def register_model_selection_routes(app, store, editor):
                 "UPDATE card_author_conversations SET model_selection=? WHERE id=?",
                 (selection.model_dump_json(exclude_defaults=True), wid),
             )
-        return workspace_view(editor.edits.conversation(wid), reader)
+        return editor.workspace_store(reader).conversation(wid)
 
     @app.put("/api/card-author/conversations/{wid}/channel-origin")
     def classify_editor(wid: str, edit: ChannelEdit, reader: bool = False):
@@ -90,4 +89,4 @@ def register_model_selection_routes(app, store, editor):
                 "UPDATE card_author_conversations SET channel_origin=?,model_selection=? WHERE id=?",
                 (edit.channel_origin, dump({}), wid),
             )
-        return workspace_view(editor.edits.conversation(wid), reader)
+        return editor.workspace_store(reader).conversation(wid)

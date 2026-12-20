@@ -7,6 +7,7 @@ import time
 from tavern.character.card_workflow import validate_document, validation_report
 from tavern.character.cards import card_view, diagnose
 from tavern.character.editor_cache import DEFAULT_FOLLOW
+from tavern.character.editor_view import reader_cards, reader_runs
 from tavern.character.editor_worldbook import (
     NAME_LIMIT,
     is_worldbook,
@@ -114,12 +115,28 @@ def initialize(store):
                     "INSERT OR IGNORE INTO card_author_traces VALUES (?,?)", (latest[0], dump(messages))
                 )
         db.execute("DELETE FROM card_edits")
+        # Keep only compact projections in the indexes. The shelf needs no
+        # documents, and run ancestry needs neither input text nor responses.
+        db.execute("""CREATE INDEX IF NOT EXISTS card_author_shelf ON card_author_conversations(
+            id,revision,title,created,updated,channel_origin,model_selection,cache_follow,
+            json_array_length(payload,'$.cards'),json_extract(payload,'$.cards[0].card'),
+            json_array_length(payload,'$.files'),json_extract(payload,'$.files'),
+            json_type(payload,'$.state.persona_attachments'))""")
+        db.execute("""CREATE INDEX IF NOT EXISTS card_edit_runs_summary ON card_edit_runs(
+            workspace,id,status,created,error,json_extract(request,'$.resume_run_id'),
+            json_extract(request,'$.skill'),json_extract(request,'$._target_labels'))""")
+        # id is the rowid, already ordered within each (workspace,ref).
+        db.execute("CREATE INDEX IF NOT EXISTS card_edit_versions_ref ON card_edit_versions(workspace,ref)")
+        db.execute("DROP INDEX IF EXISTS card_edit_versions_workspace")
 
 
 class Conversations:
     def load(self, db, wid, *, metadata_only=False):
         columns = "id,revision,channel_origin,model_selection,cache_follow" if metadata_only else "*"
-        row = db.execute(f"SELECT {columns} FROM card_author_conversations WHERE id=?", (wid,)).fetchone()
+        index = "INDEXED BY card_author_shelf" if metadata_only else ""
+        row = db.execute(
+            f"SELECT {columns} FROM card_author_conversations {index} WHERE id=?", (wid,)
+        ).fetchone()
         if not row:
             raise NotFound("制卡对话不存在")
         metadata = dict(row)
@@ -213,8 +230,9 @@ class Conversations:
         # The shelf only needs counts and labels. Card bodies and attachment
         # contents can dominate the stored JSON and never leave SQLite here.
         filter_card = (
-            """WHERE EXISTS (SELECT 1 FROM json_each(c.payload,'$.cards') item
-            WHERE json_extract(item.value,'$.card')=?)"""
+            """WHERE json_extract(c.payload,'$.cards[0].card')=? OR
+            (json_array_length(c.payload,'$.cards')>1 AND EXISTS (
+                SELECT 1 FROM json_each(c.payload,'$.cards') item WHERE json_extract(item.value,'$.card')=?))"""
             if cid is not None
             else ""
         )
@@ -224,13 +242,15 @@ class Conversations:
                 coalesce(nullif(c.title,''),nullif((SELECT substr(content,1,64) FROM card_author_messages
                     WHERE workspace=c.id AND role='user' ORDER BY seq LIMIT 1),''),'新制卡对话') AS title,
                 json_array_length(c.payload,'$.cards') AS card_count,
-                (SELECT count(*) FROM json_each(c.payload,'$.state.persona_attachments'))
+                CASE WHEN json_type(c.payload,'$.state.persona_attachments') IS NULL THEN 0
+                  ELSE (SELECT count(*) FROM json_each(c.payload,'$.state.persona_attachments')) END
                     + coalesce(json_array_length(c.payload,'$.files'),0) AS other_count,
                 coalesce((SELECT status FROM card_edit_runs WHERE workspace=c.id ORDER BY created DESC,rowid DESC LIMIT 1),'empty') AS status,
                 (SELECT count(*) FROM card_edit_runs WHERE workspace=c.id) AS turn_count,
                 EXISTS(SELECT 1 FROM card_author_progress WHERE workspace=c.id) AS resumable
-                FROM card_author_conversations c {filter_card} ORDER BY c.updated DESC,c.rowid DESC""",
-                (cid,) if cid is not None else (),
+                FROM card_author_conversations c INDEXED BY card_author_shelf {filter_card}
+                ORDER BY c.updated DESC,c.rowid DESC""",
+                (cid, cid) if cid is not None else (),
             )
             result = []
             for row in rows:
@@ -239,17 +259,23 @@ class Conversations:
                 result.append(item)
             return result
 
+    @staticmethod
+    def files(db, wid: str) -> list[dict]:
+        row = db.execute(
+            "SELECT json_extract(payload,'$.files') FROM card_author_conversations "
+            "INDEXED BY card_author_shelf WHERE id=?",
+            (wid,),
+        ).fetchone()
+        if row is None:
+            raise NotFound("制卡对话不存在")
+        return json.loads(row[0]) if row[0] else []
+
     def messages(self, wid, db=None, *, files=None, ref=None):
         if db is None:
             with self.store.connection() as connection:
                 return self.messages(wid, connection, files=files, ref=ref)
         if files is None:
-            row = db.execute(
-                "SELECT json_extract(payload,'$.files') FROM card_author_conversations WHERE id=?", (wid,)
-            ).fetchone()
-            if row is None:
-                raise NotFound("制卡对话不存在")
-            files = json.loads(row[0]) if row[0] else []
+            files = self.files(db, wid)
         attachments = {}
         for file in files:
             if message_ref := file.get("message_ref"):
@@ -263,18 +289,21 @@ class Conversations:
                 "attachments": attachments.get(f"H{r['seq']}", []),
             }
             for r in db.execute(
-                f"""WITH RECURSIVE live(id) AS (
-                    SELECT id FROM card_edit_runs WHERE workspace=? AND status IN ('queued','running','completed')
+                f"""WITH RECURSIVE runs AS MATERIALIZED (
+                    SELECT id,status,json_extract(request,'$.resume_run_id') AS prior,
+                        json_extract(request,'$.skill') AS skill,json_extract(request,'$._target_labels') AS labels
+                    FROM card_edit_runs INDEXED BY card_edit_runs_summary WHERE workspace=?
+                ), live(id) AS (
+                    SELECT id FROM runs WHERE status IN ('queued','running','completed')
                     UNION SELECT run FROM card_author_progress WHERE workspace=?
-                    UNION SELECT json_extract(a.request,'$.resume_run_id') FROM live l
-                    JOIN card_edit_runs a ON a.id=l.id WHERE a.workspace=? AND json_extract(a.request,'$.resume_run_id') IS NOT NULL
+                    UNION SELECT r.prior FROM live l JOIN runs r ON r.id=l.id WHERE r.prior IS NOT NULL
                 )
-                SELECT m.*, CASE WHEN m.role='user' THEN json_extract(r.request,'$.skill') END AS skill,
-                   CASE WHEN m.role='user' AND r.id IS NOT NULL AND r.id NOT IN (SELECT id FROM live) THEN 1 ELSE 0 END AS discarded,
-                   CASE WHEN m.role='user' THEN json_extract(r.request,'$._target_labels') END AS target_labels
-                   FROM card_author_messages m LEFT JOIN card_edit_runs r ON r.id=m.run
+                SELECT m.*, r.skill, r.labels AS target_labels,
+                   CASE WHEN r.id IS NOT NULL AND r.status NOT IN ('queued','running','completed')
+                        AND r.id NOT IN (SELECT id FROM live) THEN 1 ELSE 0 END AS discarded
+                   FROM card_author_messages m LEFT JOIN runs r ON m.role='user' AND r.id=m.run
                    WHERE m.workspace=? {where} ORDER BY m.seq""",
-                (wid, wid, wid, wid, ref, ref) if ref is not None else (wid, wid, wid, wid),
+                (wid, wid, wid, ref, ref) if ref is not None else (wid, wid, wid),
             )
         ]
 
@@ -322,26 +351,25 @@ class Conversations:
     @staticmethod
     def pending_drafts(db, wid):
         row = db.execute(
-            """SELECT run,json_extract(payload,'$.working') AS working,
-            json_extract(payload,'$.persona_changes') AS personas,
-            coalesce(json_extract(payload,'$.calls'),0) AS calls FROM card_author_progress WHERE workspace=?""",
+            """SELECT run,json_extract(payload,'$.working','$.persona_changes','$.calls') AS drafts
+                FROM card_author_progress WHERE workspace=?""",
             (wid,),
         ).fetchone()
         if not row:
             return None
-        working = json.loads(row["working"])
+        working, personas, calls = json.loads(row["drafts"])
         return {
             "run": row["run"],
             "cards": working["cards"],
             "state": working["state"],
-            "calls": row["calls"],
+            "calls": calls if calls is not None else 0,
             "pending_personas": [
                 {
                     "ref": ref,
                     "name": change["data"]["name"],
                     "action": "create" if change["base_version"] == 0 else "update",
                 }
-                for ref, change in json.loads(row["personas"] or "{}").items()
+                for ref, change in (personas or {}).items()
             ],
         }
 
@@ -390,13 +418,16 @@ class Conversations:
             db.execute("BEGIN")
             result = self.load(db, wid)
             result["messages"] = self.messages(wid, db, files=result.get("files", []))
-            result["runs"] = [
-                {**dict(r), "request": json.loads(r["request"])}
-                for r in db.execute(
-                    "SELECT * FROM card_edit_runs WHERE workspace=? ORDER BY created,rowid", (wid,)
-                )
-            ]
             pending = result["pending"] = self.pending_drafts(db, wid)
+            if self.reader:
+                result["runs"] = reader_runs(db, wid, pending)
+            else:
+                result["runs"] = [
+                    {**dict(r), "request": json.loads(r["request"])}
+                    for r in db.execute(
+                        "SELECT * FROM card_edit_runs WHERE workspace=? ORDER BY created,rowid", (wid,)
+                    )
+                ]
             self.source_status(db, result["cards"] + (pending["cards"] if pending else []))
             undoable = {
                 row[0]
@@ -404,6 +435,10 @@ class Conversations:
             }
         for item in result["cards"]:
             item.update(validation=validation_report(item["document"]), can_undo=item["ref"] in undoable)
+        if self.reader:
+            reader_cards(result["cards"])
+            if pending:
+                reader_cards(pending["cards"])
         return result
 
     def title(self, wid, title, revision):

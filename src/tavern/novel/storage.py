@@ -79,6 +79,14 @@ def initialize(store):
             "CREATE INDEX IF NOT EXISTS novel_jobs_living ON novel_jobs(session,ref) WHERE status!='destroyed'"
         )
         db.execute("CREATE INDEX IF NOT EXISTS novel_jobs_round ON novel_jobs(session,round_position)")
+        # Deleting the last owner checks every child table for each retired file.
+        db.execute("CREATE INDEX IF NOT EXISTS novel_history_source ON novel_source_history(source,session)")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS novel_jobs_source ON novel_jobs(source) WHERE source IS NOT NULL"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS novel_bindings_source ON novel_bindings(source) WHERE source IS NOT NULL"
+        )
         add_columns(
             db,
             "novel_bindings",

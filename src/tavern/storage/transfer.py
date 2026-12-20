@@ -1021,6 +1021,7 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
                 result["cards"].append(row["id"])
             # One timestamp per batch lets rowid determine the order within it.
             imported_at = time.time()
+            missing_adapters = []
             for bundle in reversed(story_bundles):
                 source = session_record(bundle, package["version"])
                 message_ids = {m["id"]: uid() for m in bundle["messages"]}
@@ -1077,8 +1078,9 @@ def import_package(store, package, blobs, restore_settings=False, expected_revis
                 if adapter:
                     insert(db, "message_adapter_configs", {**adapter, "owner_id": row["id"], "revision": 0})
                 else:
-                    store.create_message_adapter(db, "story", row["id"])
+                    missing_adapters.append(row["id"])
                 result["sessions"].append(row["id"])
+            store.fill_message_adapters(db, "story", missing_adapters)
     except sqlite3.IntegrityError:
         raise ValueError("数据包记录不完整或存在冲突，未导入任何数据") from None
     for key in ("worldbooks", "cards", "sessions"):

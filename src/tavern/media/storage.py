@@ -53,6 +53,7 @@ def initialize(store):
                 operation TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL,
                 job TEXT NOT NULL REFERENCES media_jobs(id) ON DELETE CASCADE,
                 PRIMARY KEY(session,operation));
+            CREATE INDEX IF NOT EXISTS media_actions_job ON media_actions(job);
         """)
 
 

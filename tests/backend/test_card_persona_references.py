@@ -81,6 +81,7 @@ async def test_persona_reference_api_versions_and_pending_lock(tmp_path):
             assert response.status_code == 200
             current = response.json()
             ref = next(iter(current["state"]["persona_attachments"]))
+            assert editor.edits.conversations()[0]["reference_count"] == 1
             assert (await client.delete(base + "/persona-references/" + ref)).status_code == 422
             assert (
                 await client.request(
@@ -115,6 +116,7 @@ async def test_persona_reference_api_versions_and_pending_lock(tmp_path):
                 "DELETE", base + "/persona-references/" + ref, json={"expected_revision": current["revision"]}
             )
             assert response.status_code == 200 and response.json()["state"]["persona_attachments"] == {}
+            assert editor.edits.conversations()[0]["reference_count"] == 0
             assert app.state.store.persona(persona["id"]) == persona
     finally:
         await editor.close()

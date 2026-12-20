@@ -222,6 +222,7 @@ async def test_reference_promotion_multi_card_and_invalid_target(tmp_path):
     wid = editor.edits.create_conversation()["id"]
     editor.edits.attach(wid, one["id"], 0)
     editor.edits.attach(wid, two["id"], 1)
+    assert [(r["id"], r["card_count"]) for r in editor.edits.list(two["id"])] == [(wid, 2)]
     provider = ToolLLM(
         [
             ("read_field", {"card_ref": "C1", "path": "/description"}),
@@ -442,6 +443,19 @@ async def test_pending_progress_backup_resume_and_discard(tmp_path):
             editor, workspace["id"], Failure([("read_field", {"card_ref": "C1"}), patch("C1", "保留的进度")])
         )
         assert failed["status"] == "error"
+        compact = editor.workspace_store(True).conversation(workspace["id"])
+        assert compact["pending"]["run"] == failed["id"]
+        assert compact["runs"] == [
+            {
+                "id": failed["id"],
+                "status": "error",
+                "error": failed["error"],
+                "request": {k: failed["request"][k] for k in ("target_refs", "skill", "persona_access")},
+            }
+        ]
+        assert compact["pending"]["cards"][0]["document"]["description"] == "保留的进度"
+        assert "document" not in compact["pending"]["cards"][0]["source"]
+        assert not compact["messages"][0]["discarded"]
         backup(store, tmp_path / "backup.zip")
         recovered = CardAuthorService(restore(tmp_path / "backup.zip", tmp_path / "restore"))
         try:
@@ -455,6 +469,10 @@ async def test_pending_progress_backup_resume_and_discard(tmp_path):
             provider = ToolLLM([])
             result = await run(recovered, workspace["id"], provider, "", resume=failed["id"])
             assert result["status"] == "completed"
+            compact = recovered.workspace_store(True).conversation(workspace["id"])
+            assert compact["pending"] is None and not compact["messages"][0]["discarded"]
+            assert all(set(r) == {"id", "status", "error"} for r in compact["runs"])
+            assert recovered.edits.run(failed["id"])["request"] == failed["request"]
             assert recovered.edits.get(workspace["id"])["document"]["description"] == "保留的进度"
             events = recovered.edits.events(result["id"])
             assert (

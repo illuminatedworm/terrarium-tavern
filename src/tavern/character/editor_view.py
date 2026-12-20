@@ -1,5 +1,8 @@
 """Read-only projection for the Card Author workspace in the browser."""
 
+import json
+import sqlite3
+
 from tavern.core.json_values import same_json
 
 
@@ -12,22 +15,25 @@ def reader_cards(cards):
             del card["base_document"]
 
 
-def workspace_view(workspace, reader):
-    if not reader:
-        return workspace
-    pending = workspace["pending"]
-    reader_cards(workspace["cards"])
+def reader_runs(db: sqlite3.Connection, wid: str, pending: dict | None) -> list[dict]:
+    # The chronological index would visit each full request/response to
+    # retrieve status and error. Sort only the small covering index instead.
+    rows = [
+        dict(row)
+        for row in db.execute(
+            "SELECT id,status,error FROM card_edit_runs INDEXED BY card_edit_runs_summary "
+            "WHERE workspace=? ORDER BY created,rowid",
+            (wid,),
+        )
+    ]
     if pending:
-        reader_cards(pending["cards"])
-    runs = []
-    for run in workspace["runs"]:
-        item = {key: run[key] for key in ("id", "status", "error")}
-        if pending and run["id"] == pending["run"]:
-            item["request"] = {
-                key: run["request"][key]
-                for key in ("target_refs", "skill", "persona_access")
-                if key in run["request"]
-            }
-        runs.append(item)
-    workspace["runs"] = runs
-    return workspace
+        for row in rows:
+            if row["id"] == pending["run"]:
+                request = json.loads(
+                    db.execute("SELECT request FROM card_edit_runs WHERE id=?", (row["id"],)).fetchone()[0]
+                )
+                row["request"] = {
+                    key: request[key] for key in ("target_refs", "skill", "persona_access") if key in request
+                }
+                break
+    return rows

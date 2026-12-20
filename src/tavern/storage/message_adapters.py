@@ -1,10 +1,24 @@
 """Adapter preferences have their own revision, independent of in-flight story commits."""
 
 import json
+import sqlite3
+from collections.abc import Collection
+from functools import lru_cache
+from typing import Literal
 
 from tavern.core.channels import profile_key
 from tavern.core.errors import NotFound
 from tavern.core.message_adapter import MessageAdapterConfig, catalog
+
+
+def _default_config(document, kind, channel=None) -> str:
+    if kind == "editor":
+        lane, profile = "card_author", document.shared.card_author
+    else:
+        lane, profile = "story", getattr(document.story, profile_key("story", channel))
+    # An unconfigured official channel must not inherit the standard profile.
+    adapter = profile.message_adapter if profile else MessageAdapterConfig()
+    return json.dumps({lane: adapter.model_dump()}, ensure_ascii=False)
 
 
 class MessageAdapters:
@@ -17,46 +31,68 @@ class MessageAdapters:
                 DELETE FROM message_adapter_configs WHERE owner_kind='story' AND owner_id=OLD.id; END;
                 CREATE TRIGGER IF NOT EXISTS adapter_editor_delete AFTER DELETE ON card_author_conversations BEGIN
                 DELETE FROM message_adapter_configs WHERE owner_kind='editor' AND owner_id=OLD.id; END;""")
-            for kind, table in (("story", "sessions"), ("editor", "card_author_conversations")):
-                for row in db.execute(
-                    f"""
-                    SELECT id FROM {table} WHERE NOT EXISTS (
-                        SELECT 1 FROM message_adapter_configs WHERE owner_kind=? AND owner_id={table}.id
-                    )
-                """,
-                    (kind,),
-                ).fetchall():
-                    self.create_message_adapter(db, kind, row["id"])
-            for row in db.execute(
-                "SELECT owner_kind,owner_id,config FROM message_adapter_configs"
-            ).fetchall():
-                config = json.loads(row["config"])
+            self.fill_message_adapters(db, "story")
+            self.fill_message_adapters(db, "editor")
+
+            # Most owners share the same protocol defaults. Cache only within
+            # this opening, and keep each existing owner's revision independent.
+            @lru_cache(maxsize=8)
+            def normalized(raw: str) -> str | None:
+                config = json.loads(raw)
                 cleaned = {
                     lane: MessageAdapterConfig.model_validate(value).model_dump()
                     for lane, value in config.items()
                 }
-                if cleaned != config:
-                    db.execute(
-                        """UPDATE message_adapter_configs SET config=?,revision=revision+1
-                        WHERE owner_kind=? AND owner_id=?""",
-                        (json.dumps(cleaned, ensure_ascii=False), row["owner_kind"], row["owner_id"]),
-                    )
+                return json.dumps(cleaned, ensure_ascii=False) if cleaned != config else None
 
-    def create_message_adapter(self, db, kind, owner):
+            changes = []
+            for row in db.execute("SELECT owner_kind,owner_id,revision,config FROM message_adapter_configs"):
+                if (value := normalized(row["config"])) is not None:
+                    changes.append((value, row["owner_kind"], row["owner_id"], row["revision"]))
+            if changes:
+                db.executemany(
+                    """UPDATE message_adapter_configs SET config=?,revision=revision+1
+                    WHERE owner_kind=? AND owner_id=? AND revision=?""",
+                    changes,
+                )
+
+    def fill_message_adapters(
+        self, db: sqlite3.Connection, kind: Literal["story", "editor"], owners: Collection[str] | None = None
+    ) -> None:
+        """Fill only missing adapters from the saved defaults in this transaction."""
+        table = "sessions" if kind == "story" else "card_author_conversations"
+        if owners is None:
+            missing = f"""NOT EXISTS (SELECT 1 FROM message_adapter_configs
+                WHERE owner_kind=? AND owner_id={table}.id)"""
+            params = (kind,)
+            # Reopening an up-to-date database needs no writer or runtime settings.
+            if not db.execute(f"SELECT 1 FROM {table} WHERE {missing} LIMIT 1", params).fetchone():
+                return
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+        else:
+            if not owners:
+                return
+            missing, params = "id IN (SELECT value FROM json_each(?))", (json.dumps(list(owners)),)
+
         document = self.settings_document(db=db)
         if kind == "editor":
-            lane, profile = "card_author", document.shared.card_author
+            expression = "?"
+            defaults = (_default_config(document, kind),)
         else:
-            channel = db.execute("SELECT channel_origin FROM sessions WHERE id=?", (owner,)).fetchone()[0]
-            lane, profile = "story", getattr(document.story, profile_key("story", channel))
-        # An official story can be created before its provider is configured.
-        # In that case use protocol defaults, never the other channel's overrides.
-        adapter = profile.message_adapter if profile else MessageAdapterConfig()
-        config = {lane: adapter.model_dump()}
+            expression = "CASE WHEN channel_origin='chatgpt' THEN ? ELSE ? END"
+            defaults = (
+                _default_config(document, kind, "chatgpt"),
+                _default_config(document, kind, "standard"),
+            )
         db.execute(
-            "INSERT OR IGNORE INTO message_adapter_configs(owner_kind,owner_id,config) VALUES (?,?,?)",
-            (kind, owner, json.dumps(config, ensure_ascii=False)),
+            "INSERT OR IGNORE INTO message_adapter_configs(owner_kind,owner_id,config) "
+            f"SELECT ?,id,{expression} FROM {table} WHERE {missing}",
+            (kind, *defaults, *params),
         )
+
+    def create_message_adapter(self, db, kind, owner):
+        self.fill_message_adapters(db, kind, [owner])
 
     def message_adapter_settings(self, kind, owner):
         if kind not in ("story", "editor"):

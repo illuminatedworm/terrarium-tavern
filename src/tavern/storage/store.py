@@ -1867,19 +1867,21 @@ class Store(MessageAdapters):
     def latest_usage(self, sid):
         """Return the newest narrative provider usage for a session, if reported."""
         with self.connection() as db:
+            # Order the sparse usage cursors, not the full provider payloads.
+            # A legacy narrative sample takes precedence over newer fallback data.
             rows = db.execute(
-                """SELECT e.payload FROM events e
-                   JOIN turns t ON t.id=e.turn
-                   WHERE t.session=? AND e.kind='usage'
-                   ORDER BY e.seq DESC""",
+                """SELECT payload FROM events WHERE seq IN (
+                    SELECT e.seq FROM turns t JOIN events e ON e.turn=t.id
+                    WHERE t.session=? AND e.kind='usage'
+                ) ORDER BY seq DESC""",
                 (sid,),
-            ).fetchall()
-        fallback = None
-        for row in rows:
-            payload = json.loads(row["payload"])
-            fallback = fallback or payload.get("usage")
-            if payload.get("purpose") == "narrative":
-                return payload.get("usage") or {}
+            )
+            fallback = None
+            for row in rows:
+                payload = json.loads(row["payload"])
+                fallback = fallback or payload.get("usage")
+                if payload.get("purpose") == "narrative":
+                    return payload.get("usage") or {}
         return fallback
 
     def commit_turn(self, tid, pending):

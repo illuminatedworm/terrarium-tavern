@@ -4,6 +4,13 @@ import json
 
 from tavern.conversation.work_records import compact_record
 
+# The events_turn index stores the reclaimable byte count beside the replay
+# cursor. Keep this expression identical on every supported SQLite version.
+# Stream chunks are deleted outright and never carry an expiry marker.
+DETAIL_EVENT = """kind NOT IN ('usage','error','committed','cancelled','started')
+    AND (kind IN ('text','text_reset') OR coalesce(json_extract(payload,'$.detail_expired'),0)=0)"""
+DETAIL_BYTES = f"CASE WHEN {DETAIL_EVENT} THEN length(CAST(payload AS BLOB)) ELSE 0 END"
+
 
 def reader_events(db, tid, after, limit):
     from tavern.story.activity import compact, event_activity

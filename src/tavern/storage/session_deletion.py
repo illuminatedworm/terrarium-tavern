@@ -23,9 +23,9 @@ def exclusive_sources(db: sqlite3.Connection, root: Path, sid: str) -> list[Path
 
     folders = []
     for (source,) in db.execute(
-        "SELECT source FROM novel_source_history WHERE session=? "
-        "EXCEPT SELECT source FROM novel_source_history WHERE session<>?",
-        (sid, sid),
+        "SELECT h.source FROM novel_source_history h WHERE h.session=? AND NOT EXISTS ("
+        "SELECT 1 FROM novel_source_history other WHERE other.source=h.source AND other.session<>h.session)",
+        (sid,),
     ):
         folder = directory(root, source)
         if folder.resolve() != directory(root.resolve(), source):
@@ -50,8 +50,11 @@ def delete_session_rows(db: sqlite3.Connection, predicate: str, parameters: tupl
     """Use a caller-owned transaction and a fixed internal session predicate."""
     selected = f"SELECT id FROM sessions WHERE {predicate}"
     turns = f"SELECT id FROM turns WHERE session IN ({selected})"
-    for table in ("changes", "events"):
-        db.execute(f"DELETE FROM {table} WHERE turn IN ({turns})", parameters)
+    db.execute(f"DELETE FROM changes WHERE turn IN ({turns})", parameters)
+    # An IN subquery makes SQLite collect rowids and recompute the expression
+    # index from every payload on deletion. A single turn range can be erased
+    # directly from the replay index, in the same transaction as the story.
+    db.executemany("DELETE FROM events WHERE turn=?", db.execute(turns, parameters))
     for table in ("turns", "story_trace", "context_operations", "messages"):
         db.execute(f"DELETE FROM {table} WHERE session IN ({selected})", parameters)
     db.execute(f"DELETE FROM sent_cache_breakpoints WHERE owner IN ({selected})", parameters)

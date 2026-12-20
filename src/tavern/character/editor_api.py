@@ -17,7 +17,7 @@ from tavern.character.editor_personas import apply_persona_scope
 from tavern.character.editor_runtime_config import editor_runtime_config
 from tavern.character.editor_sandbox import test_card
 from tavern.character.editor_tools import EditorTools, tool_definitions
-from tavern.character.editor_view import reader_cards, workspace_view
+from tavern.character.editor_view import reader_cards
 from tavern.character.editor_worldbook import reject_worldbook
 from tavern.core.errors import NotFound
 from tavern.core.models import CardAuthorModelOptions, CardAuthorRequest
@@ -97,26 +97,23 @@ def register_conversation_routes(app, editor):
 
     @app.get(base + "/{wid}")
     def conversation(wid: str, reader: bool = False):
-        return workspace_view(editor.edits.conversation(wid), reader)
+        return editor.workspace_store(reader).conversation(wid)
 
     @app.put(base + "/{wid}")
     def rename(wid: str, payload: Title, reader: bool = False):
-        return workspace_view(editor.edits.title(wid, payload.title, payload.expected_revision), reader)
+        return editor.workspace_store(reader).title(wid, payload.title, payload.expected_revision)
 
     @app.put(base + "/{wid}/cache-follow")
     def save_cache_follow(wid: str, payload: CacheFollow, reader: bool = False):
         if not follows_replies(editor_runtime_config(editor.store, wid, {})):
             raise ValueError("当前制卡模型或缓存方式不支持按回复设置断点")
-        return workspace_view(
-            editor.edits.set_cache_follow(
-                wid,
-                payload.expected_revision,
-                payload.mode,
-                payload.interval,
-                payload.offset,
-                payload.reply_ref,
-            ),
-            reader,
+        return editor.workspace_store(reader).set_cache_follow(
+            wid,
+            payload.expected_revision,
+            payload.mode,
+            payload.interval,
+            payload.offset,
+            payload.reply_ref,
         )
 
     @app.delete(base + "/{wid}")
@@ -126,16 +123,17 @@ def register_conversation_routes(app, editor):
 
     @app.post(base + "/{wid}/references")
     def attach(wid: str, payload: Reference, reader: bool = False):
-        return workspace_view(
-            editor.edits.attach(
-                wid,
-                payload.card_id,
-                payload.expected_revision,
-                payload.document,
-                payload.expected_card_revision,
-            ),
-            reader,
+        return editor.workspace_store(reader).attach(
+            wid,
+            payload.card_id,
+            payload.expected_revision,
+            payload.document,
+            payload.expected_card_revision,
         )
+
+    def check_upload(wid, expected_revision):
+        with editor.store.connection() as db:
+            editor.edits.check(db, wid, expected_revision, metadata_only=True)
 
     @app.post(base + "/{wid}/files")
     async def upload_file(
@@ -145,8 +143,7 @@ def register_conversation_routes(app, editor):
         from tavern.character.editor_files import MAX_FILE_BYTES
 
         try:
-            with editor.store.connection() as db:
-                editor.edits.check(db, wid, expected_revision, metadata_only=True)
+            await run_in_threadpool(check_upload, wid, expected_revision)
             data = bytearray()
             while chunk := await file.read(1024 * 1024):
                 data.extend(chunk)
@@ -154,10 +151,9 @@ def register_conversation_routes(app, editor):
                     raise ValueError("文件超过 32 MiB，请先拆分。")
             # Image verification decodes the original pixels and can be
             # expensive. Keep it and the file publication off the SSE loop.
-            workspace = await run_in_threadpool(
-                attach_file, editor.edits, wid, expected_revision, file.filename, data
+            return await run_in_threadpool(
+                attach_file, editor.workspace_store(reader), wid, expected_revision, file.filename, data
             )
-            return workspace_view(workspace, reader)
         finally:
             await file.close()
 
@@ -165,38 +161,32 @@ def register_conversation_routes(app, editor):
     def remove_file(wid: str, ref: str, payload: Revision, reader: bool = False):
         from tavern.character.editor_attachments import detach_file
 
-        return workspace_view(detach_file(editor.edits, wid, payload.expected_revision, ref), reader)
+        return detach_file(editor.workspace_store(reader), wid, payload.expected_revision, ref)
 
     @app.delete(base + "/{wid}/references/{ref}")
     def detach(wid: str, ref: str, payload: Revision, reader: bool = False):
-        return workspace_view(editor.edits.remove_card(wid, ref, payload.expected_revision), reader)
+        return editor.workspace_store(reader).remove_card(wid, ref, payload.expected_revision)
 
     @app.post(base + "/{wid}/persona-references")
     def attach_persona(wid: str, payload: PersonaReference, reader: bool = False):
-        return workspace_view(
-            editor.edits.attach_persona(
-                wid, payload.persona_id, payload.expected_revision, payload.expected_persona_version
-            ),
-            reader,
+        return editor.workspace_store(reader).attach_persona(
+            wid, payload.persona_id, payload.expected_revision, payload.expected_persona_version
         )
 
     @app.post(base + "/{wid}/worldbook-references")
     def attach_worldbook(wid: str, payload: WorldbookReference, reader: bool = False):
-        return workspace_view(
-            editor.edits.attach_worldbook(
-                wid, payload.worldbook_id, payload.expected_revision, payload.expected_worldbook_revision
-            ),
-            reader,
+        return editor.workspace_store(reader).attach_worldbook(
+            wid, payload.worldbook_id, payload.expected_revision, payload.expected_worldbook_revision
         )
 
     @app.delete(base + "/{wid}/persona-references/{ref}")
     def detach_persona(wid: str, ref: str, payload: Revision, reader: bool = False):
-        return workspace_view(editor.edits.detach_persona(wid, ref, payload.expected_revision), reader)
+        return editor.workspace_store(reader).detach_persona(wid, ref, payload.expected_revision)
 
     @app.put(base + "/{wid}/drafts/{ref}")
     def edit(wid: str, ref: str, payload: Document, reader: bool = False):
-        return workspace_view(
-            editor.edits.update_card(wid, ref, payload.document, payload.expected_revision), reader
+        return editor.workspace_store(reader).update_card(
+            wid, ref, payload.document, payload.expected_revision
         )
 
     @app.post(base + "/{wid}/drafts/{ref}/save")
@@ -204,12 +194,12 @@ def register_conversation_routes(app, editor):
         saved = editor.edits.save_card(
             wid, ref, payload.expected_revision, payload.mode, payload.operation_id
         )
-        return workspace_view(editor.edits.conversation(wid), True) if reader else saved
+        return editor.workspace_store(True).conversation(wid) if reader else saved
 
     @app.put(base + "/{wid}/drafts/{ref}/portrait")
     def set_portrait(wid: str, ref: str, payload: PortraitChoice, reader: bool = False):
-        return workspace_view(
-            editor.edits.set_portrait(wid, ref, payload.file_ref, payload.expected_revision), reader
+        return editor.workspace_store(reader).set_portrait(
+            wid, ref, payload.file_ref, payload.expected_revision
         )
 
     @app.get(base + "/{wid}/portraits/{digest}")
@@ -221,11 +211,11 @@ def register_conversation_routes(app, editor):
 
     @app.post(base + "/{wid}/drafts/{ref}/undo")
     def undo(wid: str, ref: str, payload: Revision, reader: bool = False):
-        return workspace_view(editor.edits.undo_card(wid, ref, payload.expected_revision), reader)
+        return editor.workspace_store(reader).undo_card(wid, ref, payload.expected_revision)
 
     @app.post(base + "/{wid}/drafts/{ref}/reload")
     def reload(wid: str, ref: str, payload: Revision, reader: bool = False):
-        return workspace_view(editor.edits.reload_card(wid, ref, payload.expected_revision), reader)
+        return editor.workspace_store(reader).reload_card(wid, ref, payload.expected_revision)
 
     def probe_item(wid: str, ref: str, revision: int) -> dict:
         with editor.store.connection() as db:
@@ -244,7 +234,7 @@ def register_conversation_routes(app, editor):
 
     @app.delete(base + "/{wid}/progress")
     def discard(wid: str, payload: Revision, reader: bool = False):
-        return workspace_view(editor.edits.discard(wid, payload.expected_revision), reader)
+        return editor.workspace_store(reader).discard(wid, payload.expected_revision)
 
     @app.get(base + "/{wid}/pending-drafts")
     def pending_drafts(wid: str):
@@ -301,12 +291,17 @@ def register_conversation_routes(app, editor):
         request = options
         with editor.store.connection() as db:
             db.execute("BEGIN")
-            workspace = editor.edits.load(db, wid)
-            history = editor.edits.messages(wid, db, files=workspace.get("files", []))
+            # The working copy supplies the pending drafts. Preview does not
+            # need the undo baseline or a second set of committed documents.
             pending = db.execute(
-                "SELECT run,payload FROM card_author_progress WHERE workspace=?", (wid,)
+                "SELECT run,json_remove(payload,'$.base') AS payload FROM card_author_progress WHERE workspace=?",
+                (wid,),
             ).fetchone()
             progress = json.loads(pending["payload"]) if pending else None
+            workspace = editor.edits.load(db, wid, metadata_only=bool(progress))
+            if progress:
+                workspace["files"] = editor.edits.files(db, wid)
+            history = editor.edits.messages(wid, db, files=workspace.get("files", []))
             saved = progress["context"] if progress else editor.edits.context(wid, db)
             if progress and not (payload.text.strip() or payload.skill):
                 request = json.loads(
@@ -369,19 +364,11 @@ def register_conversation_routes(app, editor):
     def stats(wid: str, payload: Preview):
         owner = preview_owner(wid, payload)
         owner.context.prepare()
-        with editor.store.connection() as db:
-            # The newest usage-bearing call wins, including failed/resumable
-            # turns; an omitted cache counter must never reuse an older value.
-            row = db.execute(
-                """SELECT json_extract(e.payload,'$.usage') FROM card_edit_events e JOIN card_edit_runs r ON r.id=e.run
-                WHERE r.workspace=? AND e.kind IN ('context_stats','completed')
-                AND json_type(e.payload,'$.usage')='object' ORDER BY e.seq DESC LIMIT 1""",
-                (wid,),
-            ).fetchone()
+        usage, cache_usage = editor.edits.conversation_usage(wid)
         return {
             **owner.context.request_stats(owner.context.last_usage),
-            "usage": json.loads(row[0]) if row else None,
-            "cache_usage": editor.edits.conversation_cache_usage(wid),
+            "usage": usage,
+            "cache_usage": cache_usage,
             "cache_breakpoint": owner.context.cache_breakpoint,
         }
 

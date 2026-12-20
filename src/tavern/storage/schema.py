@@ -16,14 +16,15 @@ from tavern.storage.legacy_story import (
     rename_story_tables,
     upgrade_story_records,
 )
+from tavern.storage.library import initialize_library_indexes
+from tavern.storage.turn_events import DETAIL_BYTES
 
 if TYPE_CHECKING:
     from tavern.storage.store import Store
 
 
 # Persistent database format; bump together with docs/guides/maintenance.md.
-# v47 separates frequently updated progress and counters from frozen stories and cards.
-SCHEMA_VERSION = 48
+SCHEMA_VERSION = 51
 SETTINGS_VERSIONS = range(2, 31)
 # Columns added to sessions after schema 1, in introduction order. Missing ones are
 # appended on open; fresh databases get the original CREATE TABLE plus these.
@@ -166,6 +167,12 @@ def initialize_database(store: "Store") -> None:
                     # Older migrations need the inline originals, so intern documents last.
                     migrate_documents(db)
                     db.execute("DROP INDEX IF EXISTS messages_session")
+            # Build only after the legacy rewrites. Replacing the cursor index
+            # and publishing the new schema must succeed in one transaction.
+            if previous_schema is None or previous_schema < 49:
+                db.execute("DROP INDEX IF EXISTS events_turn")
+                db.execute(f"CREATE INDEX events_turn ON events(turn,seq,{DETAIL_BYTES})")
+            initialize_library_indexes(db)
             db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version',?)", (str(SCHEMA_VERSION),))
     store.initialize_message_adapters()
 
@@ -204,11 +211,12 @@ def _initialize_core_tables(store: "Store") -> None:
                 WHERE status IN ('queued','running','awaiting_review');
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 turn TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, created REAL NOT NULL);
-            CREATE INDEX IF NOT EXISTS events_turn ON events(turn,seq);
             CREATE INDEX IF NOT EXISTS events_input ON events(turn) WHERE kind='input_ready';
+            CREATE INDEX IF NOT EXISTS events_usage ON events(turn) WHERE kind='usage';
             CREATE TABLE IF NOT EXISTS changes(id TEXT PRIMARY KEY, turn TEXT NOT NULL,
                 message TEXT NOT NULL, before_state TEXT NOT NULL, after_state TEXT NOT NULL,
                 reason TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS changes_turn ON changes(turn);
             CREATE TABLE IF NOT EXISTS personas(id TEXT PRIMARY KEY, version INTEGER NOT NULL,
                 name TEXT NOT NULL, description TEXT NOT NULL);
         """)
@@ -276,15 +284,15 @@ def _migrate_card_author_storage(db: sqlite3.Connection) -> None:
     db.execute("UPDATE sent_cache_breakpoints SET scope='card_author' WHERE scope='card_editor'")
     if "message_adapter_configs" in tables:
         for row in db.execute(
-            "SELECT owner_id,config FROM message_adapter_configs WHERE owner_kind='editor'"
+            "SELECT owner_id,config FROM message_adapter_configs WHERE owner_kind='editor' "
+            "AND json_type(config,'$.card_editor') IS NOT NULL"
         ).fetchall():
             config = json.loads(row["config"])
-            if "card_editor" in config:
-                config["card_author"] = config.pop("card_editor")
-                db.execute(
-                    "UPDATE message_adapter_configs SET config=? WHERE owner_kind='editor' AND owner_id=?",
-                    (json.dumps(config, ensure_ascii=False), row["owner_id"]),
-                )
+            config["card_author"] = config.pop("card_editor")
+            db.execute(
+                "UPDATE message_adapter_configs SET config=? WHERE owner_kind='editor' AND owner_id=?",
+                (json.dumps(config, ensure_ascii=False), row["owner_id"]),
+            )
 
 
 def _initialize_feature_tables(store: "Store") -> None:

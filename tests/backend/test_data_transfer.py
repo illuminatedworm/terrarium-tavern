@@ -88,7 +88,12 @@ def test_package_round_trip_preserves_list_order(tmp_path):
     selected = {key: [row["id"] for row in rows[::2]] for key, rows in original.items()}
     payload, blobs = package(store, settings=False, **{key: ids[::-1] for key, ids in selected.items()})
     manifest = preview(payload)
+    # Missing legacy adapters are initialized for the new owners only.
+    for bundle in payload["sessions"]:
+        bundle.pop("adapter")
     imported = import_package(store, payload, blobs)
+    for sid in imported["sessions"]:
+        assert store.message_adapter("story", sid, "story")["revision"] == 0
 
     for key, read in lists.items():
         assert [row["id"] for row in manifest[key]] == selected[key]

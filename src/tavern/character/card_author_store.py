@@ -2,11 +2,14 @@
 
 import json
 import time
+from collections.abc import Iterator
+from itertools import groupby
+from operator import itemgetter
 
 from tavern.character.editor_activity import PUBLIC_KINDS
 from tavern.character.editor_storage import Conversations
 from tavern.core.errors import NotFound
-from tavern.core.usage import aggregate_cache_usage
+from tavern.core.usage import CacheUsage, aggregate_cache_usage
 from tavern.storage.store import dump
 
 READER_EVENT_COLUMNS = "seq,run,kind,created,CASE WHEN kind='completed' THEN '{}' ELSE payload END AS payload"
@@ -38,7 +41,8 @@ def initialize_editor_tables(store):
             CREATE TABLE IF NOT EXISTS card_edit_contexts(
                 workspace TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS card_edit_events_run ON card_edit_events(run,seq);
-            CREATE INDEX IF NOT EXISTS card_edit_versions_workspace ON card_edit_versions(workspace,id);
+            CREATE INDEX IF NOT EXISTS card_edit_events_usage ON card_edit_events(run,seq)
+                WHERE kind IN ('context_stats','usage','completed');
             CREATE INDEX IF NOT EXISTS card_edits_card ON card_edits(card);
         """)
 
@@ -59,8 +63,9 @@ def recover_editor_runs(store):
 
 
 class EditorStore(Conversations):
-    def __init__(self, store):
+    def __init__(self, store, *, reader: bool = False):
         self.store = store
+        self.reader = reader
 
     def stream_state(self, rid):
         with self.store.connection() as db:
@@ -118,31 +123,41 @@ class EditorStore(Conversations):
                 )
             ]
 
-    def conversation_cache_usage(self, wid):
+    def conversation_usage(self, wid: str) -> tuple[dict | None, CacheUsage | None]:
+        """Read the latest measurement and cumulative counters from one snapshot."""
+        latest, latest_seq = None, -1
+
+        def samples(rows) -> Iterator[dict | None]:
+            nonlocal latest, latest_seq
+            for _, events in groupby(rows, key=itemgetter("id")):
+                measured = calls = 0
+                for row in events:
+                    if row["usage"] is not None:
+                        usage = json.loads(row["usage"])
+                        if row["kind"] != "usage" and row["seq"] > latest_seq:
+                            latest, latest_seq = usage, row["seq"]
+                        if row["kind"] != "completed":
+                            measured += 1
+                            yield usage
+                    if row["kind"] == "completed":
+                        # Completion repeats the last response. Missing per-call
+                        # records still make the conversation totals unknown.
+                        calls = row["calls"] if row["calls"] is not None else 1
+                if not measured or measured < calls:
+                    yield None
+
         with self.store.connection() as db:
             rows = db.execute(
-                """SELECT r.id,e.kind,json_extract(e.payload,'$.usage') AS usage,
-                json_extract(e.payload,'$.calls') AS calls FROM card_edit_runs r
-                LEFT JOIN card_edit_events e ON e.run=r.id AND
-                    (e.kind='completed' OR (e.kind IN ('context_stats','usage') AND json_type(e.payload,'$.usage')='object'))
-                WHERE r.workspace=? ORDER BY r.created,r.id,e.seq""",
+                """SELECT r.id,e.seq,e.kind,
+                CASE WHEN json_type(e.payload,'$.usage')='object' THEN json_extract(e.payload,'$.usage') END AS usage,
+                CASE WHEN e.kind='completed' THEN json_extract(e.payload,'$.calls') END AS calls
+                FROM card_edit_runs r LEFT JOIN card_edit_events e ON e.run=r.id
+                    AND e.kind IN ('context_stats','usage','completed')
+                WHERE r.workspace=? ORDER BY r.created,r.rowid,e.seq""",
                 (wid,),
-            ).fetchall()
-        runs = {}
-        for row in rows:
-            run = runs.setdefault(row["id"], {"usages": [], "calls": 0})
-            if row["kind"] in ("context_stats", "usage"):
-                run["usages"].append(json.loads(row["usage"]))
-            elif row["kind"] == "completed":
-                # completed repeats the last response, not a new request. Old
-                # pruned per-call records cannot be reconstructed from it.
-                run["calls"] = row["calls"] if row["calls"] is not None else 1
-        usages = []
-        for run in runs.values():
-            usages.extend(run["usages"])
-            if not run["usages"] or len(run["usages"]) < run["calls"]:
-                usages.append(None)
-        return aggregate_cache_usage(usages)
+            )
+            total = aggregate_cache_usage(samples(rows))
+        return latest, total
 
     def activity(self, rid, after=0, *, reader=False):
         with self.store.connection() as db:

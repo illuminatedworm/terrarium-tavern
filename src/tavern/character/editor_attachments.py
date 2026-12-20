@@ -157,8 +157,9 @@ def migrate_message_attachments(store):
         # Opening a current database should not decode every draft and its
         # worldbooks into Python just to look for pre-attachment records.
         for row in db.execute(
-            """SELECT id,payload FROM card_author_conversations c
-            WHERE EXISTS (SELECT 1 FROM json_each(c.payload,'$.files') f
+            """SELECT id,payload FROM card_author_conversations c INDEXED BY card_author_shelf
+            WHERE json_array_length(c.payload,'$.files')>0
+              AND EXISTS (SELECT 1 FROM json_each(json_extract(c.payload,'$.files')) f
                           WHERE json_type(f.value,'$.message_ref') IS NULL)"""
         ):
             payload = json.loads(row["payload"])

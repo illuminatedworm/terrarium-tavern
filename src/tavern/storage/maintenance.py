@@ -12,12 +12,9 @@ from pathlib import Path
 
 from tavern.storage.session_deletion import run_owner, runs_directory
 from tavern.storage.store import Conflict, dump, sql_bytes
+from tavern.storage.turn_events import DETAIL_BYTES, DETAIL_EVENT
 from tavern.storage.turn_retry import RETRY_HEAD
 
-# The preview and cleanup must account for exactly the same events. Streaming
-# chunks are removed outright, so they never carry an expiry marker.
-_DETAIL = """kind NOT IN ('usage','error','committed','cancelled','started')
-    AND (kind IN ('text','text_reset') OR coalesce(json_extract(payload,'$.detail_expired'),0)=0)"""
 # Preserve input_ready for a failed turn that the UI can still restart
 # after a settings change. Rank the branch once, not once per failed turn.
 _PROTECTED = f"""CASE
@@ -88,8 +85,7 @@ def _plan(store, db, now, settings):
     rows = db.execute(f"""SELECT t.id,t.status,t.created,({_PROTECTED}) AS protected,
         coalesce({sql_bytes("p.payload")},0) AS preview_bytes,
         {sql_bytes("t.draft")} AS draft_bytes,
-        (SELECT coalesce(sum({sql_bytes("payload")}),0)
-         FROM events WHERE turn=t.id AND {_DETAIL}) AS event_bytes,
+        (SELECT coalesce(sum({DETAIL_BYTES}),0) FROM events WHERE turn=t.id) AS event_bytes,
         (SELECT coalesce(sum({sql_bytes("a.title")}+{sql_bytes("a.text")}),0)
          FROM story_lore_admissions a WHERE a.turn=t.id) AS admission_bytes
         FROM turns t JOIN sessions s ON s.id=t.session
@@ -247,7 +243,7 @@ def cleanup(store, *, vacuum=False):
                 CASE WHEN kind='input_ready' THEN substr(json_extract(payload,'$.message.raw'),1,180)
                     WHEN json_type(payload,'$.message')='text' THEN substr(json_extract(payload,'$.message'),1,180)
                     WHEN json_type(payload)!='object' THEN substr(payload,1,180)
-                END AS message FROM events WHERE turn=? AND {_DETAIL}""",
+                END AS message FROM events WHERE turn=? AND {DETAIL_EVENT}""",
                 (turn["id"],),
             ).fetchall()
             for event in events:

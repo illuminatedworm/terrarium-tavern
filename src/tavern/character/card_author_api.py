@@ -94,7 +94,7 @@ def register_editor_routes(app, editor):
             active = editor.edits.stream_state(rid)["status"] in ("queued", "running")
             batch = editor.edits.events(rid, cursor, reader=reader)
             if not reader and any(e["kind"] == "context_stats" for e in batch):
-                usage = editor.edits.conversation_cache_usage(run["workspace"])
+                _, usage = editor.edits.conversation_usage(run["workspace"])
                 for event in batch:
                     if event["kind"] == "context_stats":
                         event["payload"]["cache_usage"] = usage

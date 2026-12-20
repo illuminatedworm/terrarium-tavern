@@ -20,9 +20,14 @@ from tavern.storage.store import Conflict, dump, uid
 class CardAuthorService:
     def __init__(self, store):
         self.store, self.edits = store, EditorStore(store)
+        self._reader = EditorStore(store, reader=True)
         self.tasks = {}
         self.provider_factory = None
         self.web_transport = None
+
+    def workspace_store(self, reader: bool) -> EditorStore:
+        """Select the response projection without changing shared request state."""
+        return self._reader if reader else self.edits
 
     async def close(self):
         await asyncio.gather(*(self.cancel(rid) for rid in list(self.tasks)), return_exceptions=True)

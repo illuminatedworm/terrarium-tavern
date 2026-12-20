@@ -379,6 +379,51 @@ async def test_native_protocol_preserves_selected_roles_and_checks_genai_schema(
         await provider.close()
 
 
+def test_missing_adapters_are_backfilled_by_channel_without_replacing_existing_owners(tmp_path, monkeypatch):
+    from tavern.character.card_author_store import EditorStore
+
+    store, original = story(tmp_path)
+    saved = {"story": config(handoff={"role": "assistant", "wrap": True})}
+    store.save_message_adapter("story", original["id"], 0, saved)
+    standard = store.new_session(SessionCreate(card_id=original["card"]))
+    official = store.new_session(SessionCreate(card_id=original["card"], channel_origin="chatgpt"))
+    editor = EditorStore(store).create_conversation()
+    with store.connection() as db:
+        db.execute("DELETE FROM message_adapter_configs WHERE owner_id<>?", (original["id"],))
+    document = store.settings_document()
+    document.story.model.message_adapter = MessageAdapterConfig.model_validate(
+        config(handoff={"role": "user", "wrap": False})
+    )
+    document.story.official_model = None
+    store.save_settings(document)
+    reads = []
+    load = store.settings_document
+
+    def read(*, db=None):
+        reads.append(db)
+        return load(db=db)
+
+    monkeypatch.setattr(store, "settings_document", read)
+    store.initialize_message_adapters()
+    assert len(reads) <= 2
+    assert store.message_adapter("story", original["id"], "story") == {
+        "revision": 1,
+        "config": saved["story"],
+    }
+    assert (
+        store.message_adapter("story", standard["id"], "story")["config"]
+        == document.story.model.message_adapter.model_dump()
+    )
+    assert (
+        store.message_adapter("story", official["id"], "story")["config"]
+        == MessageAdapterConfig().model_dump()
+    )
+    assert (
+        store.message_adapter("editor", editor["id"], "card_author")["config"]
+        == document.shared.card_author.message_adapter.model_dump()
+    )
+
+
 def test_global_defaults_are_snapshotted_and_forks_and_reopen_are_independent(tmp_path):
     store, old = story(tmp_path)
     document = store.settings_document()
