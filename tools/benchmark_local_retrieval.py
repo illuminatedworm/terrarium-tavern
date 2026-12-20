@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -151,13 +152,31 @@ def summarize(rows, default_budgets):
     return summary
 
 
+def indexed_fragments(store: Store) -> int:
+    # Do not materialize all embedding vectors just to count the accompanying text.
+    count = 0
+    with store.connection() as db:
+        for (size,) in db.execute(
+            "SELECT CASE WHEN json_type(value,'$.fragments')='array' "
+            "THEN json_array_length(value,'$.fragments') END FROM retrieval_vectors"
+        ):
+            if size is None:
+                raise ValueError("Invalid fragment list in the retrieval cache")
+            count += size
+    return count
+
+
 async def main(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect((args.data / "tavern.sqlite3").resolve().as_uri() + "?mode=ro", uri=True) as source:
-        cards = source.execute("SELECT id,document FROM cards WHERE name=?", (args.card_name,)).fetchall()
+    with closing(
+        sqlite3.connect((args.data / "tavern.sqlite3").resolve().as_uri() + "?mode=ro", uri=True)
+    ) as source:
+        source.execute("BEGIN")
+        cards = source.execute("SELECT id FROM cards WHERE name=? LIMIT 2", (args.card_name,)).fetchall()
         if len(cards) != 1:
             raise ValueError("Card name must identify exactly one card")
-        card_id, raw_card = cards[0]
+        card_id = cards[0][0]
+        raw_card = source.execute("SELECT document FROM cards WHERE id=?", (card_id,)).fetchone()[0]
         document = json.loads(raw_card)
         settings = migrate_settings(
             json.loads(source.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0])
@@ -264,9 +283,7 @@ async def main(args):
             raise RuntimeError(failed)
         report["index_seconds"] = time.perf_counter() - index_start
         report["index_gpu_peak_mib"] = monitor.peak(index_start, time.perf_counter())
-        with store.connection() as db:
-            cached = [json.loads(r[0]) for r in db.execute("SELECT value FROM retrieval_vectors")]
-        report["indexed_fragments"] = sum(len(value["fragments"]) for value in cached)
+        report["indexed_fragments"] = await asyncio.to_thread(indexed_fragments, store)
         warm = await engine.prepare(document, [], cases[0]["text"], {}, settings, session, "untimed-warmup")
         report["untimed_warmup_diagnostics"] = warm["diagnostics"]
         query_start = time.perf_counter()

@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import httpx
@@ -64,7 +65,7 @@ async def evaluate(args):
     args.output.mkdir(parents=True, exist_ok=True)
     budget_file = args.output / "budget.json"
     budget = json.loads(budget_file.read_text(encoding="utf-8")) if budget_file.exists() else {"requests": 0}
-    with sqlite3.connect(args.data.resolve().as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(args.data.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         settings = migrate_settings(
             json.loads(db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0])
         )
@@ -72,7 +73,7 @@ async def evaluate(args):
     store = Store(root)
     # The isolated database contains no production settings or credentials.
     # Channel selection and transport obtain their settings from memory only.
-    store.settings_document = lambda: settings.model_copy(deep=True)
+    store.settings_document = lambda *, db=None: settings.model_copy(deep=True)
     if args.cases in {"navigation", "craft"}:
         settings.shared.card_author_config.web.mode = "off"
         settings.shared.card_author_config.max_steps = args.request_limit
@@ -87,10 +88,10 @@ async def evaluate(args):
         fault = {"edited": False, "raised": False}
         original_event = service.edits.event
 
-        def event(rid, kind, payload):
+        def event(rid, kind, payload, *, db=None):
+            original_event(rid, kind, payload, db=db)
             if kind == "draft_change":
                 fault["edited"] = True
-            original_event(rid, kind, payload)
 
         service.edits.event = event
 

@@ -132,44 +132,81 @@ def copy_data(root, staged):
             source.backup(target)  # Includes committed WAL pages; plain file copying does not.
 
 
-def prepare_store(staged, recovery):
-    """Initialize a disposable copy without interpreting incompatible story snapshots."""
+def clear_staged(staged: Path, recovery: Path) -> None:
+    """Clear the disposable backup before upgrading any obsolete story snapshots."""
+    from tavern.character.resources import prune_assets, references
+    from tavern.storage.request_debug import RequestDebugLog
+    from tavern.storage.session_deletion import delete_session_rows, exclusive_sources, release_sources
     from tavern.storage.store import Store
 
-    with closing(connect(staged / "tavern.sqlite3", "rw")) as db, db:
-        db.execute("PRAGMA foreign_keys=OFF")
-        db.execute("BEGIN IMMEDIATE")
-        columns = [row[1] for row in db.execute("PRAGMA table_info(sessions)")]
-        sessions = db.execute("SELECT * FROM sessions").fetchall()
-        triggers = db.execute(
-            "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name='sessions'"
-        ).fetchall()
-        # Keep every dependent row and the original session rows. Only this private
-        # copy temporarily has no sessions, allowing the normal non-story upgrade.
-        # The original directory is never opened with Store before deletion.
-        for name, _ in triggers:
-            db.execute(f"DROP TRIGGER {quote(name)}")
-        db.execute("DELETE FROM sessions")
-    store = Store(staged)
-    with store.connection() as db:
-        current_columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
-        keep = [index for index, column in enumerate(columns) if column in current_columns]
-        names = ",".join(quote(columns[index]) for index in keep)
-        marks = ",".join("?" for _ in keep)
-        db.executemany(
-            f"INSERT INTO sessions ({names}) VALUES ({marks})",
-            (tuple(row[index] for index in keep) for row in sessions),
-        )
-        present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-        for name, sql in triggers:
-            if name not in present:
-                db.execute(sql)
-    # Store may have made its normal pre-upgrade backup. Keep it outside the
-    # cleaned active directory; it still contains legacy messages and snapshots.
+    if staged.resolve() != recovery.resolve() / "prepared":
+        raise ValueError("只允许清理备份工作目录中的副本")
+    turns, owners, blobs, scripts = set(), set(), set(), set()
+    folders, manifests = [], []
+
+    def delete_stories(store: Store, db: sqlite3.Connection) -> None:
+        retained = preserved_rows(db)
+        turns.update(row[0] for row in db.execute("SELECT id FROM turns"))
+        owners.update(turns)
+        for table in ("advisor_runs", "context_operations", "novel_jobs"):
+            owners.update(row[0] for row in db.execute(f"SELECT id FROM {quote(table)}"))
+        folders.extend(exclusive_sources(db, staged, None))
+        blobs.update(row[0] for row in db.execute("SELECT DISTINCT blob FROM media_assets"))
+        # Only the session manifest is retired, including for old records
+        # without an embedded session_id. Never remove a shelf manifest.
+        for sid, raw in db.execute(
+            "SELECT id,json_extract(card_data,'$.original','$.resources','$.dependencies','$.session_id') "
+            "FROM sessions WHERE card_data IS NOT NULL"
+        ):
+            original, resources, dependencies, identity = json.loads(raw)
+            if identity is not None and identity != sid:
+                raise ValueError("故事与角色依赖的归属不符，拒绝清理")
+            card = {
+                "session_id": sid,
+                "original": original,
+                "resources": resources or {},
+                "dependencies": dependencies or {"resources": {}, "scripts": {}},
+            }
+            used, keys = references(card, store.card_manifest(card))
+            blobs.update(used)
+            scripts.update(keys)
+            path = store.card_manifest_path(card)
+            if path.is_file():
+                manifests.append(path)
+
+        # All stories are selected. Drop their derived caches once, before
+        # the shared deletion code would try to reconcile individual keys.
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("retrieval_collections", "retrieval_indexes", "retrieval_vectors"):
+            if table in tables:
+                db.execute(f"DELETE FROM {quote(table)}")
+        if "message_adapter_configs" in tables:
+            # Older stores may not yet have the adapter deletion trigger.
+            db.execute(
+                "DELETE FROM message_adapter_configs WHERE owner_kind='story' AND owner_id IN (SELECT id FROM sessions)"
+            )
+        delete_session_rows(db, "1")
+        db.executemany("DELETE FROM novel_sources WHERE id=?", ((folder.name,) for folder in folders))
+        # Compare within this transaction. The subsequent non-story upgrade
+        # may legitimately change settings, editor records and schema metadata.
+        if preserved_rows(db) != retained:
+            raise ValueError("清理改变了应保留的非剧情资料，拒绝替换原数据")
+
+    store = Store(staged, _clear_staged_stories=delete_stories)
+    # No files are retired until the SQL deletion and migration both commit.
     for path in staged.iterdir():
         if path.is_file() and is_upgrade_backup(path.name):
             path.rename(recovery / path.name)
-    return store, [dict(zip(columns, row, strict=True))["id"] for row in sessions]
+    release_sources(folders)
+    for path in manifests:
+        path.unlink()
+    prune_assets(store, blobs, scripts)
+    store.prune_turn_runs(turns)
+    logs = RequestDebugLog(staged, store.settings_document().shared)
+    for path in logs.entries():
+        if logs._protected(logs._metadata(path), owners):
+            path.unlink()
+    verify_clean(store)
 
 
 def preserved_rows(db):
@@ -191,40 +228,8 @@ def preserved_rows(db):
     return result
 
 
-def delete_conversations(store, session_ids):
-    from tavern.storage.request_debug import RequestDebugLog
-
+def verify_clean(store) -> None:
     with store.connection() as db:
-        retained = preserved_rows(db)
-        owners = {
-            row[0]
-            for table in ("turns", "advisor_runs", "context_operations")
-            for row in db.execute(f"SELECT id FROM {quote(table)}")
-        }
-    for index, sid in enumerate(session_ids, 1):
-        turn_ids = store.session_turn_ids(sid)
-        store.delete_session(sid)
-        store.prune_turn_runs(turn_ids)
-        print(f"已清理剧情对话 {index}/{len(session_ids)}", flush=True)
-
-    # All stories are gone, so no story retrieval cache has a surviving owner.
-    # The per-session deletion already handled shared assets using the live
-    # program's reference rules. Do not clear blobs, dependencies or runs wholesale.
-    with store.connection() as db:
-        caches = db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' "
-            "AND name IN ('retrieval_collections','retrieval_indexes','retrieval_vectors')"
-        ).fetchall()
-        for (table,) in caches:
-            db.execute(f"DELETE FROM {quote(table)}")
-    logs = RequestDebugLog(store.root, store.settings())
-    for path in logs.entries():
-        if logs._protected(logs._metadata(path), owners):
-            path.unlink()
-
-    with store.connection() as db:
-        if preserved_rows(db) != retained:
-            raise ValueError("清理改变了应保留的非剧情资料，拒绝替换原数据")
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for table in tables:
             columns = {row[1] for row in db.execute(f"PRAGMA table_info({quote(table)})")}
@@ -291,8 +296,8 @@ def clear_conversations(root, expected):
                 flush=True,
             )
             copy_data(root, staged)
-            store, session_ids = prepare_store(staged, recovery)
-            delete_conversations(store, session_ids)
+            print(f"正在清理副本中的 {expected['sessions']} 个剧情对话和关联资源……", flush=True)
+            clear_staged(staged, recovery)
             # Exercise the actual startup format check, without starting a server,
             # loading models, running scripts or contacting any external service.
             Store(staged)

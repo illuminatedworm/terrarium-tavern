@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import uuid
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,6 +23,7 @@ from tavern.storage.turn_events import DETAIL_BYTES
 if TYPE_CHECKING:
     from tavern.storage.store import Store
 
+StagedCleanup = Callable[["Store", sqlite3.Connection], None]
 
 # Persistent database format; bump together with docs/guides/maintenance.md.
 SCHEMA_VERSION = 51
@@ -73,7 +75,9 @@ def _schema_version(row: sqlite3.Row | tuple | None) -> int:
     return int(row[0])
 
 
-def _inspect_existing(root: Path, path: Path) -> tuple[str, SettingsDocument] | None:
+def _inspect_existing(
+    root: Path, path: Path, *, clearing_stories: bool
+) -> tuple[str, SettingsDocument] | None:
     """Validate and back up the same read-only snapshot before any upgrade."""
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
@@ -81,7 +85,7 @@ def _inspect_existing(root: Path, path: Path) -> tuple[str, SettingsDocument] | 
         row = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() if has_meta else None
         version = _schema_version(row)
         session_columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
-        if version < 26:
+        if version < 26 and not clearing_stories:
             inspect_sessions(db, version, session_columns, root)
         saved = db.execute("SELECT value FROM meta WHERE key='settings'").fetchone()[0]
         raw = json.loads(saved)
@@ -97,11 +101,14 @@ def _inspect_existing(root: Path, path: Path) -> tuple[str, SettingsDocument] | 
     return (saved, settings) if needs_settings_update else None
 
 
-def initialize_database(store: "Store") -> None:
+def initialize_database(store: "Store", *, clear_staged_stories: StagedCleanup | None = None) -> None:
     # Validate and back up before creating directories, tables or journal files.
-    migrated = _inspect_existing(store.root, store.path) if store.path.exists() else None
+    clearing = clear_staged_stories is not None
+    migrated = (
+        _inspect_existing(store.root, store.path, clearing_stories=clearing) if store.path.exists() else None
+    )
     (store.root / "blobs").mkdir(parents=True, exist_ok=True)
-    _initialize_core_tables(store)
+    _initialize_core_tables(store, clearing_stories=clearing)
     with store.connection() as db:
         db.execute("BEGIN IMMEDIATE")
         _migrate_card_author_storage(db)
@@ -145,6 +152,14 @@ def initialize_database(store: "Store") -> None:
             if previous_schema is not None and previous_schema < 27:
                 rename_story_tables(db)
             _initialize_story_tables(db)
+        if clear_staged_stories is not None:
+            # Only the offline command's disposable copy takes this path.
+            # All ownership tables now exist. Delete together before old
+            # snapshots need to be understood or linked to their sessions.
+            clear_staged_stories(store, db)
+            if db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone():
+                raise ValueError("副本仍有剧情对话，无法继续清理")
+        if previous_schema != SCHEMA_VERSION:
             if previous_schema is not None:
                 _migrate_data(db, previous_schema)
                 if previous_schema < 43:
@@ -177,7 +192,7 @@ def initialize_database(store: "Store") -> None:
     store.initialize_message_adapters()
 
 
-def _initialize_core_tables(store: "Store") -> None:
+def _initialize_core_tables(store: "Store", *, clearing_stories: bool) -> None:
     with store.connection() as db:
         db.executescript("""
             PRAGMA journal_mode=WAL;
@@ -234,11 +249,11 @@ def _initialize_core_tables(store: "Store") -> None:
         added = add_columns(db, "sessions", SESSION_COLUMNS)
         add_columns(db, "messages", MESSAGE_COLUMNS)
         add_columns(db, "turns", {"draft_breaks": "TEXT NOT NULL DEFAULT '[]'"})
-        if "title" in added:
+        if not clearing_stories and "title" in added:
             db.execute("""UPDATE sessions SET title=COALESCE(
                 (SELECT name FROM cards WHERE cards.id=sessions.card),
                 json_extract(card_data,'$.name'), '对话')""")
-        if "cache_breakpoint_follow" in added:
+        if not clearing_stories and "cache_breakpoint_follow" in added:
             for session_row in db.execute("SELECT id,head FROM sessions").fetchall():
                 store._update_cache_follow(db, session_row["id"], session_row["head"], reset=True)
         db.execute("""CREATE TABLE IF NOT EXISTS sent_cache_breakpoints (

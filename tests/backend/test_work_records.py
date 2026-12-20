@@ -9,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from tavern.application.api import create_app
 from tavern.core.models import SessionCreate, TurnRequest
-from tavern.storage.store import uid
+from tavern.storage.store import Store, uid
 from tavern.story.preview import TurnPreview
 
 
@@ -74,6 +74,36 @@ def test_event_list_is_compact_paged_and_excludes_narrative_data(tmp_path):
     assert "FULL_INPUT_DATA" not in json.dumps(first)
     assert second["next"] is None
     assert store.work_event_payload(session["id"], tid, seq)["messages"][0]["content"] == secret_large_content
+
+
+def test_cache_audit_tracks_protocol_per_turn_and_preserves_empty_turns(tmp_path):
+    from tools.audit_runtime_cache import audit
+
+    store = Store(tmp_path)
+    card = store.import_card(b'{"name":"fixture","first_mes":"opening"}')
+    sid = store.new_session(SessionCreate(card_id=card["id"]))["id"]
+    ids = []
+    for i in range(3):
+        tid, _ = store.create_turn(sid, TurnRequest(operation_id=str(i), expected_revision=0))
+        store.set_turn(tid, status="cancelled")
+        ids.append(tid)
+    with store.connection() as db:
+        db.execute("UPDATE turns SET created=1")
+    first, second, empty = ids
+    wire = {"input": [{"content": [{"text": "private", "cache_control": {}}, {"text": "tail"}]}]}
+    store.event(first, "provider_request", {"api_mode": "responses", "wire": wire})
+    store.event(second, "provider_request", {"api_mode": "anthropic"})
+    store.event(first, "usage", {"usage": {"raw_usage": {"input_tokens": 7, "cache_read_input_tokens": 2}}})
+    store.event(second, "usage", {"usage": {"raw_usage": {"input_tokens": 8, "cache_read_input_tokens": 3}}})
+    store.event(empty, "text", {"text": "private"})
+    result = audit(tmp_path, sid)
+    assert "private" not in json.dumps(result)
+    turns = {turn["id"]: turn for turn in result["turns"]}
+    assert list(turns) == sorted(ids)
+    assert turns[first]["requests"][0]["wire_breakpoint"] == "input[0].content[0]"
+    assert turns[first]["usage"][0]["prompt_tokens"] == 7
+    assert turns[second]["usage"][0]["prompt_tokens"] == 11
+    assert not turns[empty]["requests"] and not turns[empty]["usage"]
 
 
 async def test_work_record_endpoints_reject_foreign_turns_and_bound_page_sizes(tmp_path):

@@ -36,7 +36,7 @@ from tavern.storage.branch_history import (
 from tavern.storage.message_adapters import MessageAdapters
 from tavern.storage.schema import SCHEMA_VERSION as SCHEMA_VERSION
 from tavern.storage.schema import SETTINGS_VERSIONS as SETTINGS_VERSIONS
-from tavern.storage.schema import initialize_database
+from tavern.storage.schema import StagedCleanup, initialize_database
 from tavern.storage.session_deletion import (
     delete_session_rows,
     exclusive_sources,
@@ -93,14 +93,14 @@ class Conflict(ValueError):
 
 
 class Store(MessageAdapters):
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, _clear_staged_stories: StagedCleanup | None = None):
         self.root = root
         self.path = root / "tavern.sqlite3"
         self.story_cache = StoryCache(self)
         self.compacted_editor_seq = 0
         self._watchers: dict[str, dict[asyncio.Event, asyncio.AbstractEventLoop]] = {}
         self._watch_lock = threading.Lock()
-        initialize_database(self)
+        initialize_database(self, clear_staged_stories=_clear_staged_stories)
 
     @contextmanager
     def watch_events(self, key: str) -> Iterator[asyncio.Event]:

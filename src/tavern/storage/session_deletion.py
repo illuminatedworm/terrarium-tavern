@@ -17,16 +17,20 @@ def run_owner(name: str) -> str:
     return name.split(".", 1)[0].removesuffix("-maintenance")
 
 
-def exclusive_sources(db: sqlite3.Connection, root: Path, sid: str) -> list[Path]:
-    """Only a user's explicit story deletion retires its last reference-file copies."""
+def exclusive_sources(db: sqlite3.Connection, root: Path, sid: str | None) -> list[Path]:
+    """Collect last-owned reference files. Only the offline full clear selects all stories."""
     from tavern.novel.source import directory
 
+    if sid is None:
+        rows = db.execute("SELECT DISTINCT source FROM novel_source_history")
+    else:
+        rows = db.execute(
+            "SELECT h.source FROM novel_source_history h WHERE h.session=? AND NOT EXISTS ("
+            "SELECT 1 FROM novel_source_history other WHERE other.source=h.source AND other.session<>h.session)",
+            (sid,),
+        )
     folders = []
-    for (source,) in db.execute(
-        "SELECT h.source FROM novel_source_history h WHERE h.session=? AND NOT EXISTS ("
-        "SELECT 1 FROM novel_source_history other WHERE other.source=h.source AND other.session<>h.session)",
-        (sid,),
-    ):
+    for (source,) in rows:
         folder = directory(root, source)
         if folder.resolve() != directory(root.resolve(), source):
             raise ValueError("参考文件副本目录不能重定向到其他位置")
