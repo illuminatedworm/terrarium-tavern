@@ -250,7 +250,10 @@ async def test_unknown_turn_fields_are_rejected_before_queuing(tmp_path):
         await app.state.service.close()
 
 
-async def test_delete_session_removes_all_owned_state_and_run_files(tmp_path):
+async def test_delete_session_removes_all_owned_state_and_run_files(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
     store = Store(tmp_path)
     card = store.import_card(Path("samples/雾港来信.json").read_bytes())
     session = store.new_session(SessionCreate(card_id=card["id"]))
@@ -268,9 +271,31 @@ async def test_delete_session_removes_all_owned_state_and_run_files(tmp_path):
     for suffix in (".kohakutr", ".kohakutr.drives", ".kohakutr.lock"):
         (runs / f"{turn_id}{suffix}").write_text("owned", encoding="utf-8")
     service = StoryService(store)
+    loop, entered = asyncio.get_running_loop(), asyncio.Event()
+    main_thread, delete = threading.get_ident(), store.delete_session
+
+    def delete_in_worker(sid):
+        assert threading.get_ident() != main_thread
+        loop.call_soon_threadsafe(entered.set)
+        delete(sid)
+
+    monkeypatch.setattr(store, "delete_session", delete_in_worker)
+    deleting = asyncio.create_task(service.delete_session(session["id"]))
     try:
-        await service.delete_session(session["id"])
+        # Simulate a long delete without a large fixture. The server must remain
+        # responsive and a disconnect must not release either guard mid-write.
+        with store.connection() as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            await asyncio.wait_for(entered.wait(), 1)
+            deleting.cancel()
+            await asyncio.sleep(0)
+            assert not deleting.done()
+            assert session["id"] in service.media.deleting and service.dependencies.lock.locked()
+        with pytest.raises(asyncio.CancelledError):
+            await deleting
+        assert session["id"] not in service.media.deleting and not service.dependencies.lock.locked()
     finally:
+        await asyncio.gather(deleting, return_exceptions=True)
         await service.close()
     assert not list(runs.glob(f"{turn_id}*"))
     with store.connection() as db:

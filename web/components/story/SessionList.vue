@@ -9,6 +9,7 @@ import type { SessionSummary } from '../../lib/types';
 /** Left sidebar list of stories with inline renaming. */
 const props = defineProps<{
   sessions: SessionSummary[];
+  deleting: ReadonlySet<string>;
   activeId?: string;
   portraits: Record<string, string>;
   busy: boolean;
@@ -89,20 +90,21 @@ function open(event: MouseEvent, item: SessionSummary) {
       <template v-else
         ><button
           class="session-open"
-          title="单击打开对话，双击重命名"
+          :disabled="deleting.has(s.id)"
+          :title="deleting.has(s.id) ? '正在删除…' : '单击打开对话，双击重命名'"
           @click="open($event, s)"
           @dblclick.stop.prevent="edit(s)"
         >
           <CharacterPortrait :src="portraits[s.id]" :name="s.name" />
           <span
-            >{{ s.title || s.name
-            }}<small
+            >{{ s.title || s.name }}<small v-if="deleting.has(s.id)" role="status">正在删除…</small
+            ><small v-else
               >{{ new Date(s.created * 1000).toLocaleDateString('zh-CN') }} · {{ s.persona }} ·
               {{ channelLabels[s.channel_origin as Channel] || '渠道待确认'
               }}{{ investigators[s.id] ? ` · 资料调查者 ${investigators[s.id]}` : '' }}</small
             ></span
           ></button
-        ><span class="row-actions"
+        ><span v-if="!deleting.has(s.id)" class="row-actions"
           ><button
             class="session-rename"
             title="重命名"

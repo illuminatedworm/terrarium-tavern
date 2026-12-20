@@ -321,6 +321,13 @@ main {
   font-size: var(--fs-2xs);
   font-weight: 400;
 }
+:is(.session-open, .recent-card):disabled {
+  opacity: 1;
+  cursor: progress;
+}
+:is(.session-open, .recent-card) small[role='status'] {
+  color: var(--accent);
+}
 .session-row.active .session-open > span:last-child,
 .card-side-item.active > span:last-child {
   color: var(--text-strong);

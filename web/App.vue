@@ -147,6 +147,7 @@ const worldbooks = ref<WorldbookSummary[]>([]),
 const cardConversations = ref<CardConversationSummary[]>([]);
 const editorConversationId = ref('');
 const deletingCardConversationId = ref('');
+const deletingSessions = ref(new Set<string>());
 const cards = ref<CardSummary[]>([]),
   sessions = ref<SessionSummary[]>([]),
   session = ref<Session | null>(null);
@@ -848,18 +849,25 @@ async function deleteCard() {
     deletingCardBusy.value = false;
   }
 }
-async function deleteSession(item: SessionSummary) {
+async function deleteSession({ id }: SessionSummary) {
   closeDeleteBubble(false);
-  await guarded(async () => {
-    await api(`/sessions/${item.id}`, {}, 'DELETE');
-    localStorage.removeItem(`tavern-effort-${item.id}`);
-    if (localStorage.getItem('tavern-session') === item.id) localStorage.removeItem('tavern-session');
-    // A failed deletion must keep the running observer. A successful one can
-    // finish after either switching away from or opening the deleted story.
-    if (session.value?.id === item.id || storyLoad.value?.id === item.id) leaveStory();
-    storyComposer.remove(item.id);
-    await load();
-  });
+  if (deletingSessions.value.has(id)) return;
+  deletingSessions.value.add(id);
+  try {
+    await guarded(async () => {
+      await api(`/sessions/${id}`, {}, 'DELETE');
+      localStorage.removeItem(`tavern-effort-${id}`);
+      if (localStorage.getItem('tavern-session') === id) localStorage.removeItem('tavern-session');
+      // Preserve the observer and draft on failure, and any story opened in the meantime.
+      if (session.value?.id === id || storyLoad.value?.id === id) leaveStory();
+      storyComposer.remove(id);
+      sessions.value = sessions.value.filter((item) => item.id !== id);
+      // Supersede older list reads and include any concurrently created branches.
+      await refreshSessions();
+    });
+  } finally {
+    deletingSessions.value.delete(id);
+  }
 }
 async function renameFromList(item: SessionSummary, title: string) {
   savingSessionTitle.value = true;
@@ -1395,6 +1403,7 @@ useTimedError(error);
         <SessionList
           v-if="sidebarSection === 'sessions'"
           :sessions="sessions"
+          :deleting="deletingSessions"
           :active-id="session?.id"
           :portraits="sessionPortraits"
           :busy="busy"
@@ -1565,6 +1574,7 @@ useTimedError(error);
       <HomeView
         v-else-if="!session"
         :sessions="sessions"
+        :deleting="deletingSessions"
         :portraits="sessionPortraits"
         :card-count="cards.length"
         :busy="busy"
@@ -1573,13 +1583,14 @@ useTimedError(error);
         @open="(id) => guarded(() => openSession(id))"
       />
 
-      <section v-else class="story">
+      <section v-else class="story" :inert="deletingSessions.has(session.id)">
         <header class="story-heading" :class="{ kemini: session.kemini }">
           <div class="story-title">
             <CharacterPortrait :src="storyPortrait" :name="name" />
             <div>
               <h1>{{ session.title || name }}</h1>
-              <div class="story-meta" aria-label="角色与渠道">
+              <div v-if="deletingSessions.has(session.id)" class="story-meta">正在删除…</div>
+              <div v-else class="story-meta" aria-label="角色与渠道">
                 <template v-if="session.title && session.title !== name"
                   ><span>{{ name }}</span
                   ><span class="story-meta-separator" aria-hidden="true">·</span></template
@@ -2151,7 +2162,7 @@ useTimedError(error);
         'advisor-active': inspectorTab === 'advisor',
       }"
       :style="{ '--right-sidebar-width': layout.rightWidth + 'px' }"
-      :inert="mobileSidebar && !layout.leftCollapsed"
+      :inert="(mobileSidebar && !layout.leftCollapsed) || deletingSessions.has(session.id)"
       @keydown.esc="rightDrawerOpen && closeRightSidebar()"
     >
       <div

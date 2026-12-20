@@ -161,6 +161,11 @@ class Store(MessageAdapters):
             db.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
             yield
 
+    def checkpoint_wal(self) -> None:
+        """Copy committed pages back without waiting for active readers or writers."""
+        with self.connection() as db:
+            db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+
     def device_id(self):
         """An application-local opaque identity, never a hardware/user identifier."""
         with self.connection() as db:
@@ -989,15 +994,19 @@ class Store(MessageAdapters):
                 )
             ]
 
-    def session_turn_ids(self, sid):
+    def session_turn_ids(self, sid: str) -> list[str]:
         with self.connection() as db:
             if not db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
                 raise NotFound("会话不存在")
             return [row[0] for row in db.execute("SELECT id FROM turns WHERE session=?", (sid,))]
 
-    def delete_session(self, sid):
+    def delete_session(self, sid: str) -> None:
         """Delete all database state owned by a session in one transaction."""
         with self.connection() as db:
+            # Secure deletion can rewrite hundreds of MiB. Commit them durably to
+            # the WAL once. The API checkpoints after responding, and standalone
+            # callers still checkpoint when their last connection closes.
+            db.execute("PRAGMA wal_autocheckpoint=0")
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT card_data FROM sessions WHERE id=?", (sid,)).fetchone()
             if row is None:
@@ -1016,7 +1025,7 @@ class Store(MessageAdapters):
         if card:
             self.prune_card_assets(card, manifest, media_blobs)
 
-    def prune_turn_runs(self, turn_ids):
+    def prune_turn_runs(self, turn_ids: Collection[str]) -> None:
         """Remove derived run diagnostics after the owning story is gone."""
         runs = runs_directory(self.root)
         owners = set(turn_ids)

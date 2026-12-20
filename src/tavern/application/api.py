@@ -7,7 +7,7 @@ from typing import Literal, get_args
 from urllib.parse import quote
 
 from anyio import from_thread
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -652,8 +652,9 @@ def create_app(data_dir=None):
         return JSONResponse(result)
 
     @app.delete("/api/sessions/{sid}")
-    async def delete_session(sid: str):
+    async def delete_session(sid: str, background_tasks: BackgroundTasks):
         await service.delete_session(sid, advisor=advisor)
+        background_tasks.add_task(store.checkpoint_wal)
         return {"deleted": sid}
 
     @app.get("/api/sessions/{sid}/branches")

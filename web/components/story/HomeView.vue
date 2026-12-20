@@ -8,6 +8,7 @@ import type { SessionSummary } from '../../lib/types';
 /** Landing page shown while no story is open. */
 const props = defineProps<{
   sessions: SessionSummary[];
+  deleting: ReadonlySet<string>;
   portraits: Record<string, string>;
   cardCount: number;
   busy: boolean;
@@ -48,12 +49,15 @@ const recentSessions = computed(() =>
           :key="s.id"
           class="recent-card"
           :class="{ kemini: s.kemini }"
+          :disabled="deleting.has(s.id)"
           @click="emit('open', s.id)"
         >
           <CharacterPortrait :src="portraits[s.id]" :name="s.name" size="card" />
           <span
             ><strong>{{ s.title || s.name }}</strong
-            ><small>{{ new Date(s.created * 1000).toLocaleDateString('zh-CN') }} · {{ s.persona }}</small
+            ><small v-if="deleting.has(s.id)" role="status">正在删除…</small
+            ><small v-else
+              >{{ new Date(s.created * 1000).toLocaleDateString('zh-CN') }} · {{ s.persona }}</small
             ><small>{{ channelLabels[s.channel_origin as Channel] || '渠道待确认' }}</small></span
           >
         </button>

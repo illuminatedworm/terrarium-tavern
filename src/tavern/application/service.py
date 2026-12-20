@@ -1,15 +1,20 @@
 """Application lifecycle and user actions around the story runtime."""
 
 import copy
+from typing import TYPE_CHECKING
 
 from starlette.concurrency import run_in_threadpool
 
 from tavern.application.context_operations import ContextOperations
+from tavern.core.async_io import run_io, settled_call
 from tavern.scripting.dependencies import Dependencies
 from tavern.search.local_models import create_local_model_manager
 from tavern.search.retrieval import RetrievalEngine
 from tavern.storage.store import Conflict
 from tavern.story.runtime import StoryRuntime
+
+if TYPE_CHECKING:
+    from tavern.advisor.runtime import AdvisorService
 
 
 class StoryService:
@@ -43,24 +48,27 @@ class StoryService:
         )
         return self.store.save_opening(session, greeting)
 
-    async def delete_session(self, sid, *, advisor=None):
+    async def delete_session(self, sid: str, *, advisor: "AdvisorService | None" = None) -> None:
         async with self.media.deleting_session(sid):
             if advisor is not None:
                 await advisor.cancel_session(sid)
-            for job in self.story.novel.data.jobs(sid):
-                if job["status"] != "destroyed":
-                    await self.story.novel.destroy(job["id"])
+            for job in self.story.novel.data.jobs(sid, living_only=True):
+                await self.story.novel.destroy(job["id"])
             for oid in list(self.context_operations.tasks):
                 if self.context_operations.get(oid)["session"] == sid:
                     await self.context_operations.cancel(oid)
-            turn_ids = self.store.session_turn_ids(sid)
+            turn_ids = await run_io(self.store.session_turn_ids, sid)
             for tid in turn_ids:
                 if tid in self.story.tasks:
                     await self.story.cancel(tid)
                     self.story.tasks.pop(tid, None)
             async with self.dependencies.lock:
-                self.store.delete_session(sid)
-        self.store.prune_turn_runs(turn_ids)
+                # A disconnected request must keep both guards until the worker
+                # has finished the transaction and released the story's assets.
+                _, cancelled = await settled_call(self.store.delete_session, sid)
+        await run_io(self.store.prune_turn_runs, turn_ids)
+        if cancelled is not None:
+            raise cancelled
 
     async def delete_card(self, cid):
         async with self.dependencies.lock:
