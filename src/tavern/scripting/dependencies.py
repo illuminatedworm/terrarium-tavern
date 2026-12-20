@@ -16,6 +16,7 @@ import httpx
 from PIL import Image
 
 from tavern.character.cards import card_scripts, external_dependencies
+from tavern.core.async_io import run_io
 from tavern.scripting.bundler import DependencyBundler
 from tavern.scripting.image_resources import TEMPLATE, declared_image, rewrite_markup
 from tavern.web.transport import PublicHTTPTransport, public_addresses
@@ -103,8 +104,8 @@ class Dependencies:
         await asyncio.gather(*(client.aclose() for client in clients))
 
     def proxy(self):
-        config = self.store.settings()
-        return (config.network.proxy or None) if config.network.resources_proxy else None
+        network = self.store.settings_document().shared.network
+        return (network.proxy or None) if network.resources_proxy else None
 
     def client(self, proxy=None):
         # Direct connections use the checked addresses themselves (no DNS rebinding window).
@@ -119,13 +120,18 @@ class Dependencies:
                 declarations.extend(urljoin(resource["url"], child) for child in css_urls(css))
         return declarations
 
+    def _image_source(self, card, manifest=None):
+        if manifest is None:
+            manifest = self.read(card)
+        return manifest, self.declarations(card, manifest)
+
     async def image(self, card, url, *, manifest=None, declarations=None):
         if not card["permission"]:
             raise ValueError("请先启用此卡脚本权限")
-        if manifest is None:
-            manifest = self.read(card)
         if declarations is None:
-            declarations = self.declarations(card, manifest)
+            manifest, declarations = await run_io(self._image_source, card, manifest)
+        elif manifest is None:
+            manifest = await run_io(self.read, card)
         if len(url) > 8192 or not declared_image(url, declarations):
             raise ValueError("图片地址不属于此卡声明的资源、模板或目录")
         # Two stories can pin different files at the same URL. A dynamic
@@ -155,9 +161,9 @@ class Dependencies:
         url, digest = key
         async with self.image_slots:
             if digest:
-                raw = (self.store.root / "blobs" / digest).read_bytes()
+                raw = await run_io((self.store.root / "blobs" / digest).read_bytes)
             else:
-                proxy = self.proxy()
+                proxy = await run_io(self.proxy)
                 if proxy not in self.image_clients:
                     self.image_clients[proxy] = self.client(proxy)
                 raw, _, _ = await download_resource(self.image_clients[proxy], url, proxied=bool(proxy))
@@ -207,8 +213,7 @@ class Dependencies:
         """
         if not urls:
             return
-        manifest = self.read(card)
-        declarations = self.declarations(card, manifest)
+        manifest, declarations = await run_io(self._image_source, card)
 
         async def load(url):
             try:
@@ -242,7 +247,7 @@ class Dependencies:
                     raise error
                 loaded[url] = data
         html = rewrite_markup(html, lambda url: loaded.get(url, url), images_only=True)
-        return self.markup(card, html)
+        return await run_io(self.markup, card, html)
 
     def manifest_path(self, card):
         return self.store.card_manifest_path(card)
@@ -262,7 +267,7 @@ class Dependencies:
         if not card["permission"]:
             raise ValueError("请先启用此卡脚本权限")
         path = self.manifest_path(card)
-        manifest = self.read(card)
+        manifest = await run_io(self.read, card)
         before = {key: dict(manifest[key]) for key in ("resources", "scripts")}
         client = proxy = None
         async with AsyncExitStack() as stack, DependencyBundler() as bundler:
@@ -282,7 +287,9 @@ class Dependencies:
                     if "text/css" in resource["content_type"] or urlparse(resource["url"]).path.endswith(
                         ".css"
                     ):
-                        source = (self.store.root / "blobs" / resource["hash"]).read_text(encoding="utf-8")
+                        source = await run_io(
+                            (self.store.root / "blobs" / resource["hash"]).read_text, encoding="utf-8"
+                        )
                         for child in css_urls(source):
                             await fetch(urljoin(resource["url"], child), depth + 1)
                     return
@@ -290,7 +297,7 @@ class Dependencies:
                     raise ValueError("依赖层数或数量超限")
                 # This app already hosts the pinned MVU core. Never boot a second ST framework.
                 if re.search(r"/gh/MagicalAstrogy/MagVarUpdate(?:@[^/]+)?/artifact/bundle\.js$", url, re.I):
-                    digest = self.store.blob(b"export default globalThis.Mvu;")
+                    digest = await run_io(self.store.blob, b"export default globalThis.Mvu;")
                     manifest["resources"][url] = {
                         "hash": digest,
                         "url": url,
@@ -299,10 +306,10 @@ class Dependencies:
                     }
                     return
                 if client is None:
-                    proxy = self.proxy()
+                    proxy = await run_io(self.proxy)
                     client = await stack.enter_async_context(self.client(proxy))
                 raw, content_type, current = await download_resource(client, url, proxied=bool(proxy))
-                digest = self.store.blob(raw)
+                digest = await run_io(self.store.blob, raw)
                 manifest["resources"][url] = {"hash": digest, "url": current, "content_type": content_type}
                 if "text/css" in content_type or urlparse(current).path.endswith(".css"):
                     for child in css_urls(raw.decode("utf-8")):
@@ -337,13 +344,18 @@ class Dependencies:
                     for url, resource in manifest["resources"].items()
                 }
                 output = await bundler.bundle(source, modules)
-                manifest["scripts"][digest] = self.store.blob(output.encode("utf-8"))
+                manifest["scripts"][digest] = await run_io(self.store.blob, output.encode("utf-8"))
         if before != manifest or not path.exists():
             from tavern.storage.store import write_blob
 
-            write_blob(path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
-            if card.get("session_id"):
-                self.store.cache_card_dependencies(card["id"], manifest)
+            def publish():
+                write_blob(path, json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+                if card.get("session_id"):
+                    self.store.cache_card_dependencies(card["id"], manifest)
+
+            # Keep deletion excluded until both manifests have settled, even
+            # if the request disconnects while the worker is waiting for SQLite.
+            await run_io(publish)
         return manifest
 
     def scripts(self, card, *, manifest=None):
@@ -364,7 +376,7 @@ class Dependencies:
             result.append(script)
         return result
 
-    def markup(self, card, html, *, manifest=None):
+    def markup(self, card, html, *, manifest=None, styles: dict[str, str] | None = None):
         if manifest is None:
             manifest = self.read(card)
         assets = card.get("resources", {})
@@ -419,7 +431,14 @@ class Dependencies:
         # Older messages already contain cached CSS, but its font URLs were left relative.
         for url, resource in manifest["resources"].items():
             if "text/css" in resource["content_type"]:
-                original = (self.store.root / "blobs" / resource["hash"]).read_text(encoding="utf-8")
+                digest = resource["hash"]
+                original = styles.get(digest) if styles is not None else None
+                if original is None:
+                    original = (self.store.root / "blobs" / digest).read_text(encoding="utf-8")
+                    # Bound reuse to 4 Mi characters per history response. A
+                    # single unusually large sheet is still rendered in full.
+                    if styles is not None and len(styles) < 32 and len(original) <= 128 * 1024:
+                        styles[digest] = original
                 if original in html:
                     html = html.replace(original, inline_css(original, resource.get("url", url)))
 

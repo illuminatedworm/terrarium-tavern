@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from copy import deepcopy
 from io import BytesIO
 
@@ -264,6 +265,40 @@ async def test_offline_dependency_graph_is_pinned(tmp_path, monkeypatch):
             await bundler.bundle("import 'https://cards.example/missing.js';", {})
 
 
+async def test_cancelled_dependency_publish_keeps_deletion_locked_until_the_worker_finishes(
+    tmp_path, monkeypatch
+):
+    store = Store(tmp_path)
+    card = store.import_card(b'{"name":"fixture","first_mes":"opening"}')
+    store.set_card_permission(card["id"], True, card["revision"])
+    session = store.new_session(SessionCreate(card_id=card["id"]))
+    source = store.session_card(session["id"])
+    resolver = Dependencies(store)
+    publish = store.cache_card_dependencies
+    loop, owner = asyncio.get_running_loop(), threading.get_ident()
+    started, resume = asyncio.Event(), threading.Event()
+
+    def hold(card_id, manifest):
+        loop.call_soon_threadsafe(started.set)
+        assert threading.get_ident() != owner
+        assert resume.wait(2)
+        publish(card_id, manifest)
+
+    monkeypatch.setattr(store, "cache_card_dependencies", hold)
+    task = asyncio.create_task(resolver.resolve(source))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert resolver.lock.locked() and not task.done()
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await resolver.close()
+    assert task.cancelled() and not resolver.lock.locked()
+    assert resolver.manifest_path(source).is_file() and resolver.manifest_path(card).is_file()
+
+
 async def test_new_conversation_reuses_existing_session_dependencies(tmp_path, monkeypatch):
     store = Store(tmp_path)
     source = (
@@ -376,7 +411,9 @@ async def test_css_fonts_and_imports_are_cached_and_inlined(tmp_path, monkeypatc
     assert '@import "data:text/css;base64,' in html
     assert "../fonts" not in html
     assert "url(data:image/png;base64,eA==)" in html
-    assert resolver.markup(card, f"<style>{css}</style>") == html.split("<i")[0]
-    assert resolver.markup(card, html) == html
+    styles = {}
+    assert resolver.markup(card, f"<style>{css}</style>", styles=styles) == html.split("<i")[0]
+    assert css in styles.values()
+    assert resolver.markup(card, html, styles=styles) == html
     await resolver.resolve(card)
     assert len(requested) == 2

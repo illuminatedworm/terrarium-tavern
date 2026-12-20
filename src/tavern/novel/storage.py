@@ -12,6 +12,7 @@ MAX_LIVING = 3  # Investigators not yet destroyed, per branch.
 MAX_STARTS = 5  # Starts per story turn, including destroyed and regenerated attempts.
 NEEDS_SOURCE = "请导入参考文件，或填写调查指引并开启联网查询"
 DISABLED = "当前分支的资料调查者尚未授权或已关闭"
+EXPIRED_PROGRESS = dump({"detail_expired": True})
 
 JOB_COLUMNS = """(
     id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -165,7 +166,12 @@ def cleanup_plan(db, settings, now):
         dict(row)
         for row in db.execute(
             f"SELECT j.id,j.status,j.created,coalesce(sum({sql_bytes('t.message')}),0) AS bytes "
-            "FROM novel_jobs j LEFT JOIN novel_trace t ON t.job=j.id GROUP BY j.id ORDER BY j.created"
+            "FROM novel_jobs j LEFT JOIN novel_trace t ON t.job=j.id "
+            # A job can have checkpoint data even before its first message.
+            # Skip only the exact, already-cleared state with no trace left.
+            "WHERE t.seq IS NOT NULL OR j.status!='destroyed' OR j.progress!=? "
+            "GROUP BY j.id ORDER BY j.created",
+            (EXPIRED_PROGRESS,),
         )
     ]
     total = sum(row["bytes"] for row in rows)

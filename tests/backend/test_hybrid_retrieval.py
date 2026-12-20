@@ -382,6 +382,7 @@ def test_bm25_rejects_character_only_and_weak_relative_winners():
 
 async def test_index_job_publishes_incremental_counts(tmp_path, monkeypatch):
     import asyncio
+    import threading
 
     app = create_app(tmp_path)
     manager = app.state.service.local_models
@@ -389,6 +390,15 @@ async def test_index_job_publishes_incremental_counts(tmp_path, monkeypatch):
     started_second = asyncio.Event()
     finish_second = asyncio.Event()
     calls = 0
+    main_thread, indexed = threading.get_ident(), manager._indexed
+    lookups = []
+
+    def check_keys(keys):
+        assert threading.get_ident() != main_thread
+        lookups.append(keys)
+        return indexed(keys)
+
+    monkeypatch.setattr(manager, "_indexed", check_keys)
 
     async def infer(*args, **kwargs):
         nonlocal calls
@@ -419,8 +429,11 @@ async def test_index_job_publishes_incremental_counts(tmp_path, monkeypatch):
         entries = [entry for _, entry in missing]
         partial, absent = engine.dense_vectors(entries, ["one", "two"], "cfg", "s")
         assert absent == missing[1:] and partial[0][0] == "a"
+        overlap = manager.schedule_index(engine, absent, settings)
         finish_second.set()
-        await manager.tasks[job["id"]]
+        await asyncio.gather(manager.tasks[job["id"]], manager.tasks[overlap["id"]])
+        assert calls == 2 and overlap["status"] == "complete"
+        assert lookups == [["one", "two"], ["two"]]
         complete, absent = engine.dense_vectors(entries, ["one", "two"], "cfg", "s")
         assert not absent and [key for key, _ in complete] == ["a", "b"]
         assert complete[0][1] is partial[0][1]
@@ -428,4 +441,55 @@ async def test_index_job_publishes_incremental_counts(tmp_path, monkeypatch):
         assert job["completed_entries"] == 2
         assert job["status"] == "complete"
     finally:
+        await app.state.service.close()
+
+
+async def test_cancelled_vector_write_settles_before_an_overlapping_job_reuses_it(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    app = create_app(tmp_path)
+    manager, engine = app.state.service.local_models, app.state.service.retrieval
+    loop, writing, checked = asyncio.get_running_loop(), asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    persist, indexed = manager._store_vectors, manager._indexed
+    calls = []
+
+    async def infer(purpose, action, data, settings, **kwargs):
+        calls.append(data[0]["id"])
+        return [{"fragments": ["test"], "vectors": [[1.0]]}]
+
+    def save(key, value):
+        loop.call_soon_threadsafe(writing.set)
+        assert release.wait(2)
+        persist(key, value)
+
+    def read(keys):
+        cached = indexed(keys)
+        if keys == ["one"]:
+            assert not cached
+            loop.call_soon_threadsafe(checked.set)
+        return cached
+
+    monkeypatch.setattr(manager, "status", lambda settings: {"models": {"embedding": {"ready": True}}})
+    monkeypatch.setattr(manager, "infer", infer)
+    monkeypatch.setattr(manager, "_store_vectors", save)
+    monkeypatch.setattr(manager, "_indexed", read)
+    missing = [("one", {"id": "a"}), ("two", {"id": "b"})]
+    settings = Settings()
+    try:
+        first = manager.schedule_index(engine, missing, settings)
+        await asyncio.wait_for(writing.wait(), 1)
+        second = manager.schedule_index(engine, missing[:1], settings)
+        await asyncio.wait_for(checked.wait(), 1)
+        task = manager.tasks[first["id"]]
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        await asyncio.gather(task, manager.tasks[second["id"]])
+        assert first["status"] == "cancelled" and second["status"] == "complete"
+        assert calls == ["a"] and indexed(["one", "two"]) == {"one"}
+    finally:
+        release.set()
         await app.state.service.close()

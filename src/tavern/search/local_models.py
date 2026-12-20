@@ -14,7 +14,7 @@ from pathlib import Path
 
 from tavern.android.platform import is_android
 from tavern.character.cards import lore_title
-from tavern.core.async_io import run_io
+from tavern.core.async_io import run_io, settled_call
 from tavern.search.retrieval import digest
 
 PURPOSES = ("embedding", "reranker")
@@ -267,7 +267,8 @@ class LocalModelManager:
         self.warmup_lock = asyncio.Lock()
         self.jobs = {}
         self.tasks = {}
-        self.indexing = set()
+        self.indexing: dict[str, set[str]] = {}
+        self._index_step = asyncio.Lock()
         self.ready = set()
         self.metrics = {}
 
@@ -283,6 +284,11 @@ class LocalModelManager:
 
     async def import_model(self, purpose, stream, settings, *, size=None):
         raise ValueError("此平台请通过下载功能准备 CUDA 模型")
+
+    @property
+    def available(self) -> bool:
+        # Desktop advertises support before the first CUDA warmup.
+        return True
 
     def status(self, settings):
         result = {}
@@ -302,7 +308,7 @@ class LocalModelManager:
         return {
             "startup_id": self.startup_id,
             "platform": "cuda",
-            "available": True,
+            "available": self.available,
             "reason": "",
             "models": result,
             "jobs": list(self.jobs.values())[-30:],
@@ -527,33 +533,58 @@ class LocalModelManager:
     def _store_vectors(self, key: str, value: dict) -> None:
         payload = json.dumps(value)
         with self.store.connection() as db:
-            db.execute("INSERT OR REPLACE INTO retrieval_vectors VALUES (?,?)", (key, payload))
+            db.execute("INSERT OR IGNORE INTO retrieval_vectors VALUES (?,?)", (key, payload))
+
+    def _indexed(self, keys: list[str]) -> set[str]:
+        with self.store.connection() as db:
+            return {
+                row[0]
+                for row in db.execute(
+                    "SELECT v.key FROM json_each(?) ids CROSS JOIN retrieval_vectors v ON v.key=ids.value",
+                    (json.dumps(keys),),
+                )
+            }
 
     def schedule_index(self, engine, missing, settings):
-        key = digest([k for k, _ in missing])
+        keys = [k for k, _ in missing]
+        key = digest(keys)
         if key in self.indexing or not self.status(settings)["models"]["embedding"]["ready"]:
             return
 
+        pending = set(keys)
+
+        async def build(cache_key, entry):
+            if cache_key not in pending:
+                return False
+            # Only index builders share this lock. Foreground inference can
+            # still use the model while another job publishes a row.
+            async with self._index_step:
+                if cache_key not in pending:
+                    return False
+                while self.locks["embedding"].locked():
+                    await asyncio.sleep(0.05)
+                value = await self.infer(
+                    "embedding", "index", [entry], settings, timeout=settings.retrieval.index_timeout
+                )
+                _, cancelled = await settled_call(self._store_vectors, cache_key, value[0])
+                # Share only committed work, even if the original job was
+                # stopped mid-write. A failed write leaves the key pending.
+                for outstanding in self.indexing.values():
+                    outstanding.discard(cache_key)
+                engine.cache.clear()
+                if cancelled is not None:
+                    raise cancelled
+                return True
+
         async def run(record):
             record.update(total_entries=len(missing), completed_entries=0, phase="indexing")
+            pending.difference_update(await run_io(self._indexed, keys))
             for i, (cache_key, entry) in enumerate(missing):
                 record.update(
                     current_entry=lore_title(entry) or entry["id"],
                     entry_started_at=time.time(),
                 )
-                while self.locks["embedding"].locked():
-                    await asyncio.sleep(0.05)
-                # Another overlapping preparation may have finished this entry while we waited.
-                with self.store.connection() as db:
-                    cached = db.execute(
-                        "SELECT 1 FROM retrieval_vectors WHERE key=?", (cache_key,)
-                    ).fetchone()
-                if not cached:
-                    value = await self.infer(
-                        "embedding", "index", [entry], settings, timeout=settings.retrieval.index_timeout
-                    )
-                    await run_io(self._store_vectors, cache_key, value[0])
-                    engine.cache.clear()
+                built = await build(cache_key, entry)
                 record.update(
                     progress=(i + 1) / len(missing),
                     completed_entries=i + 1,
@@ -561,11 +592,11 @@ class LocalModelManager:
                 )
                 if i + 1 < len(missing):
                     # Give foreground inference a turn after using the model.
-                    await asyncio.sleep(0 if cached else 0.05)
+                    await asyncio.sleep(0.05 if built else 0)
 
         job = self.job("index", run)
-        self.indexing.add(key)
-        self.tasks[job["id"]].add_done_callback(lambda _: self.indexing.discard(key))
+        self.indexing[key] = pending
+        self.tasks[job["id"]].add_done_callback(lambda _: self.indexing.pop(key, None))
         return job
 
     async def close(self):

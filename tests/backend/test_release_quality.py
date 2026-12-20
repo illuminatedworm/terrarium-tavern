@@ -130,6 +130,40 @@ def test_storage_cleanup_preserves_story_branches_and_recoverable_failure(tmp_pa
     assert storage_report(store)["reclaimable_bytes"] == 0
 
 
+def test_repeated_cleanup_skips_expired_research_and_keeps_unfinished_tasks(tmp_path):
+    from tavern.novel.service import NovelService
+    from tavern.storage.maintenance import cleanup
+
+    store = Store(tmp_path)
+    card = store.import_card(b'{"name":"book"}')
+    sid = store.new_session(SessionCreate(card_id=card["id"]))["id"]
+    research = NovelService(store)
+    data = research.data
+    data.configure(sid, 0, enabled=True, web_enabled=True, web_guidance="目录")
+    config = research.snapshot_config(sid)
+    ids = []
+    for text in ("仅有进度", "已经退役", "暂停保留"):
+        rid, _ = data.create(sid, text, 1, "", text, "", config)
+        job = data.job(rid)
+        job.update(status="paused", progress={"context": {"summary": text}})
+        data.save(job, message={"role": "assistant", "content": text} if ids else None)
+        if len(ids) < 2:
+            data.destroy(rid)
+        ids.append(rid)
+    with store.connection() as db:
+        db.execute("UPDATE novel_jobs SET created=0")
+    assert cleanup(store)["novel_reclaimable_bytes"] > 0
+    for rid in ids[:2]:
+        assert data.job(rid)["progress"] == {"detail_expired": True}
+        assert data.trace(rid) == []
+    with store.connection() as db:
+        db.execute("""CREATE TRIGGER no_repeated_cleanup BEFORE UPDATE OF progress ON novel_jobs
+            BEGIN SELECT RAISE(ABORT,'unexpected progress change'); END""")
+    assert cleanup(store)["novel_reclaimable_bytes"] == 0
+    assert data.job(ids[2])["progress"]["context"]["summary"] == "暂停保留"
+    assert data.trace(ids[2])[0]["message"]["content"] == "暂停保留"
+
+
 def test_cleanup_preserves_latest_retry_input_after_a_settings_change(tmp_path):
     from tavern.storage.maintenance import cleanup, storage_report
     from tavern.story.lore_records import saved_input_ready

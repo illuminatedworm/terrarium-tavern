@@ -253,9 +253,19 @@ async def test_script_admission_survives_failure_before_progress_and_expires_wit
             assert (await client.get(url)).json() == [
                 {"id": "temporary", "ref": "L1", "opening": "脚本新增的钟楼。", "truncated": False}
             ]
-            store.update_session(sid, session["revision"], title="后来修改的标题")
+            renamed = store.update_session(sid, session["revision"], title="后来修改的标题")
             with store.connection() as db:
                 db.execute("UPDATE turns SET created=0 WHERE id=?", (tid,))
+            cleanup(store)
+            # Renaming preserves the head, so the latest failed input must
+            # remain retryable. Only a later attempt retires this one.
+            assert (await client.get(url)).status_code == 200
+            assert saved_input_ready(store, tid)["message"]["raw"] == "钟楼"
+            later, _ = store.create_turn(
+                sid,
+                TurnRequest(text="下一次输入", operation_id="next", expected_revision=renamed["revision"]),
+            )
+            store.stop_turn(later, "cancelled", "已停止", {})
             cleanup(store)
             assert (await client.get(url)).status_code == 410
             assert (await client.get(f"/api/turns/{tid}?include_input=true")).json()["input_ready"] is None

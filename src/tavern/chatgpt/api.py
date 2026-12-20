@@ -43,7 +43,7 @@ def register_chatgpt_routes(app, store):
         boundary(request)
         return await accounts.start_login(
             account_id=payload.account_id,
-            use_proxy=proxy(payload.provider_id),
+            use_proxy=await run_io(proxy, payload.provider_id),
             enable_plan=payload.enable_plan,
             provider_id=payload.provider_id,
         )
@@ -66,7 +66,7 @@ def register_chatgpt_routes(app, store):
     @app.post("/api/auth/chatgpt/accounts/{account_id}/logout")
     async def logout(account_id: str, payload: AccountAction, request: Request):
         boundary(request)
-        return await accounts.logout(account_id, use_proxy=proxy(payload.provider_id))
+        return await accounts.logout(account_id, use_proxy=await run_io(proxy, payload.provider_id))
 
     @app.post("/api/auth/chatgpt/welcome")
     async def acknowledge_welcome(request: Request):
@@ -90,7 +90,8 @@ def register_chatgpt_routes(app, store):
     @app.delete("/api/auth/chatgpt/accounts/{account_id}")
     async def forget_account(account_id: str, request: Request):
         boundary(request)
-        if any(p.chatgpt_account_id == account_id for p in store.settings_document().shared.providers):
+        document = await run_io(store.settings_document)
+        if any(p.chatgpt_account_id == account_id for p in document.shared.providers):
             raise ValueError("账号仍被提供商引用，请先解除关联；可直接退出账号")
         if (
             accounts.attempt

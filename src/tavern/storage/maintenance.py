@@ -207,7 +207,7 @@ def cleanup(store, *, vacuum=False):
             OR json_type(payload,'$.head') IS NOT NULL OR json_type(payload,'$.source_settings') IS NOT NULL)""",
             (deadline,),
         )
-        from tavern.storage.retrieval_cleanup import prune_orphan_retrieval
+        from tavern.storage.retrieval_cleanup import prune_orphan_retrieval, remove_keys
 
         prune_orphan_retrieval(db)
         selected, cached, report = _plan(store, db, now, settings)
@@ -219,15 +219,18 @@ def cleanup(store, *, vacuum=False):
         advisor_remove, advisor_report = cleanup_plan(db, settings, now)
         report.update(advisor_report)
         db.executemany("DELETE FROM advisor_runs WHERE id=?", [(rid,) for rid in advisor_remove])
+        from tavern.novel.storage import EXPIRED_PROGRESS
         from tavern.novel.storage import cleanup_plan as novel_cleanup_plan
 
         novel_remove, novel_report = novel_cleanup_plan(db, settings, now)
         report.update(novel_report)
-        db.executemany("DELETE FROM novel_trace WHERE job=?", [(rid,) for rid in novel_remove])
-        db.executemany(
-            "UPDATE novel_jobs SET progress=? WHERE id=?",
-            [(dump({"detail_expired": True}), rid) for rid in novel_remove],
-        )
+        if novel_remove:
+            ids = dump(novel_remove)
+            db.execute("DELETE FROM novel_trace WHERE job IN (SELECT value FROM json_each(?))", (ids,))
+            db.execute(
+                "UPDATE novel_jobs SET progress=? WHERE id IN (SELECT value FROM json_each(?))",
+                (EXPIRED_PROGRESS, ids),
+            )
         db.execute(
             "DELETE FROM novel_events WHERE created<? AND (job IS NULL OR job IN "
             "(SELECT id FROM novel_jobs WHERE status='destroyed'))",
@@ -256,17 +259,20 @@ def cleanup(store, *, vacuum=False):
             db.execute("DELETE FROM turn_previews WHERE turn=?", (turn["id"],))
             db.execute("UPDATE turns SET draft='' WHERE id=? AND status='committed'", (turn["id"],))
             files.extend(turn["files"])
-        for row in cached:
-            db.execute(f"DELETE FROM {row['table']} WHERE key=?", (row["key"],))
+        if cached:
+            for table in ("retrieval_indexes", "retrieval_vectors"):
+                remove_keys(db, table, (row["key"] for row in cached if row["table"] == table))
         # Editing conversations and undo versions are user data. Only detailed
         # diagnostics of saved, idle workspaces are subject to log retention.
         from tavern.character.editor_activity import PUBLIC_KINDS, compact_text_events
 
-        compact_text_events(db)
+        compacted = compact_text_events(db, after=store.compacted_editor_seq)
         placeholders = ",".join("?" for _ in PUBLIC_KINDS)
         editor_events = db.execute(
-            f"""SELECT e.seq,{sql_bytes("e.payload")} AS bytes,r.created,r.workspace
-            FROM card_edit_events e JOIN card_edit_runs r ON r.id=e.run
+            f"""WITH runs AS MATERIALIZED (
+                SELECT id,created,workspace FROM card_edit_runs INDEXED BY card_edit_runs_summary
+            ) SELECT e.seq,{sql_bytes("e.payload")} AS bytes,r.created,r.workspace
+            FROM card_edit_events e JOIN runs r ON r.id=e.run
             WHERE e.kind NOT IN ({placeholders})
                 AND NOT (e.kind='context_stats' AND json_type(e.payload,'$.usage') IS 'object')
             ORDER BY e.seq""",
@@ -274,7 +280,11 @@ def cleanup(store, *, vacuum=False):
         ).fetchall()
         # One potentially very large draft comparison per workspace, independent
         # of how many diagnostic records that workspace accumulated.
-        workspaces = list({event["workspace"] for event in editor_events})
+        total = sum(e["bytes"] for e in editor_events)
+        limit = settings.log_max_mib * 1024**2
+        workspaces = list(
+            {event["workspace"] for event in editor_events if event["created"] < deadline or total > limit}
+        )
         saved = {
             row[0]
             for row in db.execute(
@@ -286,13 +296,20 @@ def cleanup(store, *, vacuum=False):
                 (dump(workspaces),),
             )
         }
-        total = sum(e["bytes"] for e in editor_events)
+        remove = []
         for event in editor_events:
-            if event["workspace"] in saved and (
-                event["created"] < deadline or total > settings.log_max_mib * 1024**2
-            ):
-                db.execute("DELETE FROM card_edit_events WHERE seq=?", (event["seq"],))
+            if event["workspace"] in saved and (event["created"] < deadline or total > limit):
+                remove.append(event["seq"])
                 total -= event["bytes"]
+        if remove:
+            db.execute(
+                "DELETE FROM card_edit_events WHERE seq IN (SELECT value FROM json_each(?))", (dump(remove),)
+            )
+            # Removed diagnostics may have separated two text groups. Recheck
+            # those boundaries next time, just as on a fresh application start.
+            compacted = 0
+    # Publish only after commit. This hint never decides what may be deleted.
+    store.compacted_editor_seq = compacted
     runs = runs_directory(store.root)
     for path in files:
         if path.resolve().is_relative_to(runs) and not path.is_symlink():

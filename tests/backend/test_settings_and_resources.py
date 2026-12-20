@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import sys
+import threading
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,45 @@ from tavern.application.api import create_app
 from tavern.core.models import PersonaEdit, SessionCreate, Settings
 from tavern.search.local_models import LocalModelManager, _download
 from tavern.storage.store import Conflict, Store
+
+
+async def test_resource_status_keeps_sqlite_off_the_event_loop(tmp_path, monkeypatch):
+    app = create_app(tmp_path)
+    store, service = app.state.store, app.state.service
+    owner = threading.get_ident()
+    connection = store.connection
+    reads = []
+
+    def observed():
+        reads.append(threading.get_ident())
+        return connection()
+
+    monkeypatch.setattr(store, "connection", observed)
+    dictionary = service.japanese_dictionary
+    observer = dictionary.events()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            health = (await client.get("/api/health")).json()
+            dictionary.emit(force=True)
+            assert not reads
+            models = (await client.get("/api/local-models")).json()
+            assert health["capabilities"]["local_models"] == models["available"]
+            assert (await client.get("/api/retrieval/indexes")).json()["cached_entries"] == 0
+            assert (await anext(observer)) == (await client.get("/api/dictionaries/japanese")).json()
+            count = len(reads)
+            dictionary.phase("checking")
+            dictionary.phase("verifying")
+            assert len(reads) == count
+            assert (await anext(observer))["state"] == "verifying"
+            assert len(reads) == count + 1 and owner not in reads
+    finally:
+        await observer.aclose()
+        await service.close()
+        await app.state.advisor.close()
+        await app.state.editor.close()
+        await store.chatgpt.close()
 
 
 def dictionary_fixture(monkeypatch):

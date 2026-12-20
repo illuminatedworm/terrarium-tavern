@@ -146,7 +146,7 @@ def register_routes(app, service):
 
     @app.post("/api/media/preview")
     async def preview(edit: SpeechPreview | ImagePreview, request: Request):
-        shared = store.settings_document().shared
+        shared = (await run_io(store.settings_document)).shared
         conn = storage.connection_snapshot(shared, edit.profile)
         provider = next(p for p in shared.providers if p.id == edit.profile.provider_id)
         if provider_channel(provider) != edit.channel:

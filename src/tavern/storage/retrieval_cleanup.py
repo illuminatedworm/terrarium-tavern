@@ -1,6 +1,22 @@
 """Remove deleted-session index references without evicting shared live indexes."""
 
 import json
+import sqlite3
+from collections.abc import Iterable
+from itertools import batched
+from typing import Literal
+
+
+def remove_keys(
+    db: sqlite3.Connection, table: Literal["retrieval_indexes", "retrieval_vectors"], keys: Iterable[str]
+) -> int:
+    """Bound the JSON parameter even when many large collections expire at once."""
+    return sum(
+        db.execute(
+            f"DELETE FROM {table} WHERE key IN (SELECT value FROM json_each(?))", (json.dumps(batch),)
+        ).rowcount
+        for batch in batched(keys, 2048)
+    )
 
 
 def prune_orphan_retrieval(db):
@@ -13,19 +29,23 @@ def prune_orphan_retrieval(db):
     ).fetchall()
     if not dead:
         return result
-    orphan_keys, live_keys = set(), set()
+    orphan_keys = set()
     for _, keys in dead:
         orphan_keys.update(json.loads(keys))
-    for row in db.execute(
-        "SELECT keys FROM retrieval_collections WHERE session IN (SELECT id FROM sessions)"
-    ):
-        live_keys.update(json.loads(row[0]))
+    # Retain only candidates from the deleted stories. A surviving fork can
+    # account for all of them without reading the rest of the library.
+    if orphan_keys:
+        for row in db.execute(
+            "SELECT keys FROM retrieval_collections WHERE session IN (SELECT id FROM sessions)"
+        ):
+            orphan_keys.difference_update(json.loads(row[0]))
+            if not orphan_keys:
+                break
     for table, label in (("retrieval_indexes", "indexes"), ("retrieval_vectors", "vectors")):
         if table in tables:
-            for key in orphan_keys - live_keys:
-                result[label] += db.execute(f"DELETE FROM {table} WHERE key=?", (key,)).rowcount
-    for sid, _ in dead:
-        result["collections"] += db.execute(
-            "DELETE FROM retrieval_collections WHERE session=?", (sid,)
-        ).rowcount
+            result[label] = remove_keys(db, table, orphan_keys)
+    result["collections"] = db.execute(
+        "DELETE FROM retrieval_collections WHERE session IN (SELECT value FROM json_each(?))",
+        (json.dumps([sid for sid, _ in dead]),),
+    ).rowcount
     return result

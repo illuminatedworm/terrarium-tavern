@@ -3,8 +3,6 @@
 import copy
 from typing import TYPE_CHECKING
 
-from starlette.concurrency import run_in_threadpool
-
 from tavern.application.context_operations import ContextOperations
 from tavern.core.async_io import run_io, settled_call
 from tavern.scripting.dependencies import Dependencies
@@ -81,13 +79,14 @@ class StoryService:
 
     def prepare_indexes(self, sid):
         async def prepare(record):
-            source, document, snapshot = await run_in_threadpool(self.store.session_index_source, sid)
+            # Join both reads on shutdown before the application releases its WAL handle.
+            source, document, snapshot = await run_io(self.store.session_index_source, sid)
             await self.story.retrieval.prepare(
                 document,
                 [],
                 "",
                 snapshot,
-                self.store.session_settings(source),
+                await run_io(self.store.session_settings, source),
                 source,
                 "prepare",
                 index_only=True,

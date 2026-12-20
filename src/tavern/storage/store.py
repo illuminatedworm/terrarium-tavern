@@ -97,6 +97,7 @@ class Store(MessageAdapters):
         self.root = root
         self.path = root / "tavern.sqlite3"
         self.story_cache = StoryCache(self)
+        self.compacted_editor_seq = 0
         self._watchers: dict[str, dict[asyncio.Event, asyncio.AbstractEventLoop]] = {}
         self._watch_lock = threading.Lock()
         initialize_database(self)

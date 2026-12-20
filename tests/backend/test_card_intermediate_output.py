@@ -122,5 +122,19 @@ async def test_chat_completions_stream_pagination_and_compaction_preserve_whole_
         assert len(texts) == 2
         assert texts[0]["seq"] == first_text and texts[0]["payload"]["text"] == middle
         assert texts[1]["payload"]["text"] == "最终说明"
+        # A second pass after expiring diagnostics must preserve the tool
+        # boundary. Subsequent idle passes still see newly appended runs.
+        cleanup(editor.store)
+        assert public_events(editor.service.edits, run["id"]) == compacted
+        with editor.store.connection() as db:
+            db.execute(
+                "INSERT INTO card_edit_runs(id,workspace,operation,request,status,created) "
+                "VALUES('next',?,'next','{}','completed',0)",
+                (ws["id"],),
+            )
+            for part in ("后续", "说明"):
+                editor.service.edits.event("next", "text", {"text": part}, db=db)
+        cleanup(editor.store)
+        assert [e["payload"]["text"] for e in public_events(editor.service.edits, "next")] == ["后续说明"]
     finally:
         await editor.service.close()

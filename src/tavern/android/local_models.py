@@ -180,12 +180,16 @@ class AndroidLocalModelManager(LocalModelManager):
             ]
         )
 
+    @property
+    def available(self) -> bool:
+        return bool(self.native_directory and (self.native_directory / EXECUTABLE).is_file())
+
     def require_available(self):
-        if not self.native_directory or not (self.native_directory / EXECUTABLE).is_file():
+        if not self.available:
             raise ValueError("Android 原生模型引擎缺失，请安装包含本地模型支持的 APK")
 
     def status(self, settings):
-        available = bool(self.native_directory and (self.native_directory / EXECUTABLE).is_file())
+        available = self.available
         models = {}
         for purpose in PURPOSES:
             config = getattr(settings.local_models, purpose)

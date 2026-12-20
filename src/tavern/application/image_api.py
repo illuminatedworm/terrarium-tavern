@@ -74,8 +74,12 @@ def register_image_routes(app, store, dependencies):
         """NDJSON: first the locally prepared HTML and its remote image URLs, then one
         line per image as it finishes, so prose shows images progressively."""
         card = await source_card(sid, payload.message_id)
-        html = dependencies.markup(card, payload.html)
-        urls = dependencies.remote_images(html)
+
+        def prepare():
+            html = dependencies.markup(card, payload.html)
+            return html, dependencies.remote_images(html)
+
+        html, urls = await run_in_threadpool(prepare)
 
         def line(value):
             return json.dumps(value, ensure_ascii=False) + "\n"

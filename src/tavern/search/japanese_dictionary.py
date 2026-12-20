@@ -15,6 +15,7 @@ from filelock import FileLock, Timeout
 from starlette.requests import ClientDisconnect
 
 from tavern.android.platform import is_android
+from tavern.core.async_io import run_io
 
 if TYPE_CHECKING:
     from tavern.search.retrieval_config import Network
@@ -103,11 +104,11 @@ class JapaneseDictionary:
             return "日文词典尚未准备；请在设置 → 通用 → 本地资源准备或导入词典，再重试本次操作"
         return "日文词典正在准备；请在设置 → 通用 → 本地资源查看进度，完成后重试本次操作"
 
-    def status(self):
+    async def status(self) -> dict:
+        network = await run_io(self.network)
         if self.state == "ready" and not self.is_ready():
             self.signature = None
             self.state = "unchecked" if self.path.is_file() else "missing"
-        network = self.network()
         return {
             "platform": "android" if is_android() else "desktop",
             "state": "bundled" if is_android() else self.state,
@@ -126,17 +127,17 @@ class JapaneseDictionary:
         }
 
     def emit(self, *, force=False):
-        if self.stopping:
+        if self.stopping or not self.observers:
             return
         now = time.monotonic()
         if not force and now - self.last_notice < 0.2:
             return
         self.last_notice = now
-        value = self.status()
+        # Queue only a change signal. No settings read for unobserved or
+        # superseded progress, and no synchronous SQLite access in callbacks.
         for queue in self.observers:
-            if queue.full():
-                queue.get_nowait()
-            queue.put_nowait(value)
+            if not queue.full():
+                queue.put_nowait(True)
 
     def phase(self, state, total=0):
         self.state, self.completed_bytes, self.total_bytes = state, 0, total
@@ -146,12 +147,10 @@ class JapaneseDictionary:
         queue = asyncio.Queue(maxsize=1)
         self.observers.add(queue)
         try:
-            yield self.status()
-            while True:
-                value = await queue.get()
-                if value is None:
+            while not self.stopping:
+                yield await self.status()
+                if await queue.get() is None:
                     break
-                yield value
         finally:
             self.observers.remove(queue)
 
@@ -203,7 +202,7 @@ class JapaneseDictionary:
 
     async def _download(self, wheel, pending):
         self.phase("downloading", WHEEL_BYTES)
-        network = self.network()
+        network = await run_io(self.network)
         proxy = network.proxy if network.hf_proxy and network.proxy else None
         async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
             async with client.stream("GET", URL) as response:

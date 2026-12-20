@@ -19,7 +19,7 @@ async def dictionary_event_stream(dictionary, *, named=False):
 def register_dictionary_routes(app, dictionary):
     @app.get("/api/dictionaries/japanese")
     async def status():
-        return dictionary.status()
+        return await dictionary.status()
 
     @app.get("/api/dictionaries/japanese/events")
     async def events():
@@ -32,12 +32,12 @@ def register_dictionary_routes(app, dictionary):
     @app.post("/api/dictionaries/japanese/download")
     async def download():
         dictionary.start(retry=True)
-        return dictionary.status()
+        return await dictionary.status()
 
     @app.post("/api/dictionaries/japanese/cancel")
     async def cancel():
         await dictionary.cancel()
-        return dictionary.status()
+        return await dictionary.status()
 
     @app.post("/api/dictionaries/japanese/import")
     async def import_dictionary(request: Request, kind: Literal["wheel", "dic"] = "wheel"):
@@ -57,4 +57,4 @@ def register_dictionary_routes(app, dictionary):
                 raise
         if not dictionary.is_ready():
             raise ValueError(dictionary.error or "词典导入已取消")
-        return dictionary.status()
+        return await dictionary.status()

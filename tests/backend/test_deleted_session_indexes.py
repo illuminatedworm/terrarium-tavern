@@ -65,10 +65,12 @@ def test_repair_deleted_session_bindings_without_removing_current_story(tmp_path
     store = Store(tmp_path)
     with store.connection() as db:
         db.execute("CREATE TABLE retrieval_collections(session TEXT PRIMARY KEY, keys TEXT NOT NULL)")
-        db.execute("INSERT INTO retrieval_collections VALUES (?,?)", ("already-deleted", '["old-index"]'))
+        keys = [f"old-{i}" for i in range(2050)]
+        db.execute("INSERT INTO retrieval_collections VALUES (?,?)", ("already-deleted", json.dumps(keys)))
         db.execute("CREATE TABLE retrieval_indexes(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
-        db.execute("INSERT INTO retrieval_indexes VALUES (?,?)", ("old-index", "{}"))
-        assert prune_orphan_retrieval(db) == {"collections": 1, "indexes": 1, "vectors": 0}
+        db.executemany("INSERT INTO retrieval_indexes VALUES (?,?)", ((key, "{}") for key in keys))
+        assert prune_orphan_retrieval(db) == {"collections": 1, "indexes": len(keys), "vectors": 0}
+        assert not db.execute("SELECT 1 FROM retrieval_indexes").fetchone()
         assert db.execute("SELECT count(*) FROM retrieval_collections").fetchone()[0] == 0
 
 

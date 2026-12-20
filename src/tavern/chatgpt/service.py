@@ -21,6 +21,7 @@ from tavern.chatgpt import API_ROOT, ISSUER, PLAN_SCOPE, SCOPES, USAGE_URL
 from tavern.chatgpt.errors import TERMINAL_REFRESH, ChatGPTError, response_error
 from tavern.chatgpt.oauth import LoopbackCallback, metadata, validate_identity
 from tavern.chatgpt.vault import CredentialVault
+from tavern.core.async_io import run_io
 from tavern.core.errors import NotFound
 
 
@@ -93,12 +94,14 @@ class ChatGPTAccounts:
         # Operation snapshots share one lifecycle manager, not copies of its locks/tasks.
         return self
 
-    def client(self, use_proxy=True):
-        config = self.network()
+    @asynccontextmanager
+    async def client(self, use_proxy=True):
+        config = await run_io(self.network)
         proxy = (config.proxy or None) if config.api_proxy and use_proxy else None
-        return httpx.AsyncClient(
+        async with httpx.AsyncClient(
             proxy=proxy, trust_env=False, follow_redirects=False, timeout=30, transport=self.http_transport
-        )
+        ) as client:
+            yield client
 
     def _read(self, account_id):
         with self.vault.locked():

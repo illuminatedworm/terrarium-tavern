@@ -122,9 +122,6 @@ def create_app(data_dir=None):
 
     @asynccontextmanager
     async def lifespan(app):
-        store.recover()
-        await service.media.start()
-
         async def maintain():
             from tavern.storage.maintenance import cleanup
 
@@ -133,13 +130,15 @@ def create_app(data_dir=None):
                     not t.done() for t in service.local_models.tasks.values()
                 ):
                     try:
-                        await run_in_threadpool(cleanup, store)
+                        await run_io(cleanup, store)
                         await service.retrieval.clear_caches()
                     except (OSError, Conflict):
                         pass  # In-use files are retried at the next idle pass.
                 await asyncio.sleep(3600)
 
         with store.keep_wal_open():
+            await run_io(store.recover)
+            await service.media.start()
             maintenance = asyncio.create_task(maintain())
             try:
                 await service.local_models.initialize()
@@ -261,7 +260,7 @@ def create_app(data_dir=None):
             "version": VERSION,
             "platform": "android" if android else "desktop",
             "capabilities": {
-                "local_models": service.local_models.status(store.settings())["available"],
+                "local_models": service.local_models.available,
                 "office_documents": True,
             },
         }
@@ -309,7 +308,7 @@ def create_app(data_dir=None):
 
     @app.get("/api/local-models")
     async def local_model_status():
-        return service.local_models.status(store.settings())
+        return service.local_models.status((await run_io(store.settings_document)).shared)
 
     @app.post(
         "/api/local-models/{purpose}/import",
@@ -327,14 +326,17 @@ def create_app(data_dir=None):
         if length is not None and not length.isdecimal():
             raise ValueError("模型文件长度无效")
         return await service.local_models.import_model(
-            purpose, request.stream(), store.settings(), size=int(length) if length is not None else None
+            purpose,
+            request.stream(),
+            await run_io(store.settings),
+            size=int(length) if length is not None else None,
         )
 
     @app.post("/api/local-models/{purpose}/{action}")
     async def local_model_action(
         purpose: Literal["embedding", "reranker"], action: Literal["download", "warmup"]
     ):
-        config = store.settings()
+        config = await run_io(store.settings)
         if action == "download":
             return service.local_models.download(purpose, config)
 
@@ -356,18 +358,21 @@ def create_app(data_dir=None):
 
     @app.get("/api/retrieval/indexes")
     async def retrieval_indexes():
-        with store.connection() as db:
-            return {
-                "cached_entries": db.execute("SELECT count(*) FROM retrieval_vectors").fetchone()[0],
-                "jobs": [job for job in service.local_models.jobs.values() if job["kind"] == "index"],
-            }
+        def cached_entries() -> int:
+            with store.connection() as db:
+                return db.execute("SELECT count(*) FROM retrieval_vectors").fetchone()[0]
+
+        return {
+            "cached_entries": await run_io(cached_entries),
+            "jobs": [job for job in service.local_models.jobs.values() if job["kind"] == "index"],
+        }
 
     @app.post("/api/sessions/{sid}/retrieval/rebuild")
     async def rebuild_retrieval(sid: str):
         session, document, snapshot = await run_in_threadpool(store.session_index_source, sid)
 
         async def rebuild(record):
-            config = store.session_settings(session)
+            config = await run_io(store.session_settings, session)
             if (
                 "embedding" in config.retrieval.channels
                 and not service.local_models.status(config)["models"]["embedding"]["ready"]
@@ -414,8 +419,11 @@ def create_app(data_dir=None):
     ):
         from tavern.core.provider import make_provider
 
-        document = store.settings_document()
-        saved_config = store.settings(channel, document=document)
+        def probe_settings():
+            document = store.settings_document()
+            return document, store.settings(channel, document=document)
+
+        document, saved_config = await run_io(probe_settings)
         if role == "novel_research":
             novel_config = document.story.novel_research
             saved_config.novel_research = (
@@ -598,6 +606,27 @@ def create_app(data_dir=None):
     async def edit_opening(sid: str, edit: OpeningEdit):
         return await run_in_threadpool(JSONResponse, await service.edit_opening(sid, edit))
 
+    def render_history(card, messages, manifest, reader):
+        from tavern.core.story_segments import join_segments, split_segments
+
+        styles = {}
+        for message in messages:
+            if "<" not in message.get("display", ""):
+                continue
+            source = {
+                **card,
+                "document": (message["snapshot"].get("content") or {}).get("document", card["document"]),
+            }
+            parts = split_segments(message["display"], message["story_segments"]["display"])
+            message["display"], message["story_segments"]["display"] = join_segments(
+                [
+                    service.dependencies.markup(source, part, manifest=manifest, styles=styles)
+                    for part in parts
+                ]
+            )
+            if reader:
+                message["snapshot"] = reader_snapshot(message["snapshot"])
+
     @app.get("/api/sessions/{sid}")
     async def session(
         sid: str, reader: bool = False, after_message: str | None = None, base_revision: int | None = None
@@ -611,22 +640,7 @@ def create_app(data_dir=None):
         card = result["card_data"]
         if card["permission"] and any("<" in message.get("display", "") for message in result["messages"]):
             manifest = await service.dependencies.resolve(card)
-            for message in result["messages"]:
-                if "<" in message.get("display", ""):
-                    source = {
-                        **card,
-                        "document": (message["snapshot"].get("content") or {}).get(
-                            "document", card["document"]
-                        ),
-                    }
-                    from tavern.core.story_segments import join_segments, split_segments
-
-                    parts = split_segments(message["display"], message["story_segments"]["display"])
-                    message["display"], message["story_segments"]["display"] = join_segments(
-                        [service.dependencies.markup(source, part, manifest=manifest) for part in parts]
-                    )
-                    if reader:
-                        message["snapshot"] = reader_snapshot(message["snapshot"])
+            await run_io(render_history, card, result["messages"], manifest, reader)
         if not result["story_connection_missing"]:
             service.prepare_indexes(sid)
         # The store already provides JSON data. Avoid a second recursive conversion.

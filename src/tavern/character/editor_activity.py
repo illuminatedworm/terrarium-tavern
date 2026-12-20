@@ -18,22 +18,29 @@ PUBLIC_KINDS = (
 )
 
 
-def compact_text_events(db):
+def compact_text_events(db, *, after: int = 0) -> int:
     """Coalesce idle streamed chunks without changing their visible text/order.
 
     Cleanup holds the write transaction and rejects active editor runs first.
     Keep the first sequence ID so a retained message stays at the same position.
     """
-    # Find adjacent groups using only metadata. A second maintenance pass must
-    # not load every old answer, and no group may cross a web or tool event.
-    spans = db.execute("""
+    # AUTOINCREMENT gives every new piece a later sequence. Revisit the
+    # complete run (including any old prefix) when more pieces arrive.
+    latest = db.execute("SELECT coalesce(max(seq),0) FROM card_edit_events").fetchone()[0]
+    if latest <= after:
+        return after
+    scope = "WHERE run IN (SELECT run FROM card_edit_events WHERE seq>? AND kind='text')" if after else ""
+    spans = db.execute(
+        f"""
         WITH blocks AS (
             SELECT run,seq,kind,sum(kind!='text') OVER (PARTITION BY run ORDER BY seq) AS block
-            FROM card_edit_events
+            FROM card_edit_events {scope}
         )
         SELECT run,min(seq),max(seq) FROM blocks WHERE kind='text'
         GROUP BY run,block HAVING count(*)>1
-    """).fetchall()
+    """,
+        (after,) if after else (),
+    ).fetchall()
     for run, first, last in spans:
         rows = db.execute(
             "SELECT payload FROM card_edit_events WHERE run=? AND seq BETWEEN ? AND ? ORDER BY seq",
@@ -48,3 +55,4 @@ def compact_text_events(db):
             "DELETE FROM card_edit_events WHERE run=? AND seq>? AND seq<=? AND kind='text'",
             (run, first, last),
         )
+    return latest

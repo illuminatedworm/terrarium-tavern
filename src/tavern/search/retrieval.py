@@ -429,7 +429,7 @@ def lexical_recall(
 class RetrievalEngine:
     def __init__(self, store, models):
         self.store, self.models = store, models
-        self.dictionary = JapaneseDictionary(store.root, lambda: store.settings().network)
+        self.dictionary = JapaneseDictionary(store.root, lambda: store.settings_document().shared.network)
         self.cache = OrderedDict()
         self.dense_cache = OrderedDict()
         self._vector_lock = asyncio.Lock()
