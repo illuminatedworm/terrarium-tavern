@@ -35,39 +35,86 @@ async def test_advertised_tiers_compile_without_aliasing(api, model, levels):
 
         def route(request):
             body = json.loads(request.content)
+            keys = {"thinking", "output_config", "reasoning", "reasoning_effort", "budget_tokens"}
+            sent = {key: body[key] for key in keys & body.keys()}
             if effort == "default":
-                assert not any(
-                    key in body for key in ("thinking", "output_config", "reasoning", "reasoning_effort")
-                )
+                assert sent == {}
                 assert "thinkingConfig" not in body.get("generationConfig", {})
             elif api == "responses":
-                assert body["reasoning"] == {"effort": effort}
+                assert sent == {"reasoning": {"effort": effort}}
             elif api == "chat_completions":
-                assert body["reasoning_effort"] == effort
+                assert sent == {"reasoning_effort": effort}
             elif api == "anthropic":
                 if effort == "none":
-                    assert body["thinking"] == {"type": "disabled"}
+                    assert sent == {"thinking": {"type": "disabled"}}
                 else:
-                    assert body["output_config"] == {"effort": effort}
+                    assert sent == {"output_config": {"effort": effort}, "thinking": {"type": "adaptive"}}
             else:
+                assert sent == {}
                 thinking = genai_types.ThinkingConfig.model_validate(
                     body["generationConfig"]["thinkingConfig"]
                 ).model_dump(by_alias=True, exclude_none=True)
-                if "thinkingLevel" in thinking:
-                    assert thinking["thinkingLevel"] == effort.upper()
+                if not model.startswith("gemini-2.5"):
+                    assert thinking == {"thinkingLevel": effort.upper(), "includeThoughts": True}
                 else:
                     expected = {
                         "none": 0,
-                        "minimal": 128,
                         "low": 1024,
                         "medium": 4096,
                         "high": 8192,
                         "xhigh": 16384,
                     }
-                    assert thinking["thinkingBudget"] == expected[effort]
+                    assert thinking == {"thinkingBudget": expected[effort], "includeThoughts": True}
             return httpx.Response(200, json=reply(api))
 
         async with provider(cfg, route) as transport:
+            await transport.chat_complete([{"role": "user", "content": "hello"}])
+
+
+async def test_chat_completions_can_use_nested_reasoning_instead_of_flat_effort():
+    cfg = config("chat_completions", reasoning_effort="medium", reasoning_format="reasoning")
+
+    def route(request):
+        body = json.loads(request.content)
+        assert body["reasoning"] == {"effort": "medium"}
+        assert "reasoning_effort" not in body
+        assert "thinking" not in body and "output_config" not in body
+        return httpx.Response(200, json=reply("chat_completions"))
+
+    async with provider(cfg, route) as transport:
+        await transport.chat_complete([{"role": "user", "content": "hello"}])
+
+
+async def test_opus_45_sends_effort_without_adaptive_thinking():
+    cfg = config("anthropic", reasoning_effort="high", reply_tokens=8192)
+    cfg.model = "claude-opus-4-5"
+
+    def route(request):
+        body = json.loads(request.content)
+        assert body["output_config"] == {"effort": "high"}
+        assert "thinking" not in body and "budget_tokens" not in body
+        return httpx.Response(200, json=reply("anthropic"))
+
+    async with provider(cfg, route) as transport:
+        await transport.chat_complete([{"role": "user", "content": "hello"}])
+
+
+@pytest.mark.parametrize(
+    "api,model,effort,error",
+    [
+        ("anthropic", "claude-sonnet-4-5", "high", "不支持文字思考档位"),
+        ("gemini", "gemini-3.8-flash", "none", "不支持关闭思考"),
+    ],
+)
+async def test_unsupported_effort_fails_before_sending(api, model, effort, error):
+    cfg = config(api, reasoning_effort=effort)
+    cfg.model = model
+
+    def route(request):
+        pytest.fail("Unsupported effort must not make a paid request")
+
+    async with provider(cfg, route) as transport:
+        with pytest.raises(ValueError, match=error):
             await transport.chat_complete([{"role": "user", "content": "hello"}])
 
 

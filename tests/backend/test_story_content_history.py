@@ -19,9 +19,8 @@ def tool_call(cid, name, arguments):
     return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
-@pytest.mark.parametrize("api", ["responses", "anthropic"])
 @pytest.mark.parametrize("ref", ["*", "character_book", "extensions"])
-def test_retired_read_in_mixed_batch_preserves_pairs_and_invalidates_native_suffix(api, ref):
+def test_retired_read_in_mixed_batch_preserves_pairs_and_invalidates_native_suffix(ref):
     messages = [
         {
             "role": "assistant",
@@ -30,7 +29,7 @@ def test_retired_read_in_mixed_batch_preserves_pairs_and_invalidates_native_suff
                 tool_call("old", "read_character", {"ref": ref}),
                 tool_call("state", "read_state", {}),
             ],
-            "_native_response": {"origin": {"api": api}, "items": [{"content": "NATIVE_PRIVATE_CARD"}]},
+            "_native_response": {"items": [{"content": "NATIVE_PRIVATE_CARD"}]},
             "reasoning_content": "PRIVATE_CARD_REASONING",
         },
         {"role": "tool", "tool_call_id": "old", "content": json.dumps({"text": "PRIVATE_CARD_SOURCE"})},

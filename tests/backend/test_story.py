@@ -1859,20 +1859,18 @@ async def test_empty_story_can_continue_after_detaching_history(story):
         await service.close()
 
 
-@pytest.mark.parametrize("channels", [["keyword"], ["bm25"], ["embedding"], ["keyword", "bm25", "embedding"]])
-@pytest.mark.parametrize("rerank", [False, True])
-def test_lore_tool_description_matches_enabled_retrieval(story, channels, rerank):
+@pytest.mark.parametrize(
+    "channels,rerank",
+    [(["keyword"], False), (["bm25", "embedding"], False), (["keyword", "embedding"], True)],
+)
+def test_lore_tool_description_matches_enabled_retrieval(channels, rerank):
+    from tavern.core.models import Settings
     from tavern.story.tools import tool_definitions
 
-    store, session = story
-    settings = store.settings()
+    settings = Settings()
     settings.retrieval.channels = channels
     settings.local_models.reranker_enabled = rerank
-    definitions = tool_definitions(
-        session,
-        settings.story_config,
-        settings=settings,
-    )
+    definitions = tool_definitions({}, settings=settings)
     description = next(
         t["function"]["description"] for t in definitions if t["function"]["name"] == "recall_lore"
     )

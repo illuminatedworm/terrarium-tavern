@@ -1343,8 +1343,7 @@ async def test_legacy_tool_trace_is_upgraded_without_inventing_native_data(tmp_p
         await service.close()
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7])
-def test_legacy_permission_frames_are_removed_when_rebuilding_context(monkeypatch, version):
+def test_rebuild_drops_old_permissions_and_countdowns_but_keeps_tool_exchanges(monkeypatch):
     from tavern.story import context_ledger
     from tavern.story.state import new_state
 
@@ -1352,31 +1351,9 @@ def test_legacy_permission_frames_are_removed_when_rebuilding_context(monkeypatc
     snapshot = {"state": {}, "story": new_state()}
     args = ({"name": "fixture"}, session, [], snapshot, "next", config(), [])
     with monkeypatch.context() as legacy:
-        legacy.setattr(context_ledger, "VERSION", version)
+        legacy.setattr(context_ledger, "VERSION", context_ledger.VERSION - 1)
         first = compile_window(*args, input_id="u1", allow_content_edit=True)
-    second = compile_window(*args, input_id="u1", continuation=first["context_additions"])
-    assert second["context_ledger"]["rebuild_reason"] == "context_version_changed"
-    assert second["context_ledger"]["epoch"] != first["context_ledger"]["epoch"]
-    assert not any(m["source"] == "turn_instruction" for m in second["trace"])
-    assert not any("允许修改设定" in m["content"] for m in second["messages"])
-    third = compile_window(
-        *args, input_id="u1", continuation=first["context_additions"] + second["context_additions"]
-    )
-    assert third["context_ledger"]["rebuild_reason"] is None
-    assert third["messages"] == second["messages"]
-
-
-@pytest.mark.parametrize("version", [5, 7])
-def test_rebuild_retires_legacy_countdowns_and_keeps_tool_exchanges(monkeypatch, version):
-    from tavern.story import context_ledger
-    from tavern.story.state import new_state
-
-    session = {"id": uuid4().hex, "persona": "user"}
-    snapshot = {"state": {}, "story": new_state()}
-    args = ({"name": "fixture"}, session, [], snapshot, "next", config(), [])
-    with monkeypatch.context() as legacy:
-        legacy.setattr(context_ledger, "VERSION", version)
-        first = compile_window(*args, input_id="u1")
+    assert any(m["source"] == "turn_instruction" for m in first["trace"])
     records = first["context_additions"]
     old_status = next(m for m in records if m.get("source") == "context_status")
     for remaining in (24, 23, 22):
@@ -1406,13 +1383,18 @@ def test_rebuild_retires_legacy_countdowns_and_keeps_tool_exchanges(monkeypatch,
     )
     rebuilt = compile_window(*args, input_id="u1", continuation=records)
     assert rebuilt["context_ledger"]["rebuild_reason"] == "context_version_changed"
+    assert rebuilt["context_ledger"]["epoch"] != first["context_ledger"]["epoch"]
+    assert not any("允许修改设定" in m["content"] for m in rebuilt["messages"])
     assert not any("还可调用模型" in m.get("content", "") for m in rebuilt["messages"])
-    assert not any(m["source"] in ("call_budget", "last_call_notice") for m in rebuilt["trace"])
+    assert not any(
+        m["source"] in ("turn_instruction", "call_budget", "last_call_notice") for m in rebuilt["trace"]
+    )
     assert "剩余次数" not in str(rebuilt["messages"])
     assert "最后一次模型请求" not in str(rebuilt["messages"])
     assert sum(m["source"] == "context_status" for m in rebuilt["trace"]) == 1
     assert [m["content"] for m in rebuilt["messages"] if m["role"] == "tool"] == ["原有完整工具结果"]
     again = compile_window(*args, input_id="u1", continuation=records + rebuilt["context_additions"])
+    assert again["context_ledger"]["rebuild_reason"] is None
     assert again["messages"] == rebuilt["messages"]
 
 

@@ -97,20 +97,27 @@ async def revise(owner, *operations):
 
 
 @pytest.mark.parametrize("owner", [CARD_FORMATS[0], CARD_FORMATS[2]], indirect=True)
-@pytest.mark.parametrize("field", CHARACTER_FIELDS)
-async def test_only_allowed_fields_can_be_read_and_written_in_both_card_formats(owner, field):
-    original = copy.deepcopy(owner.document)
-    data = card_data(owner.document)
-    response = await call(owner, "read_character", ref=field)
-    assert response["text"] == data.get(field)
-    assert response["exists"] == (field in data)
-    await revise(owner, {"op": "set_character", "field": field, "value": "Updated"})
-    expected = card_data(original)
-    expected[field] = "Updated"
-    assert owner.document == original
-    result = await revise(owner, {"op": "set_character", "field": field, "value": "Again"})
-    assert result["characters"] == [{"ref": field, "text": "Again"}]
-    assert card_data(owner.document)[field] == "Again"
+async def test_character_fields_roundtrip_in_one_batch_and_allow_followup_edits(owner):
+    expected = copy.deepcopy(owner.document)
+    data = card_data(expected)
+    operations = []
+    for field in CHARACTER_FIELDS:
+        response = await call(owner, "read_character", ref=field)
+        assert response["text"] == data.get(field)
+        assert response["exists"] == (field in data)
+        data[field] = f"Updated {field}"
+        operations.append({"op": "set_character", "field": field, "value": data[field]})
+
+    result = await revise(owner, *operations)
+    assert owner.document == expected
+    assert {row["ref"]: row["text"] for row in result["characters"]} == {
+        field: data[field] for field in CHARACTER_FIELDS
+    }
+    # The returned values count as current reads for the next edit.
+    result = await revise(owner, {"op": "set_character", "field": "description", "value": "Again"})
+    assert result["characters"] == [{"ref": "description", "text": "Again"}]
+    data["description"] = "Again"
+    assert owner.document == expected
 
 
 @pytest.mark.parametrize("field", ["*", "character_book", "description.child"])

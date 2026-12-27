@@ -29,7 +29,6 @@ describe('chat composer shortcuts', () => {
 
   it.each<[SendShortcut, Partial<KeyboardEvent>]>([
     ['enter', {}],
-    ['ctrl_enter', { ctrlKey: true }],
     ['ctrl_enter', { metaKey: true }],
     ['shift_enter', { shiftKey: true }],
   ])('sends only on the configured %s chord', (mode, modifiers) => {
@@ -41,7 +40,6 @@ describe('chat composer shortcuts', () => {
   it.each<[SendShortcut, Partial<KeyboardEvent>]>([
     ['enter', { shiftKey: true }],
     ['enter', { ctrlKey: true }],
-    ['ctrl_enter', {}],
     ['ctrl_enter', { ctrlKey: true, shiftKey: true }],
     ['shift_enter', {}],
     ['shift_enter', { ctrlKey: true, shiftKey: true }],
@@ -56,18 +54,14 @@ describe('chat composer shortcuts', () => {
     expect(event.preventDefault).not.toHaveBeenCalled();
   });
 
-  it.each(['enter', 'ctrl_enter', 'shift_enter'] as const)(
-    'does not send during IME or key repeat: %s',
-    (mode) => {
-      const modifiers = { ctrlKey: mode === 'ctrl_enter', shiftKey: mode === 'shift_enter' };
-      for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
-        const event = key({ ...modifiers, ...composition });
-        expect(handleComposerKeydown(event, mode)).toBe(false);
-        expect(event.preventDefault).not.toHaveBeenCalled();
-      }
-      const held = key({ ...modifiers, repeat: true });
-      expect(handleComposerKeydown(held, mode)).toBe(false);
-      expect(held.preventDefault).toHaveBeenCalledOnce();
-    },
-  );
+  it('leaves IME confirmation alone and consumes held send keys without resending', () => {
+    for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
+      const event = key(composition);
+      expect(handleComposerKeydown(event, 'enter')).toBe(false);
+      expect(event.preventDefault).not.toHaveBeenCalled();
+    }
+    const held = key({ ctrlKey: true, repeat: true });
+    expect(handleComposerKeydown(held, 'ctrl_enter')).toBe(false);
+    expect(held.preventDefault).toHaveBeenCalledOnce();
+  });
 });

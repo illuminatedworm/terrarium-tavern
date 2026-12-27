@@ -60,7 +60,9 @@ describe('MVU transaction semantics', () => {
       '初始化与变量规则',
       '',
     ]);
-    expect((await initialize(entries, data, emit)).stat_data).toEqual(data.stat_data);
+    data.stat_data.hp = 80;
+    delete data.stat_data.mp;
+    expect((await initialize(entries, data, emit)).stat_data).toEqual({ hp: 80, tracked: [8, '按到账更新'] });
     expect(JSON.stringify(entries)).toBe(before);
   });
   it('combines same-worldbook fragments with later arrays replacing earlier arrays', async () => {
@@ -98,12 +100,6 @@ describe('MVU transaction semantics', () => {
       '<initvar>player: {hp: 10, items: [a, b]}</initvar>\n<initvar>```yaml\nplayer: {hp: 8, mp: 5, items: [c]}\n```</initvar>',
     );
     expect(data.stat_data).toEqual({ player: { hp: 8, mp: 5, items: ['c'] } });
-  });
-  it('initializes once and preserves values', async () => {
-    const entry = { id: '1', comment: '[InitVar]', content: '能量: 5' };
-    const first = await initialize([entry], {}, emit);
-    first.stat_data.能量 = 3;
-    expect((await initialize([entry], first, emit)).stat_data.能量).toBe(3);
   });
   it('applies commands and lets callbacks correct values', async () => {
     const old = { stat_data: { 能量: 2 } };

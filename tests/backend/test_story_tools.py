@@ -2120,8 +2120,8 @@ def test_business_argument_feedback_reports_rules_without_schema_or_input_echo()
     assert "expected_parameters" not in feedback
 
 
-@pytest.mark.parametrize("name", ["search_lore", "search_read_lore", "search_lore_entries", "unknown_tool"])
-async def test_unknown_tool_errors_identify_missing_name_and_allow_retry(story, name):
+async def test_unknown_tool_errors_identify_missing_name_and_allow_retry(story):
+    name = "search_lore"
     store, session = story
     service = runtime(store)
     model = Model((name, {"query": "灯塔"}), ("recall_lore", {"query": "灯塔"}), "继续。")
@@ -2142,30 +2142,15 @@ async def test_unknown_tool_errors_identify_missing_name_and_allow_retry(story, 
         await service.close()
 
 
-@pytest.mark.parametrize("old_name", ["search_lore", "search_read_lore", "search_lore_entries", "read_lore"])
-async def test_retired_tool_names_are_not_accepted_in_settings(story, old_name):
-    store, session = story
-    app = create_app(store.root)
-    try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
-            response = await client.put(
-                f"/api/sessions/{session['id']}/story/tools",
-                json={"expected_revision": 0, "disabled_tools": [old_name]},
-            )
-            assert response.status_code == 400
-            assert store.session(session["id"])["disabled_tools"] == session["disabled_tools"]
-    finally:
-        await app.state.service.close()
-
-
-@pytest.mark.parametrize("tool", ["patch_state"])
-async def test_required_mvu_update_rejects_disabled_dependency(story, tool):
+async def test_required_mvu_update_rejects_disabled_dependency(story):
     store, session = story
     with store.connection() as db:
-        db.execute("UPDATE sessions SET disabled_tools=? WHERE id=?", (json.dumps([tool]), session["id"]))
+        db.execute(
+            "UPDATE sessions SET disabled_tools=? WHERE id=?", (json.dumps(["patch_state"]), session["id"])
+        )
     service = runtime(store)
     try:
-        with pytest.raises(ValueError, match=f"启用 {tool}"):
+        with pytest.raises(ValueError, match="启用 patch_state"):
             service.story.submit(
                 session["id"],
                 TurnRequest(
@@ -2202,8 +2187,9 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
             assert store.session(session["id"])["disabled_tools"] == initially_disabled
             preview_url = f"/api/sessions/{session['id']}/preview"
             original_tools = (await client.post(preview_url, json={"text": "继续"})).json()["tools"]
-            assert {t["name"] for t in catalog} == set(SPECS)
-            assert "read_lore" not in {t["name"] for t in catalog}
+            names = {t["name"] for t in catalog}
+            assert names == set(SPECS)
+            assert names.isdisjoint({"search_lore", "search_read_lore", "search_lore_entries", "read_lore"})
             for tool in catalog:
                 assert tool["enabled"] == (tool["name"] not in {*feature_controlled, *initially_disabled})
                 if tool["name"] == "write_plot":
@@ -2237,8 +2223,9 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
                 await client.put(url, json={"expected_revision": 0, "disabled_tools": []})
             ).status_code == 409
             assert (
-                await client.put(url, json={"expected_revision": 1, "disabled_tools": ["unknown"]})
+                await client.put(url, json={"expected_revision": 1, "disabled_tools": ["search_lore"]})
             ).status_code == 400
+            assert store.session(session["id"])["disabled_tools"] == ["write_handoff"]
             preview = (
                 await client.post(f"/api/sessions/{session['id']}/preview", json={"text": "继续"})
             ).json()

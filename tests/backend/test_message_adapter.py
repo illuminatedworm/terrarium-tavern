@@ -48,8 +48,7 @@ def handoff_messages():
     )
 
 
-@pytest.mark.parametrize("api", APIS)
-def test_removed_call_notifications_are_purged_from_settings_and_catalog(api):
+def test_removed_call_notifications_are_purged_from_settings_and_catalog():
     original = {
         "mappings": {
             api: {
@@ -58,11 +57,12 @@ def test_removed_call_notifications_are_purged_from_settings_and_catalog(api):
                 "call_budget": {"role": "system", "wrap": True},
                 "handoff": {"role": "user", "wrap": False},
             }
+            for api in APIS
         }
     }
     before = copy.deepcopy(original)
     cleaned = MessageAdapterConfig.model_validate(original).model_dump()
-    assert cleaned["mappings"][api] == {"handoff": {"role": "user", "wrap": False}}
+    assert cleaned["mappings"] == {api: {"handoff": {"role": "user", "wrap": False}} for api in APIS}
     assert original == before
     for lane in ("story", "card_author"):
         assert not {"call_budget", "last_call_notice"} & {item["id"] for item in catalog(lane)}
@@ -212,8 +212,7 @@ def test_note_list_defaults_are_wrapped_and_mapping_is_reversible(api):
     assert messages == original
 
 
-@pytest.mark.parametrize("api", APIS)
-def test_story_existing_owner_and_new_owner_inherit_protocol_defaults(tmp_path, api):
+def test_story_existing_owner_and_new_owner_inherit_protocol_defaults(tmp_path):
     store, existing = story(tmp_path)
     reopened = Store(store.root)
     new = reopened.new_session(SessionCreate(card_id=existing["card"]))
@@ -221,10 +220,10 @@ def test_story_existing_owner_and_new_owner_inherit_protocol_defaults(tmp_path, 
     configs.extend(
         reopened.message_adapter("story", owner["id"], "story")["config"] for owner in (existing, new)
     )
-    for adapter in configs:
-        for item in catalog("story"):
-            if item["configurable"]:
-                assert rule_for(item["id"], adapter, api, "story") == item["defaults"][api]
+    for item in catalog("story"):
+        if item["configurable"]:
+            for adapter in configs:
+                assert {api: rule_for(item["id"], adapter, api, "story") for api in APIS} == item["defaults"]
 
 
 @pytest.mark.parametrize("api", ["chat_completions", "responses", "anthropic", "gemini"])

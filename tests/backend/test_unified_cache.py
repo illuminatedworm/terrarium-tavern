@@ -6,7 +6,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from google.genai import types as genai_types
 from pydantic import ValidationError
 
 from tavern.conversation.cache_breakpoint import model_messages, prepare_context
@@ -694,123 +693,6 @@ async def test_claude_requested_rollover_tool_preserves_permission_boundary(mode
                 "tool_choice": {"type": "function", "function": {"name": "new_context"}},
             },
         )
-
-
-@pytest.mark.parametrize(
-    "model,effort,expected,adaptive",
-    [
-        ("claude-opus-4-6", "high", "high", True),
-        ("claude-opus-4-5", "high", "high", False),
-    ],
-)
-async def test_anthropic_reasoning_protocol(model, effort, expected, adaptive):
-    cfg = config("anthropic", reasoning_effort=effort, reply_tokens=8192)
-    cfg.model = model
-
-    def route(request):
-        body = json.loads(request.content)
-        assert body["output_config"] == {"effort": expected}
-        assert "budget_tokens" not in json.dumps(body)
-        if adaptive:
-            assert body["thinking"] == {"type": "adaptive"}
-        else:
-            assert "thinking" not in body
-        return httpx.Response(200, json=reply("anthropic"))
-
-    async with provider(cfg, route) as p:
-        await p.chat_complete([{"role": "user", "content": "hello"}])
-
-
-@pytest.mark.parametrize("model", ["claude-sonnet-4-5"])
-async def test_legacy_claude_without_effort_requires_default_before_sending(model):
-    cfg = config("anthropic", reasoning_effort="high")
-    cfg.model = model
-
-    def route(request):
-        pytest.fail("unsupported legacy effort must not make a paid request")
-
-    async with provider(cfg, route) as p:
-        with pytest.raises(ValueError, match="不支持文字思考档位"):
-            await p.chat_complete([{"role": "user", "content": "hello"}])
-
-
-@pytest.mark.parametrize("model,expected", [("claude-opus-4-6", {"type": "disabled"})])
-async def test_claude_none_explicitly_disables_thinking_where_supported(model, expected):
-    cfg = config("anthropic", reasoning_effort="none")
-    cfg.model = model
-
-    def route(request):
-        body = json.loads(request.content)
-        assert body["thinking"] == expected
-        assert "output_config" not in body
-        return httpx.Response(200, json=reply("anthropic"))
-
-    async with provider(cfg, route) as p:
-        await p.chat_complete([{"role": "user", "content": "hello"}])
-
-
-@pytest.mark.parametrize(
-    "api,style,effort",
-    [
-        ("chat_completions", "reasoning_effort", "high"),
-        ("chat_completions", "reasoning", "medium"),
-        ("responses", "reasoning_effort", "high"),
-        ("responses", "reasoning_effort", "default"),
-    ],
-)
-async def test_openai_protocols_keep_selected_text_effort(api, style, effort):
-    cfg = config(api, reasoning_effort=effort, reasoning_format=style)
-
-    def route(request):
-        body = json.loads(request.content)
-        assert "thinking" not in body and "output_config" not in body
-        if effort == "default":
-            assert "reasoning" not in body and "reasoning_effort" not in body
-        elif api == "responses" or style == "reasoning":
-            assert body["reasoning"] == {"effort": effort}
-            assert "reasoning_effort" not in body
-        else:
-            assert body["reasoning_effort"] == effort
-            assert "reasoning" not in body
-        return httpx.Response(200, json=reply(api))
-
-    async with provider(cfg, route) as p:
-        await p.chat_complete([{"role": "user", "content": "hello"}])
-
-
-@pytest.mark.parametrize(
-    "model,effort,thinking",
-    [
-        ("gemini-3.8-flash", "high", {"thinkingLevel": "HIGH"}),
-        ("gemini-2.5-flash", "none", {"thinkingBudget": 0}),
-    ],
-)
-async def test_gemini_native_uses_model_supported_thinking_control(model, effort, thinking):
-    cfg = config("gemini", reasoning_effort=effort)
-    cfg.model = model
-
-    def route(request):
-        body = json.loads(request.content)
-        # Google's SDK may use protobuf snake_case aliases inside nested fields.
-        actual = genai_types.ThinkingConfig.model_validate(body["generationConfig"]["thinkingConfig"])
-        assert actual.model_dump(by_alias=True, exclude_none=True) == {**thinking, "includeThoughts": True}
-        return httpx.Response(200, json=reply("gemini"))
-
-    async with provider(cfg, route) as p:
-        await p.chat_complete([{"role": "user", "content": "hello"}])
-
-
-@pytest.mark.parametrize("api,model", [("gemini", "gemini-3.8-flash")])
-async def test_gemini_rejects_unsupported_thinking_off_before_sending(api, model):
-    cfg = config(api, reasoning_effort="none")
-    cfg.model = model
-
-    def route(request):
-        pytest.fail("unsupported thinking mode must not make a paid request")
-
-    async with provider(cfg, route) as p:
-        with pytest.raises(ValueError, match="不支持关闭思考"):
-            await p.chat_complete([{"role": "user", "content": "hello"}])
 
 
 @pytest.mark.parametrize("marked_result", [None, 0, 1])

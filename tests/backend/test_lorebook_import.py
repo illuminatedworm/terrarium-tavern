@@ -8,9 +8,16 @@ from tavern.application.api import create_app
 from tavern.character.cards import append_lorebook, lore_entries, variable_rule_entries
 
 
-@pytest.mark.parametrize("destination", ["array", "object"])
-@pytest.mark.parametrize("source", ["array", "object"])
-@pytest.mark.parametrize("wrapped", [False, True])
+# Card wrapping is resolved before merging. Exercise each source/destination pair once.
+@pytest.mark.parametrize(
+    "destination,source,wrapped",
+    [
+        ("array", "array", False),
+        ("array", "object", True),
+        ("object", "array", True),
+        ("object", "object", False),
+    ],
+)
 async def test_lorebook_upload_adds_entries_without_overwriting_existing_data(
     tmp_path, destination, source, wrapped
 ):
