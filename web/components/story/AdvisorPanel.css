@@ -353,8 +353,46 @@
 }
 .advisor-compose-area {
   flex-shrink: 0;
-  padding: 12px 24px 18px;
+  padding: 8px 24px 18px;
   border-top: 1px solid var(--border-subtle);
+}
+.advisor-compose-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.advisor-compose-tools > button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+}
+.advisor-compose-tools > button svg {
+  width: 14px;
+  height: 14px;
+  transform: rotate(-90deg);
+}
+.advisor-compose-tools:has(:popover-open) > button svg {
+  transform: rotate(90deg);
+}
+.advisor-question-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(336px, calc(100vw - 16px));
+  padding: 10px;
+  border-radius: var(--radius-md);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 .advisor-composer {
   display: flex;
@@ -383,6 +421,7 @@
 }
 .advisor-composer textarea {
   flex: 1;
+  field-sizing: content;
   width: 0;
   min-width: 0;
   min-height: 50px;
@@ -432,13 +471,11 @@
   color: var(--text-muted);
 }
 .advisor-token-note {
-  display: block;
-  margin-top: 4px;
   color: var(--text-faint);
   font-size: var(--fs-2xs);
 }
 .advisor-empty {
-  padding: 44px 0 28px;
+  padding: 24px 0 12px;
 }
 .advisor-empty > svg {
   width: 38px;
@@ -456,22 +493,35 @@
   font-size: var(--fs-sm);
   margin: 0 0 22px;
 }
-.advisor-empty button {
+.advisor-questions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.advisor-questions button {
   display: flex;
   align-items: center;
   justify-content: space-between;
   text-align: left;
-  gap: 12px;
-  width: 100%;
-  background: transparent;
-  border: 0;
-  border-bottom: 1px solid var(--border-subtle);
-  padding: 13px 0;
+  gap: 4px;
+  background: rgb(255 255 255 / 0.025);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 11px 9px;
   color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  text-wrap: balance;
 }
-.advisor-empty button svg {
+.advisor-questions button svg {
   width: 14px;
   height: 14px;
+  color: var(--text-muted);
+}
+.advisor-questions button:hover:not(:disabled),
+.advisor-compose-tools > button:hover:not(:disabled),
+.advisor-compose-tools:has(:popover-open) > button {
+  border-color: rgb(var(--accent-rgb) / 0.55);
+  color: var(--text-primary);
 }
 .advisor-notice,
 .advisor-stale,
@@ -508,6 +558,19 @@
 }
 .advisor-error button {
   font-size: var(--fs-sm);
+}
+@container advisor (max-width: 315px) {
+  .advisor-empty .advisor-questions button {
+    padding-inline: 6px;
+  }
+  .advisor-empty .advisor-questions svg {
+    display: none;
+  }
+}
+@container advisor (max-width: 263px) {
+  .advisor-empty .advisor-questions {
+    grid-template-columns: 1fr;
+  }
 }
 @container advisor (min-width: 480px) {
   .advisor-heading {
@@ -559,7 +622,7 @@
     font-size: var(--fs-base);
   }
   .advisor-compose-area {
-    padding: 14px 30px 20px;
+    padding: 10px 30px 20px;
   }
   .advisor-composer textarea {
     font-size: var(--fs-ui);
@@ -586,7 +649,7 @@
     padding: 10px 12px 18px;
   }
   .advisor-compose-area {
-    padding: 12px 12px max(14px, env(safe-area-inset-bottom));
+    padding: 8px 12px max(14px, env(safe-area-inset-bottom));
   }
 }
 @media (prefers-reduced-motion: reduce) {

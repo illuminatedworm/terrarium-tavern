@@ -21,6 +21,7 @@ import ModelSelect from '../settings/ModelSelect.vue';
 import StoryProse from './AdvisorProse.vue';
 import AdvisorIcon from './AdvisorIcon.vue';
 import AdvisorPreview from './AdvisorPreview.vue';
+import AdvisorQuestions from './AdvisorQuestions.vue';
 import AdvisorToolRecord from './AdvisorToolRecord.vue';
 import WebSources from '../common/WebSources.vue';
 import { webActivityLabel, webSources } from '../../lib/webSearch';
@@ -235,13 +236,44 @@ watch(
   },
 );
 onMounted(initialize);
-function reviewPlay() {
-  const question = '请用内置指引复盘游玩体验。';
-  if (!draft.value.startsWith(question)) {
-    draft.value = draft.value ? question + '\n' + draft.value : question;
-  }
+const questionsId = useId();
+const questionsTrigger = ref<HTMLButtonElement>();
+const questionsPopover = ref<HTMLElement>();
+const questionsDisabled = computed(() => loading.value || running.value || pending.value);
+const webEnabled = computed(() => props.settings.shared.advisor.web.mode !== 'off');
+let insertedQuestion = '';
+watch(draft, (text) => {
+  // Once the player edits the inserted line it belongs to their draft.
+  if (insertedQuestion && text !== insertedQuestion && !text.startsWith(insertedQuestion + '\n'))
+    insertedQuestion = '';
+});
+async function fillQuestion(question: string) {
+  if (questionsDisabled.value) return;
+  questionsPopover.value?.hidePopover();
+  const notes = insertedQuestion ? draft.value.slice(insertedQuestion.length) : draft.value;
+  const separator = !insertedQuestion && notes ? '\n' : '';
+  insertedQuestion = question;
+  draft.value = question + separator + notes;
+  await nextTick();
   input.value?.focus();
+  if (input.value) input.value.scrollTop = 0;
 }
+function positionQuestions() {
+  const popup = questionsPopover.value;
+  const trigger = questionsTrigger.value;
+  if (!popup?.matches(':popover-open') || !trigger) return;
+  const box = trigger.getBoundingClientRect();
+  popup.style.maxHeight = `${Math.max(box.top, innerHeight - box.bottom) - 16}px`;
+  positionPopover(popup, trigger, 'above');
+}
+function toggleQuestions() {
+  if (!questionsPopover.value?.matches(':popover-open')) return;
+  positionQuestions();
+  questionsPopover.value.querySelector('button')?.focus({ preventScroll: true });
+}
+watch(questionsDisabled, (disabled) => {
+  if (disabled) questionsPopover.value?.hidePopover();
+});
 async function submit() {
   if (!draft.value.trim() || pending.value || unavailable.value || loading.value) return;
   const text = draft.value;
@@ -274,6 +306,7 @@ watch(clearDisabled, (disabled) => {
 });
 window.addEventListener('resize', positionClear);
 window.addEventListener('scroll', positionClear, true);
+window.addEventListener('resize', positionQuestions);
 async function clearConversation() {
   if (await clear()) {
     draft.value = '';
@@ -299,21 +332,11 @@ async function selectModel() {
 onBeforeUnmount(() => {
   window.removeEventListener('resize', positionClear);
   window.removeEventListener('scroll', positionClear, true);
+  window.removeEventListener('resize', positionQuestions);
 });
 const offers = computed(
   () => new Map((state.value?.exchanges || []).map((e) => [e.seq, advisorOffers(e.offer_trace)])),
 );
-// Starter questions double as a list of what the advisor can do.
-const starters = computed(() => [
-  '帮我梳理一下现在的局面。',
-  `下一步可以怎么走？请给我几个${toolLabels.offer_inputs}。`,
-  '查一下人物设定和世界书里关于……的内容。',
-  '现在的变量、记忆和剧情规划里记着哪些要点？',
-  '我们之前讨论过……，帮我找回当时的结论。',
-  ...(props.settings.shared.advisor.web.mode === 'off' ? [] : ['联网查查原著里这段剧情是怎么发展的。']),
-  '把“节奏放慢一点，多写对话”加入本轮偏好。',
-  '给这个对话起几个标题让我选。',
-]);
 </script>
 
 <template>
@@ -412,13 +435,6 @@ const starters = computed(() => [
       <small class="muted">{{ scopeLabel }}</small>
       <div class="advisor-context-actions">
         <button
-          title="在咨询草稿开头填入复盘问题，编辑后再发送"
-          :disabled="loading || running || pending"
-          @click="reviewPlay"
-        >
-          复盘游玩
-        </button>
-        <button
           :disabled="running || pending"
           :aria-expanded="showContextOptions"
           @click="
@@ -458,17 +474,8 @@ const starters = computed(() => [
       <div v-else-if="!state?.exchanges.length && !activeQuestion" class="advisor-empty">
         <AdvisorIcon name="compass" />
         <h3>故事之外，也可以聊聊。</h3>
-        <p>回顾线索、查阅资料，或一起想想下一步。</p>
-        <button
-          v-for="question in starters"
-          :key="question"
-          @click="
-            draft = question;
-            input?.focus();
-          "
-        >
-          {{ question }}<AdvisorIcon name="chevron" />
-        </button>
+        <p>选个问题填入草稿，或直接说说你的想法。</p>
+        <AdvisorQuestions :web-enabled="webEnabled" :disabled="questionsDisabled" @select="fillQuestion" />
       </div>
       <template v-for="exchange in state?.exchanges" :key="exchange.seq">
         <div class="advisor-user-message">{{ exchange.user_text }}</div>
@@ -591,6 +598,30 @@ const starters = computed(() => [
         />
         本次将 {{ imageOffer.count }} 张剧情原图发送给 {{ imageOffer.recipient }}
       </label>
+      <div class="advisor-compose-tools">
+        <span title="只有明确要求保存的本轮偏好会影响正文">讨论不会推进故事</span>
+        <button
+          ref="questionsTrigger"
+          type="button"
+          :popovertarget="questionsId"
+          aria-haspopup="dialog"
+          :disabled="questionsDisabled"
+        >
+          快捷提问<AdvisorIcon name="chevron" />
+        </button>
+        <div
+          :id="questionsId"
+          ref="questionsPopover"
+          popover="auto"
+          class="advisor-question-popover"
+          role="dialog"
+          aria-label="快捷提问"
+          @toggle="toggleQuestions"
+          @keydown.esc.stop
+        >
+          <AdvisorQuestions :web-enabled="webEnabled" :disabled="questionsDisabled" @select="fillQuestion" />
+        </div>
+      </div>
       <div class="advisor-composer">
         <textarea
           ref="input"
@@ -620,13 +651,12 @@ const starters = computed(() => [
         </button>
       </div>
       <div class="advisor-compose-hint">
-        <span>{{ sendShortcutHint(settings.shared.send_shortcut) }}</span
-        ><span title="只有明确要求保存的本轮偏好会影响正文">讨论不会推进故事</span>
+        <span>{{ sendShortcutHint(settings.shared.send_shortcut) }}</span>
+        <span class="advisor-token-note" :title="statsError || contextUsageDetails(lastStats)"
+          >{{ contextTokens(lastStats)?.toLocaleString() ?? '—' }} tokens · {{ contextUsageLabel(lastStats)
+          }}{{ running ? ' · 咨询中，显示此前快照' : '' }}</span
+        >
       </div>
-      <span class="advisor-token-note" :title="statsError || contextUsageDetails(lastStats)"
-        >{{ contextTokens(lastStats)?.toLocaleString() ?? '—' }} tokens · {{ contextUsageLabel(lastStats)
-        }}{{ running ? ' · 咨询中，显示此前快照' : '' }}</span
-      >
     </div>
     <AdvisorPreview
       v-if="showPreview"

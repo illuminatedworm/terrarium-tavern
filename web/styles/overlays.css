@@ -933,6 +933,7 @@ p.context-footnote {
 .editor-restore-confirm,
 .lore-import-menu,
 .advisor-clear-confirm,
+.advisor-question-popover,
 .field-tooltip,
 .app-notification {
   border: 1px solid var(--glass-edge-strong);
