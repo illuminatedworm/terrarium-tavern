@@ -32,5 +32,5 @@ def scoped_text(text, targets, skill):
         names = "、".join(f"{t['ref']}（{t['name']}）" for t in targets)
         parts.append("本条消息的编辑目标：" + names + "。其他已有引用仅供参考。")
     if skill:
-        parts.append("本条消息选用流程：" + SKILL_ENTRIES[skill][0])
+        parts.append("本次任务：" + SKILL_ENTRIES[skill][0])
     return "\n".join(parts)

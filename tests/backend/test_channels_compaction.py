@@ -1277,9 +1277,10 @@ async def test_novel_authorization_refreshes_before_compact_story_requests(tmp_p
             states = [
                 json.loads(item["content"].split("\n", 1)[1])
                 for item in body["input"]
-                if isinstance(item.get("content"), str) and item["content"].startswith("资料调查运行状态：")
+                if isinstance(item.get("content"), str)
+                and item["content"].startswith("可委派的调查来源与现有调查者：")
             ]
-            web_states.append(states[-1]["web_enabled"])
+            web_states.append("公开网页" in states[-1]["sources"])
             if len(web_states) == 1:
                 assert any(item.get("type") == "compaction" for item in body["input"])
                 await research.cancel_paused(research.data.configure(sid, 4, web_enabled=False))

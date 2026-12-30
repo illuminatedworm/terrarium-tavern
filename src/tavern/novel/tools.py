@@ -121,7 +121,7 @@ MAIN_SPECS = {
     "list_novel_research": (
         Arguments,
         "List investigators that are not destroyed: status, remaining requests and seconds, whether a report or "
-        "question is waiting to be delivered, and any failure reason. Also returns free slots and starts left this turn.",
+        "question is waiting to be delivered. Also returns free slots and starts left this turn.",
     ),
     "message_novel_research": (
         Message,

@@ -35,6 +35,10 @@ class ContextLedger:
             "document": document,
             "removed_lore": [r for r in snapshot.get("lore_injections", []) if r.get("manually_removed")],
         }
+        # The model gets the decision, while a changed local window policy
+        # still retires reminders and measurements tied to the old limits.
+        if settings.context_strategy != "openai_compact":
+            sources["window_policy"] = (settings.context_tokens, settings.story_config.pressure_ratio)
         if removed_lore_reads:
             sources["removed_lore_reads"] = removed_lore_reads
         signature = fingerprint(sources)

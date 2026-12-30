@@ -73,13 +73,13 @@ H、L 编号沿用分支映射。程序分配的资料短编号发生冲突时�
 |---|---|
 | `read_skill` | `resource` 默认 `SKILL.md`，还可选 `references/interaction.md`、`references/style.md`、`references/preference.md`。仅返回游玩体验分析目录内所选指引的完整原文，与制卡 agent 的同名工具分别限定可读文件 |
 | `search_history` / `read_history` | 按 `query`、`limit` 定位，按 `ref` 读取单条 H 或最多 8 条连续消息。直接读取只展开所选范围内的宏，保留角色和编号 |
-| `recall_lore` | 使用独立的 `query` 召回普通条目全文，沿用检索准入规则，独立于剧情的在场和冷却记录 |
+| `recall_lore` | 按[当前通道的查询建议](../guides/retrieval.md#查询从哪里来)自拟 `query`，召回普通条目全文，沿用检索准入规则，独立于剧情的在场和冷却记录 |
 | `read_lore_full` | 按 `refs` 中的 L 编号依次读取当前窗口自动注入或工具召回时冻结的正文，保留当时的变量值 |
 | `find_lore_for_edit` / `read_lore_entry` | 搜索标题、主次关键词和正文，包括停用的普通条目。按 `ref` 读取当前快照中的完整条目，无编辑权限 |
 | `read_character` | 按 `ref` 读取允许的人物设定字段。缺失值为 `null`，含执行脚本或变量指令的字段拒绝读取 |
 | `read_state` | 按 `scope` 和 `path`（JSON Pointer）读取已提交的可见状态 |
 | `search_notes` / `read_note` | 搜索有效笔记的键名和正文。按 `key` 读取单条笔记和来源，可读归档项 |
-| `read_story_context` | `field` 可选 `handoff`、`plot`、`turn_preference`、`persona` 或 `title`。交接与规划的 `available` 仅表示字段存在。偏好读数会标记是否已暂存 |
+| `read_story_context` | `field` 可选 `handoff`、`plot`、`turn_preference`、`persona` 或 `title`。交接与规划的 `available` 仅表示字段存在。读取规划时 `usage` 说明大纲是否用于后续剧情。偏好读数会标记是否已暂存 |
 | `search_consultation` / `read_consultation` | 搜索旧咨询，按 C 编号读取完整问题和答复 |
 | `novel_outline` / `search_novel` / `read_novel` | 仅单独获准后读取当前分支绑定的参考文件，沿用[有界读取协议](novel-research.md#独立调查者) |
 | `web_search` / `read_webpage` | 搜索使用 `query`、`limit` 和可选的 `objective`。网页使用 `url`、`offset`、`limit` 和可选的 `service` |

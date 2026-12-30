@@ -352,8 +352,11 @@ async def test_preview_matches_first_request_without_consuming_rule_injection(
             loaded = await client.post(url, json=payload)
             assert loaded.status_code == 200
             instructions = [m["content"] for m in loaded.json()["trace"] if m["source"] == "turn_instruction"]
+            permission = "允许" if allow_content_edit else "不得"
             assert instructions == (
-                [f"允许修改设定：{allow_content_edit}。"] if update_variables or allow_content_edit else []
+                [f"本轮{permission}修改设定（角色和世界书）。"]
+                if update_variables or allow_content_edit
+                else []
             )
             repeated = await client.post(url, json=payload)
             assert frames(repeated.json()["messages"]) == frames(loaded.json()["messages"])
@@ -369,7 +372,9 @@ async def test_preview_matches_first_request_without_consuming_rule_injection(
         ] == instructions
         for request in model.requests:
             assert [
-                m["content"] for m in request["messages"] if m.get("content", "").startswith("允许修改设定：")
+                m["content"]
+                for m in request["messages"]
+                if "修改设定（角色和世界书）" in m.get("content", "")
             ] == instructions
         tools = {tool["function"]["name"] for tool in model.requests[0]["extra_body"]["tools"]}
         assert "revise_content" in tools

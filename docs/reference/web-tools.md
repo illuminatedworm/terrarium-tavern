@@ -37,7 +37,7 @@ Exa 文本先解析为来源记录，再统一限量；无法识别的格式触�
 
 首次省略 `service` 时按启用服务的配置顺序尝试，必要时使用本地 HTML／文本提取。续读传上次返回的 `service` 与 `next_offset`，保持同一提取器。指定服务失败时返回错误；改用其他服务或网页已变化时，从 `offset=0` 重新读取。每次请求重新获取当前网页。
 
-响应包含 `url`、`title`、`text`、`offset`、`returned_chars`、`total_chars`、`has_more`、`next_offset`、`source_truncated`，以及实际服务、鉴权方式和尝试记录。标题上限 300 字符，省略时标记 `title_truncated`。
+网页读取结果包含 `url`、`title`、`text`、`offset`、`returned_chars`、`total_chars`、`has_more`、`next_offset`、`source_truncated`，以及续读所需的 `service`。标题上限 300 字符，省略时标记 `title_truncated`。
 
 `total_chars` 是本次可用提取文本的长度，`has_more` 表示这份文本还有后续片段。源完整性单独通过 `source_truncated` 表示：
 
@@ -53,6 +53,8 @@ HTTP 解码后的响应体上限为 8 MiB，Exa 上游提取上限为 1,000,000 
 
 ## 兼容与边界
 
-仅传 `url` 时读取默认第一页。已保存工具结果按原记录回放，新的参数说明随工具目录进入请求。
+仅传 `url` 时读取默认第一页。搜索无需按同一服务续读，模型收到的搜索结果不含服务名。联网服务的鉴权方式和各次尝试只供排查，参谋 agent 和制卡 agent 在联网活动中记录，资料调查者在调查详情中记录。服务不可用时，模型收到可采取的下一步，不能把查询失败当作零命中。
+
+已保存的原始记录不改写。资料调查者恢复与整理上下文时也会从联网结果中排除鉴权方式和尝试记录。
 
 官方自动模式的原生 `web_search` 由服务端执行和管理结果；本地 `read_webpage` 使用上述分页协议。工具目录、预览与执行共用参数模型，定义见 [web/tools.py](../../src/tavern/web/tools.py)和[返回限制](../../src/tavern/web/results.py)。

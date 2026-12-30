@@ -111,7 +111,7 @@ async def test_story_uses_subscription_and_commits_only_completed_rounds(tmp_pat
             assert [item["role"] for item in body["input"][:3]] == ["developer"] * 3
             assert body["input"][0]["content"] == store.settings().story_system_prompt
             assert body["input"][1]["content"].startswith("# 剧情工具协议")
-            assert body["input"][2]["content"].startswith("本次上下文窗口上限为")
+            assert body["input"][2]["content"].startswith("仅在收到窗口提醒后")
             assert body["tools"][0]["type"] == "namespace"
             assert body["tools"][0]["name"] == "tavern"
             assert all("tools" not in item for item in body["input"])

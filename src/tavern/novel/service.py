@@ -1,7 +1,6 @@
 """Own independently scheduled investigators and wakeups, never story commits."""
 
 import asyncio
-from datetime import datetime, timezone
 
 from tavern.core.async_io import run_commit, run_io, settled_call
 from tavern.core.channels import require_channel
@@ -14,6 +13,7 @@ from tavern.novel.storage import (
     MAX_LIVING,
     MAX_STARTS,
     NovelStore,
+    ResearchAccessError,
     exhausted,
     job_access_error,
     research_sources,
@@ -182,7 +182,6 @@ class NovelService:
                 "message_pending": bool(j["pending_messages"]),
                 "requests_remaining": max(0, j["config"]["max_requests"] - j["requests"]),
                 "seconds_remaining": max(0, round(j["config"]["timeout_seconds"] - self.elapsed(j), 1)),
-                **({"error": j["error"]} if j["status"] in {"failed", "paused"} and j["error"] else {}),
             }
             for j in self.data.jobs(sid, living_only=True)
         ]
@@ -358,7 +357,7 @@ class NovelService:
                 job,
                 mail={
                     "kind": "error",
-                    "content": f"调查未完成：{job['error']}。已保留部分过程。{advice}未完成的调查不能当作已经查证。",
+                    "content": f"调查未完成，不能当作已经查证。{advice}",
                     "operation": f"error-{job['requests']}",
                 },
             )
@@ -445,9 +444,15 @@ class NovelService:
         await self._wait(owners)
 
     async def execute(self, owner, name, args):
+        try:
+            return await self._execute(owner, name, args)
+        except ResearchAccessError as error:
+            raise ValueError("当前无法使用这项调查所需的来源，请依据已有资料或其他可用来源继续。") from error
+
+    async def _execute(self, owner, name, args):
         sid = owner.session["id"]
         if not await run_io(self.data.enabled, sid):
-            raise ValueError(DISABLED)
+            raise ResearchAccessError(DISABLED)
         if name == "start_novel_research":
             return await self.start(owner, args)
         if name == "list_novel_research":
@@ -523,28 +528,26 @@ class NovelService:
         packets = await run_io(self.data.inbox, sid) if enabled else []
         if not needs_status and not packets:
             return False
+        file_label = None
+        if file and (needs_status or any(packet["source"] == file for packet in packets)):
+            file_label = await run_io(self.data.current_file_label, sid, file)
         if needs_status:
-            status = {
-                "enabled": enabled,
-                "web_enabled": web,
-            }
+            scope = ([file_label] if file_label else []) + (["公开网页"] if web else [])
+            status = {"sources": scope}
             if enabled:
                 status["investigators"] = [
                     {k: row[k] for k in ("ref", "status", "origin")}
                     for row in await run_io(self.summaries, sid)
                 ]
-            if file:
-                source = await run_io(self.data.source, file)
-                status.update(
-                    file=source["name"],
-                    imported_at=datetime.fromtimestamp(source["created"], timezone.utc).isoformat(),
-                    notice="其他版本文件的旧报告只作历史参考，不能当作当前文件的证据。",
-                )
+            else:
+                status["notice"] = "当前不能委派或继续调查，请依据已有资料写作。"
+            if file_label:
+                status["notice"] = "仅同一 F 编号的文件报告可作为当前文件的证据。"
             owner.append(
                 {
                     "role": "system",
                     "message_type": "novel_status",
-                    "content": "资料调查运行状态：\n" + dump(owner.model_view.expose(status)),
+                    "content": "可委派的调查来源与现有调查者：\n" + dump(owner.model_view.expose(status)),
                     "_novel_status": True,
                 },
                 window,
@@ -557,15 +560,15 @@ class NovelService:
                 # report, question and error would cost up to 16k characters each time.
                 "initial_question": packet["task"],
                 "kind": packet["kind"],
-                "web_enabled": bool(packet["web_enabled"]),
                 "content": packet["content"],
                 "notice": "资料供写作参考。请以用户设定和本局已发生的剧情为准，并结合当前进度判断资料的适用范围。",
             }
-            if packet["source_created"] is not None:
-                body["source"] = {
-                    "name": packet["source_name"],
-                    "imported_at": datetime.fromtimestamp(packet["source_created"], timezone.utc).isoformat(),
-                }
+            if packet["source"]:
+                if packet["source"] == file:
+                    body["file"] = file_label
+                else:
+                    body["file"] = packet["source_name"]
+                    body["notice"] += "该文件当前不可用，报告只作历史参考。"
             if packet["auto_destroy"] and packet["kind"] == "report":
                 body["notice"] += "本报告送达后调查者自动销毁，报告和历史保留；如需继续调查请新建。"
             owner.append(

@@ -167,7 +167,7 @@ class AdvisorService:
             exchanges,
             state["context"],
             [],
-            web.definitions(definitions(novel=bool(novel_access))),
+            web.definitions(definitions(novel=bool(novel_access), channels=cfg.retrieval.channels)),
             current_sources=prepare_history(story, exchanges, precomputed=sources),
             stats_only=stats_only,
         )
@@ -489,7 +489,9 @@ class AdvisorRun:
             config.web.mode, cfg, "advisor", self.stream_event, failed=progress.get("web_fallback", False)
         )
         legacy = "legacy_recent_exchanges" in request
-        self.base_definitions = definitions(novel=bool(self.novel_access), legacy=legacy)
+        self.base_definitions = definitions(
+            novel=bool(self.novel_access), legacy=legacy, channels=cfg.retrieval.channels
+        )
         self.definitions = self.web_session.definitions(self.base_definitions)
         self.tools = AdvisorTools(self, legacy=legacy)
         self.web = WebTools(

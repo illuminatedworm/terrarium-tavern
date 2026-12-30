@@ -9,7 +9,7 @@ from tavern.character.editor_documents import DocumentDirectory
 from tavern.character.editor_draft_state import draft_changes, draft_versions
 from tavern.character.editor_guides import SKILL_ENTRIES, guide_text, scoped_text
 from tavern.character.editor_images import IMAGE_REFS, image_refs, image_stats
-from tavern.character.editor_personas import ACCESS_NAMES
+from tavern.character.editor_personas import PERSONA_SCOPE
 from tavern.character.editor_reads import reconcile
 from tavern.core.cache_policy import fingerprint
 from tavern.core.context_usage import context_usage, pressure_tokens
@@ -354,22 +354,22 @@ class EditorContext:
             self.update(
                 "persona_changes",
                 [{"persona_ref": ref, "name": change["data"]["name"]} for ref, change in changes.items()],
-                "待存用户角色以此为准（补充要求已撤销权限外的待存项，空列表表示无待存修改）：",
+                "待存用户角色以此为准，空列表表示无待存修改：",
             )
         skill = owner.request.get("skill")
         if skill:
-            title, resource = SKILL_ENTRIES[skill]
+            _, resource = SKILL_ENTRIES[skill]
             self.update(
                 "adapt",
                 skill,
-                f"本条消息选用{title}。内置指引 {resource} 全文：\n",
+                f"本次任务指引 {resource} 全文：\n",
                 content=guide_text(resource),
                 trusted=True,
             )
         elif owner.request.get("adapt"):
             self.update("adapt", True, "本轮用户要求适配工作流：先读取 SKILL.md，按其中的顺序读取后续资料。")
         elif self.frames.get("adapt"):
-            self.update("adapt", False, "此前点选的流程已结束。", content="")
+            self.update("adapt", False, "此前的专项要求不再适用。", content="")
         cfg = owner.cfg.card_author_config
         maximum = 12 if getattr(owner, "legacy", False) else cfg.max_steps
         current = max(1, getattr(owner, "calls", 0))
@@ -382,7 +382,8 @@ class EditorContext:
             self.update(
                 "budget",
                 [latest, current, maximum, cfg.handoff_tokens, access],
-                f"当前要求 {latest}。本次发送或继续的第 {current}/{maximum} 次请求，之后可用 {remaining} 次。交接笔记上限 {cfg.handoff_tokens} tokens。用户角色库权限为{ACCESS_NAMES[access]}。",
+                f"当前要求 {latest}。本次回复后还可请求 {remaining} 次。交接笔记上限 {cfg.handoff_tokens} tokens。"
+                + PERSONA_SCOPE[access],
                 content="",
             )
         measured = len(self.messages)
@@ -400,13 +401,21 @@ class EditorContext:
             or tokens is not None
             and tokens >= owner.cfg.context_tokens * owner.cfg.card_author_config.pressure_ratio
         ):
+            notice = (
+                "现在只能单独调用 new_context 换窗，换窗后继续任务。"
+                if self.must_rollover
+                else "窗口空间即将不足，请在合适的时机调用 new_context 换窗。"
+            )
+            if tokens is not None:
+                notice += f"上次输入 {tokens}/{owner.cfg.context_tokens} tokens，不含新增内容。"
             self.update(
                 "pressure",
                 {"tokens": tokens, "limit": owner.cfg.context_tokens, "forced": self.must_rollover},
-                "窗口依据上次实测输入触发；tokens=null 表示当前无可用实测，新增内容尚未计量。forced=true 时只能单独调用 new_context，完成后继续：",
+                notice,
+                content="",
             )
         elif self.frames.get("pressure"):
-            self.update("pressure", None, "此前窗口压力提醒已解除：")
+            self.update("pressure", None, "此前的换窗提醒已解除。", content="")
         if len(self.messages) != measured:
             # A pressure frame changes the request about to be sent; the stats
             # event reports that request rather than the one measured above.

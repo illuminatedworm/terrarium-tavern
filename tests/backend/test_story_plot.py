@@ -514,10 +514,10 @@ def test_plot_frames_follow_edits_disable_clear_and_do_not_expose_metadata():
     ctx.snapshot["story"]["plot"]["text"] = outline
     ctx.session["plot_enabled"] = False
     paused = ctx.compile()
-    assert "剧情规划已关闭" in outlines(paused["messages"])[-1]
+    assert "此前大纲已失效" in outlines(paused["messages"])[-1]
     assert outline not in str(paused["messages"])
     paused_protocol = next(m["content"] for m in paused["trace"] if m.get("source") == "tool_protocol")
-    assert not any(grade in paused_protocol for grade in grades)
+    assert "已关闭" not in paused_protocol and not any(grade in paused_protocol for grade in grades)
     ctx.records.extend(paused["context_additions"])
     ctx.session["plot_enabled"] = True
     opened = ctx.compile()

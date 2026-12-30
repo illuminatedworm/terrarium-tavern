@@ -235,7 +235,7 @@ async def test_reference_promotion_multi_card_and_invalid_target(tmp_path):
     try:
         result = await run(editor, wid, provider, target_refs=["C1"])
         assert result["status"] == "completed"
-        assert "只能修改本轮勾选" in dump(provider.call_log[-1])
+        assert "只能修改本轮指定的已有目标" in dump(provider.call_log[-1])
         current = editor.edits.conversation(wid)
         assert current["cards"][0]["kind"] == "draft"
         assert current["cards"][0]["document"]["description"] == "只修改 A"

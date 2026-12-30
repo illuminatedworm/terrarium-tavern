@@ -7,7 +7,7 @@ from pathlib import Path
 from tavern.novel.service import DELIVERY_NOTICE, START_NOTICE
 from tavern.novel.storage import MAX_LIVING, MAX_STARTS
 from tavern.story.protocol import RECOVERY, success
-from tavern.story.tools import SPECS
+from tavern.story.tools import LORE_QUERY_HINTS, SPECS
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES_DOC = ROOT / "docs/reference/story-tools-examples.md"
@@ -30,11 +30,11 @@ NOTICE = "正文完成后与本回合统一提交。"
 EXAMPLES = {
     "generate_speech": (
         {"text": "明天在灯塔见。", "speaker": "向导", "delivery": "轻声"},
-        {"saved_to_draft": True, "message": "已登记；正文接受并提交后开始生成，可在回复下查看进度"},
+        {"saved_to_draft": True, "message": "已登记，正文提交后开始生成。"},
     ),
     "generate_image": (
         {"prompt": "雨中的港口灯塔", "references": ["I1"], "size": "1536x1024"},
-        {"saved_to_draft": True, "message": "已登记；正文接受并提交后开始生成，可在回复下查看进度"},
+        {"saved_to_draft": True, "message": "已登记，正文提交后开始生成。"},
     ),
     "view_image": (
         {"ref": "I1"},
@@ -96,13 +96,12 @@ EXAMPLES = {
     "read_history": ({"ref": "H2"}, {"ref": "H2", "role": "user", "text": "我明天去港口。"}),
     "write_handoff": (
         {"current": [{"text": "明天去港口，相关笔记：计划/港口。"}]},
-        {"saved_to_draft": True, "window": 1, "chapters": [], "notice": NOTICE},
+        {"saved_to_draft": True, "chapters": [], "notice": NOTICE},
     ),
     "new_context": (
         {},
         {
             "saved_to_draft": True,
-            "window": 2,
             "chapters": [],
             "notice": NOTICE,
         },
@@ -256,8 +255,11 @@ def descriptions():
             "| `new_context` | `Limits: current {handoff_tokens} tokens, each chapter {chapter_tokens}, all chapters {chapters_total_tokens}.` | 同上，适用于换窗时提交的交接。 |",
             "| `write_note` | `Content limit: {note_tokens} tokens.` | 当前单条笔记上限。 |",
             "| `write_plot` | `Content limit: {plot_tokens} tokens.` | 当前剧情规划上限。 |",
-            "| `recall_lore` | `Uses {channel_names} recall.` | 提供检索设置时追加；通道依次去重，映射为 keyword、BM25、semantic；多项使用逗号及最后的 ` and ` 连接。 |",
-            "| `recall_lore` | `Reranking orders and filters candidates by relevance.` | 开启 reranker 时追加在上一句之后。 |",
+            "| `recall_lore` | `Uses {channel_names} recall.` | 按下表顺序列出查询方式，最后两项用 ` and ` 连接。 |",
+            *(
+                f"| `recall_lore` | `{hint}` | 选用 `{channel}`（{label}）时追加。 |"
+                for channel, (label, hint) in LORE_QUERY_HINTS.items()
+            ),
             "",
         ]
     )

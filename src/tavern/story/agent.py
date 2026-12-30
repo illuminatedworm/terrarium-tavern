@@ -265,7 +265,7 @@ class StoryAgent:
         if self.request.update_variables and not self.patch_state_done:
             missing.append("本轮要求的 patch_state 尚未成功")
         if self.session.get("plot_enabled", False) and not self.state["plot"]["text"].strip():
-            missing.append("剧情规划已开启，但尚未建立初始大纲")
+            missing.append("请调用 write_plot 建立初始大纲")
         if batch_failed:
             missing.append("本次结束响应包含失败的工具调用")
         if missing:
@@ -1078,7 +1078,7 @@ class StoryAgent:
                 if disabled_batch:
                     raise ToolError(
                         "PARALLEL_TOOL_CALLS_DISABLED",
-                        "已关闭单次多工具调用；本次不执行此批次中尚未执行的工具",
+                        "每次只能调用一个工具。本批中尚未执行的调用均被拒绝",
                     )
                 if legacy and name in LEGACY_TURN_TOOLS:
                     # Only migration of a previously saved response reaches

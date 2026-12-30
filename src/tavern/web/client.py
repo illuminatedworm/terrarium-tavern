@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from collections.abc import Awaitable
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -89,6 +90,30 @@ async def public_url(url):
     return url
 
 
+class WebUnavailable(ValueError):
+    """Keep diagnostic service failures separate from the model's recovery instructions."""
+
+    def __init__(self, detail: str, action: str):
+        super().__init__(detail)
+        self.action = action
+
+
+def web_evidence(result: dict) -> dict:
+    # Only page offsets depend on the extractor. Never filter nested source text.
+    excluded = {"auth_mode", "attempts"}
+    if "results" in result:
+        excluded.add("service")
+    return {k: v for k, v in result.items() if k not in excluded}
+
+
+async def model_web_result(request: Awaitable[dict]) -> dict:
+    """Advisor and Card Author record diagnostics separately via web_activity."""
+    try:
+        return web_evidence(await request)
+    except WebUnavailable as error:
+        raise ValueError(error.action) from error
+
+
 class WebTools:
     def __init__(self, config, network, transport=None, *, mode="auto", event=None):
         self.config, self.network, self.transport = config, network, transport
@@ -97,7 +122,7 @@ class WebTools:
 
     def require_enabled(self):
         if self.mode == "off":
-            raise ValueError("联网查询已关闭")
+            raise WebUnavailable("联网查询已关闭", "本次无法联网，请依据已有资料回答。")
 
     def client(self, *, configured=False):
         proxy = (self.network.proxy or None) if self.network.api_proxy and self.transport is None else None
@@ -280,7 +305,10 @@ class WebTools:
             candidates.append("local")
         if service is not None:
             if service not in candidates:
-                raise ValueError("指定的网页提取服务未启用，不能续读；请从 offset=0 重新选择来源")
+                raise WebUnavailable(
+                    "指定的网页提取服务未启用，不能续读；请从 offset=0 重新选择来源",
+                    "原网页提取服务不可用。请省略 service，从 offset=0 重新读取。",
+                )
             candidates = [service]
         attempts = []
         for name in candidates:
@@ -313,9 +341,8 @@ class WebTools:
                 )
                 if links:
                     await call_hook(self.event, "web_sources", {"sources": links})
-                # Activity correlation is transport metadata, not model business data.
-                model_attempts = [{k: v for k, v in row.items() if k != "action_id"} for row in attempts]
-                return {**result, "service": name, "auth_mode": auth_mode, "attempts": model_attempts}
+                diagnostics = [{k: v for k, v in row.items() if k != "action_id"} for row in attempts]
+                return {**result, "service": name, "auth_mode": auth_mode, "attempts": diagnostics}
             attempts.append({**info, "status": "error", "reason": reason})
             await call_hook(self.event, "web_activity", {**info, "status": "error", "reason": reason})
         prefix = (
@@ -323,8 +350,16 @@ class WebTools:
             if service
             else "所有联网服务均不可用："
         )
-        raise ValueError(
-            prefix + ("；".join(f"{a['service']}：{a['reason']}" for a in attempts) or "未启用搜索服务")
+        action = (
+            "原网页提取服务无法续读。换用其他服务须省略 service，从 offset=0 重新读取。"
+            if service
+            else "本次未能读取网页，可换用其他公开来源。"
+            if operation == "read"
+            else "本次无法取得搜索结果，不能据此断定没有相关资料。"
+        )
+        raise WebUnavailable(
+            prefix + ("；".join(f"{a['service']}：{a['reason']}" for a in attempts) or "未启用搜索服务"),
+            action,
         )
 
     async def search(self, query, limit, objective=None):

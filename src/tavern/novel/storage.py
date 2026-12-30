@@ -14,6 +14,11 @@ NEEDS_SOURCE = "请导入参考文件，或填写调查指引并开启联网查�
 DISABLED = "当前分支的资料调查者尚未授权或已关闭"
 EXPIRED_PROGRESS = dump({"detail_expired": True})
 
+
+class ResearchAccessError(ValueError):
+    """An investigator can lose its source between delegation and execution."""
+
+
 JOB_COLUMNS = """(
     id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     ref INTEGER NOT NULL, source TEXT REFERENCES novel_sources(id),
@@ -203,6 +208,20 @@ class NovelStore:
             raise NotFound("参考文件不存在")
         return dict(row)
 
+    def current_file_label(self, sid: str, source_id: str) -> str:
+        # Binding always imports a new copy. Forks and packages carry the
+        # complete import history, even when the file bytes aren't exported.
+        # A short ordinal distinguishes successive imports with the same name.
+        with self.store.connection() as db:
+            row = db.execute(
+                "SELECT s.name, (SELECT count(*) FROM novel_source_history WHERE session=b.session) AS ordinal "
+                "FROM novel_bindings b JOIN novel_sources s ON s.id=b.source WHERE b.session=? AND s.id=?",
+                (sid, source_id),
+            ).fetchone()
+        if row is None:
+            raise NotFound("参考文件不存在")
+        return f"F{row['ordinal']}（{row['name']}）"
+
     def binding(self, sid):
         with self.store.connection() as db:
             row = db.execute("SELECT * FROM novel_bindings WHERE session=?", (sid,)).fetchone()
@@ -237,7 +256,7 @@ class NovelStore:
         file, web = research_sources(self.store.root, binding)
         reason = job_access_error(binding["enabled"] and (file or web), file, web, job)
         if reason:
-            raise ValueError(reason)
+            raise ResearchAccessError(reason)
 
     @staticmethod
     def advisor_access(db, sid):
@@ -494,10 +513,10 @@ class NovelStore:
                 return previous[0], False
             binding = db.execute("SELECT * FROM novel_bindings WHERE session=?", (sid,)).fetchone()
             if binding is None or not binding["enabled"]:
-                raise ValueError(DISABLED)
+                raise ResearchAccessError(DISABLED)
             file, web = research_sources(self.store.root, binding)
             if not (file or web):
-                raise ValueError(NEEDS_SOURCE)
+                raise ResearchAccessError(NEEDS_SOURCE)
             if (
                 db.execute(
                     "SELECT count(*) FROM novel_jobs WHERE session=? AND status!='destroyed'", (sid,)
@@ -654,9 +673,9 @@ class NovelStore:
     def inbox(self, sid):
         with self.store.connection() as db:
             rows = db.execute(
-                "SELECT m.*,j.ref,j.task,j.round_position,j.web_enabled,"
+                "SELECT m.*,j.ref,j.task,j.round_position,j.source,"
                 "json_extract(j.config,'$.auto_destroy') AS auto_destroy,"
-                "s.name AS source_name,s.created AS source_created FROM novel_mail m "
+                "s.name AS source_name FROM novel_mail m "
                 "JOIN novel_jobs j ON j.id=m.job LEFT JOIN novel_sources s ON s.id=j.source "
                 "WHERE j.session=? AND m.sender='worker' "
                 "AND m.delivered IS NULL AND m.revoked=0 ORDER BY m.seq",

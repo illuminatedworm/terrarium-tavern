@@ -33,6 +33,7 @@ from tavern.core.tokens import count_text
 from tavern.scripting.custom_tools import TEXT_EDITS, TEXT_END, custom_tool
 from tavern.scripting.protocols import tool_spec
 from tavern.storage.store import dump
+from tavern.web.client import model_web_result
 from tavern.web.tools import SPECS as WEB_SPECS
 
 if TYPE_CHECKING:
@@ -767,7 +768,9 @@ class EditorTools(DocumentTools, PersonaTools):
                 )
             existing = {c["ref"] for c in self.owner.base["cards"]}
             if (set(writes) & existing) - set(targets):
-                raise ValueError("只能修改本轮勾选的已有目标。其他引用仅供参考，跨卡移动须同时勾选两张卡。")
+                raise ValueError(
+                    "只能修改本轮指定的已有目标。其他引用仅供参考，跨卡移动须同时获准修改两张卡。"
+                )
         if name in CARD_ONLY:
             reject_worldbook(self.card(parsed.card_ref), CARD_ONLY[name])
         result = await (self.overview_call(parsed) if name == "overview" else getattr(self, name)(parsed))
@@ -820,13 +823,15 @@ class EditorTools(DocumentTools, PersonaTools):
 
     async def web_search(self, args):
         # Sources in prior tool results may contain reversible opaque-token handles.
-        return await self.owner.web.search(
-            self.view.restore(args.query), args.limit, self.view.restore(args.objective)
+        return await model_web_result(
+            self.owner.web.search(
+                self.view.restore(args.query), args.limit, self.view.restore(args.objective)
+            )
         )
 
     async def read_webpage(self, args):
-        return await self.owner.web.read(
-            self.view.restore(args.url), args.offset, args.limit, service=args.service
+        return await model_web_result(
+            self.owner.web.read(self.view.restore(args.url), args.offset, args.limit, service=args.service)
         )
 
     async def read_text_file(self, args):

@@ -7,12 +7,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from tavern.core.async_io import run_io
 from tavern.core.models import PersonaEdit
 
-ACCESS_NAMES = {
-    "off": "关闭",
-    "read": "只读",
-    "create": "仅新增",
-    "update": "查阅及修改已有角色",
-    "write": "查阅、新增和修改",
+PERSONA_SCOPE = {
+    "off": "不得访问用户角色库，仍可读取已引用的快照。",
+    "read": "用户角色库只可查阅。",
+    "create": "用户角色库仅可新增，可查阅和修改本任务新建的角色。",
+    "update": "用户角色库仅可查阅和修改已有角色。",
+    "write": "用户角色库可查阅、新增和修改。",
 }
 
 

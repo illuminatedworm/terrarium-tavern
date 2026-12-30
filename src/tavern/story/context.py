@@ -127,7 +127,11 @@ def compile_window(
     visible = history if complete_source else history[window["start"] :]
     turn_instructions = {
         "turn_instruction": (
-            f"允许修改设定：{allow_content_edit}。" if require_state_patch or allow_content_edit else ""
+            "本轮允许修改设定（角色和世界书）。"
+            if allow_content_edit
+            else "本轮不得修改设定（角色和世界书）。"
+            if require_state_patch
+            else ""
         ),
         "regenerate_instruction": instruction,
         "regenerate_reference": regeneration_reference(
@@ -188,9 +192,7 @@ def compile_window(
     if not compact:
         add(
             "system",
-            f"本次上下文窗口上限为 {settings.context_tokens} tokens，水位依据上次接口实测输入，不需要你自己计算；新增内容尚未计量。"
-            f"占用达到 {settings.story_config.pressure_ratio * 100:g}% 时会追加窗口预算提醒，"
-            "显示上次实测输入与对应比例；实测达到上限时提醒会改为强制换窗。没有提醒就不必换窗。",
+            "仅在收到窗口提醒后安排换窗。收到强制换窗要求时，先换窗再继续本轮。",
             "context_policy",
         )
     if session.get("turn_preference"):
@@ -601,11 +603,7 @@ def compile_window(
     visible_status = (
         f"当前保留 {message_ref(window['start'] + 1)} 起的正文" if visible else "当前窗口没有已完成的历史正文"
     )
-    status = (
-        f"上下文窗口：当前第 {window['number']} 个。\n"
-        f"{history_status}；当前用户输入引用 {message_ref(len(history) + 1)}；{visible_status}。\n"
-        f"{memory_status}"
-    )
+    status = f"{history_status}；当前用户输入引用 {message_ref(len(history) + 1)}；{visible_status}。\n{memory_status}"
     if not complete_source:
         update("context_status", status)
     tokens = None if complete_source else context_tokens(wire(), settings, tools)
@@ -624,22 +622,15 @@ def compile_window(
             "context_tokens": settings.context_tokens,
             "reply_tokens": settings.reply_tokens,
         }
-        measured = (
-            f"本次提醒依据上次实测输入 {tokens} / {settings.context_tokens} tokens（{tokens / settings.context_tokens:.1%}）"
-            if tokens is not None
-            else "此前已要求换窗；当前请求没有可复用的实测输入"
-        )
         content = (
-            measured
-            + f"；新增内容尚未计量，本轮回复额度 {settings.reply_tokens} tokens。\n"
-            + (
-                "当前进入强制换窗状态。必须单独调用 new_context 换窗；可省略 handoff 沿用现有交接，"
-                "仅实际退出的历史须有章节覆盖，保留的最新完整交流不要求归档。"
-                "运行时否决其他一切工具调用和正文回复。换窗成功后继续当前用户请求。"
-                if rollover_required
-                else "窗口水位提醒，供安排交接与换窗时机；当前仍可正常调用工具和回复。"
-            )
+            "强制换窗：现在只能单独调用 new_context。可省略 handoff 沿用现有交接，"
+            "仅实际退出的历史须有章节覆盖。换窗后继续本轮。"
+            if rollover_required
+            else "窗口水位提醒：仍可使用工具和回复，请在合适的时机交接换窗。"
         )
+        if tokens is not None:
+            content += f"上次输入 {tokens}/{settings.context_tokens} tokens（{tokens / settings.context_tokens:.1%}），不含新增内容。"
+        content += f"本轮回复上限 {settings.reply_tokens} tokens。"
         update("context_budget", content, value=value)
     elif not complete_source:
         update("context_budget", "")

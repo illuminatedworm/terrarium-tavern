@@ -401,7 +401,7 @@ async def test_turn_requirements_replay_in_place_and_append_revocations():
     assert second["context_ledger"]["rebuild_reason"] is None
     assert second["messages"][: len(sent["messages"])] == sent["messages"]
     assert [m["content"] for m in second["runtime_trace"] if m["source"] == "turn_instruction"] == [
-        "允许修改设定：False。"
+        "本轮不得修改设定（角色和世界书）。"
     ]
     assert {
         m["source"]: m["content"]
@@ -584,7 +584,8 @@ async def test_window_inventory_tracks_note_changes_and_rollover(tmp_path):
         assert [len(items) for items in notices] == [1, 1, 2, 3, 1, 1, 1, 1]
         assert "有效 1 条，已归档 0 条" in notices[2][-1]
         assert "有效 0 条，已归档 1 条" in notices[3][-1]
-        assert "当前第 2 个" in notices[4][0]
+        assert "当前窗口没有已完成的历史正文" in notices[4][0]
+        assert current["snapshot"]["story"]["window"]["number"] == 2
         assert current["snapshot"]["story"]["notes"]["plan"]["status"] == "archived"
     finally:
         await service.close()
@@ -1089,7 +1090,7 @@ async def test_preview_and_committed_replay_use_same_frames_without_new_memory(t
         )
         assert preview["messages"] == actual["messages"]
         assert [m["content"] for m in actual["runtime_trace"] if m["source"] == "turn_instruction"] == [
-            "允许修改设定：True。"
+            "本轮允许修改设定（角色和世界书）。"
         ]
         assert [m["sdk_role"] for m in preview["trace"] if m["source"] == "turn_instruction"] == ["system"]
         assert len(handoff_frames(preview["messages"])) == 1

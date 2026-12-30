@@ -31,7 +31,7 @@
 | `roll_dice` | [骰式检定](story-tools-examples.md#roll_dice) | `checks: [{formula, label=""}]` | 一次 1–32 项，按顺序返回每项合计和逐颗明细。与 `calculate` 共用开关。[逐行输入与限额](story-tools.md#运算与掷骰) |
 | `calculate` | [JavaScript 运算与掷骰](story-tools-examples.md#calculate) | `code: string`，`summary: boolean=false`，`commentary: string=""` | 表达式直接取值，多条语句用 `return`。备注显示在玩家的工具记录中。默认记录 `roll()` 的逐颗明细，批量模拟可只保留返回值。[用法与限额](story-tools.md#运算与掷骰) |
 | `start_novel_research` | [异步委派资料调查者](story-tools-examples.md#start_novel_research) | `question: string`；`background: string=""`；`auto_destroy: boolean=false` | 调查者看不到主上下文，问题需能独立理解；每分支同时最多三个，每轮最多启动五次，销毁或重生成不退回次数。`auto_destroy=true` 在首份最终报告可靠送达后自动销毁，保留报告和历史；报告后仍需复用上下文追问时保持 `false`；提问、失败和暂停不触发。 |
-| `list_novel_research` | [查看未销毁的调查者](story-tools-examples.md#list_novel_research) | 无 | 返回 R 编号、状态、剩余额度、是否有待送达消息、失败原因，以及剩余名额和本轮剩余启动次数；不返回原文过程。 |
+| `list_novel_research` | [查看未销毁的调查者](story-tools-examples.md#list_novel_research) | 无 | 返回 R 编号、问题、起始 H 位置、状态、剩余额度、是否有待送达消息，以及剩余名额和本轮剩余启动次数。原文过程和失败详情留在调查记录。 |
 | `message_novel_research` | [发送追问或回答](story-tools-examples.md#message_novel_research) | `ref: string`；`message: string` | 在调查者下一请求前送达，复用原上下文与剩余额度，已暂停或失败的会重新运行；额度耗尽时拒绝。 |
 | `wait_novel_research` | [可选等待调查](story-tools-examples.md#wait_novel_research) | `ref: string`；`timeout_seconds: integer=30` | 允许 1–60 秒，只返回状态，超时不取消；报告和提问在本次工具结果之后单独送达。 |
 | `resume_novel_research` | [明确恢复调查](story-tools-examples.md#resume_novel_research) | `ref: string` | 只恢复暂停或失败调查，不刷新额度；额度耗尽时拒绝。 |

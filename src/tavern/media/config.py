@@ -396,7 +396,7 @@ SPECS = {
     ),
     "generate_image": (
         ImageArguments,
-        "Arrange one story illustration. Generation starts only after this story turn is committed. Quality and model are controlled by the user.",
+        "Arrange one story illustration. Generation starts only after this story turn is committed.",
     ),
     "view_image": (
         ViewImageArguments,

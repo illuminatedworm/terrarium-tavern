@@ -19,8 +19,9 @@ from tavern.novel.tools import read_book
 from tavern.story.content import character_field, editable_entry, entry_rows, entry_view, lore_references
 from tavern.story.lore import retained_injections
 from tavern.story.state import note_search_rows, note_view, read_story_state
-from tavern.story.tools import HISTORY_SPAN, Arguments, Read, Search
+from tavern.story.tools import HISTORY_SPAN, Arguments, Read, Search, lore_query_hint
 from tavern.story.tools import SPECS as STORY_SPECS
+from tavern.web.client import model_web_result
 from tavern.web.tools import SPECS as WEB_SPECS
 
 
@@ -64,7 +65,7 @@ class StoryInputOption(Arguments):
     text: str = Field(default="", description="What the user's character does or says in the story.")
     ooc: str = Field(
         default="",
-        description="Plain text for the story model. Omit <ooc> tags. The app adds them when sending.",
+        description="Plain text for the story model. Omit <ooc> tags.",
     )
 
     @model_validator(mode="before")
@@ -121,7 +122,7 @@ SPECS.update(
         ),
         "read_story_context": (
             ContextRead,
-            "Read the current story handoff, future plot, turn preference, user persona or conversation title. Read-only; missing values stay absent. For handoff and plot, available means the field exists; content may be empty.",
+            "Read the current story handoff, future plot, turn preference, user persona or conversation title. For handoff and plot, available means the field exists; content may be empty. For plot, usage says whether the outline guides the story.",
         ),
         "search_consultation": (
             Search,
@@ -135,16 +136,16 @@ SPECS.update(
         **WEB_SPECS,
         "offer_inputs": (
             StoryInputOptions,
-            "Show clickable story input options (游玩输入选项) below your reply. Use text for in-story "
+            "Offer story input options (游玩输入选项). Use text for in-story "
             "actions or dialogue. In ooc (out of character), the user speaks as co-author to give the "
             "story model instructions or reminders. They can change the story, including plot anchors. "
             "The instructions themselves are outside the story and unknown to the characters. "
             "Make one-turn limits explicit, e.g. 'Switch to first person for this turn only.' "
-            "A click only appends to the corresponding drafts for the user to edit and send.",
+            "These are drafts for the user to edit and send.",
         ),
         "offer_titles": (
             TitleOffer,
-            "Show title candidates under your reply only when the current user explicitly asks to rename or title this story. The title changes only if the user clicks one; never call it on your own initiative.",
+            "Offer title candidates only when the current user explicitly asks to rename or title this story. The user decides whether to apply one.",
         ),
         "update_turn_preference": (
             PreferenceUpdate,
@@ -154,7 +155,7 @@ SPECS.update(
 )
 
 
-def definitions(*, novel=False, legacy=False):
+def definitions(*, novel=False, legacy=False, channels=()):
     result = []
     for name, (model, description) in SPECS.items():
         if not novel and name in NOVEL_SPECS:
@@ -165,6 +166,8 @@ def definitions(*, novel=False, legacy=False):
             description = "Locate ordinary worldbook entries by literal title, keywords or text, including disabled entries. This advisor cannot edit them. Use read_lore_entry for complete content."
         elif name == "recall_lore":
             description = "Recall complete relevant worldbook entries using the story's retrieval/admission rules. Consultation does not change story injection/cooldown records. Use find_lore_for_edit for direct lookup, including disabled entries."
+            if channels:
+                description += " " + lore_query_hint(channels)
         result.append(
             {
                 "type": "function",
@@ -248,7 +251,7 @@ class AdvisorTools:
         with o.store.connection() as db:
             current = o.service.novel.advisor_access(db, o.sid)
         if not o.novel_access or current != o.novel_access:
-            raise ValueError("本次咨询的参考文件授权已关闭或文件已更换")
+            raise ValueError("本次咨询无法继续读取原参考文件，请依据已有资料回答")
 
     async def read_novel(self, name, args):
         o = self.owner
@@ -400,7 +403,7 @@ class AdvisorTools:
             return {
                 "available": data is not None,
                 "content": data.get("text", "") if data else "",
-                "enabled": story["plot_enabled"],
+                "usage": "用于后续剧情规划" if story["plot_enabled"] else "仅供查阅，不用于安排剧情",
             }
         if name == "read_state":
             state = state_for_model(story["snapshot"].get("state", {}))
@@ -430,15 +433,15 @@ class AdvisorTools:
             ]
             return {"matches": search(rows, args.query, args.limit)}
         if name == "web_search":
-            return await o.web.search(args.query, args.limit, args.objective)
+            return await model_web_result(o.web.search(args.query, args.limit, args.objective))
         if name == "read_webpage":
-            return await o.web.read(args.url, args.offset, args.limit, service=args.service)
+            return await model_web_result(o.web.read(args.url, args.offset, args.limit, service=args.service))
         if name in {"offer_inputs", "offer_titles"}:
             # Render the saved arguments. Only a user click changes the draft or title.
             notice = (
-                "游玩输入选项已显示在回复下方。用户点击后只会填入对应输入框。"
+                "已提供游玩输入选项，由用户决定是否发送。"
                 if name == "offer_inputs"
-                else "候选标题已显示在回复下方。用户点击后才会修改标题。"
+                else "已提供候选标题，由用户决定是否改名。"
             )
             return {
                 "shown": True,

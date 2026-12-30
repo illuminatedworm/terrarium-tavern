@@ -6,42 +6,21 @@ MAX_BATCH_CALLS = 32
 
 PROTOCOL_TEMPLATE = """# 剧情工具协议
 
-每轮都要提交故事正文。其他操作按需进行，并完成下文规定的本轮必做事项。
+## 每轮流程
 
-## 正文
-
-{story}
-- 一般一次写完。需要在段间查证或操作工具时，可分 1–3 次交付，{next_segment}。每段可以包含多个自然段，保持 Markdown 和 HTML 结构完整。各段按顺序以空行拼为一条回复，共用一个 H 引用。用 `read_history` 读取此引用可取得已接收的累计全文。
-- 只追加新内容，不改写或重复前文。已接收三段后仍可使用其他工具。更新变量或笔记时，结束前核对它们与完整正文是否一致。
-- {remarks}。正文和本轮必做事项都完成后，简短回复“完成”结束本轮。
-- 工具可以在正文之前用（查资料），也可以在正文之后用（记录、更新）。
-- 正文里不提工具过程，也不写 H、L 等引用编号。
-
-## 一轮的常见顺序
-
-1. **按需查证**：重要的既有事实、约定或设定有疑点，或记录之间有冲突时，有合适的工具就先核对。信息足够时直接写，暂时无法核实的内容保留不确定性，依据已确认的事实续写。
-2. **{delivery}**
+1. **按需查证**：重要事实、约定或设定存疑，或记录有冲突时，有合适的工具就先核对。信息足够就直接写，无法核实的保留不确定性。
+2. **交付正文**：每轮须交付 1–3 段，通常一次写完。可在开写前、段间或最后一段接收后使用工具。
+   - {delivery}等程序确认接收后再继续。交付以外的普通文本只作过程备注。
+   - 只追加新内容，不改写或重复前文。正文不加交付标记、说明、工具过程或引用编号。每段可含多个自然段，保持 Markdown 和 HTML 结构完整。
+   - 各段按顺序以空行合并，共用一个 H 编号。用 `read_history` 可读已接收的累计全文。
 3. **收尾**：
-   - 本轮授权更新变量时，`patch_state` 至少要成功一次；失败可以修正后重试。变量没有变化就提交空的 `operations`，无需先读取。
-   - 有值得长期记住的事，更新笔记。"""
+   - 本轮授权更新变量时，`patch_state` 至少要成功一次，失败可修正后重试。无变化就提交空的 `operations`，无需先读取。{plot_step}
+   - 值得长期记住的事写入笔记。更新变量或笔记后，核对其与完整正文是否一致。
+   - 正文和必做事项全部完成后，简短回复“完成”结束本轮。"""
 
-PROTOCOL_INTRO = PROTOCOL_TEMPLATE.format(
-    delivery="单独调用 `begin_story`，收到回执后写正文。",
-    story="- 每次写正文前，先单独调用 `begin_story`，参数为空对象。等开写成功，下一次回复只写这段正文原文，"
-    "不加交付标记、说明或工具调用。写完直接停止，等程序确认接收后再使用工具。",
-    next_segment="每次重新开写",
-    remarks="开写以外的普通文本只作过程备注",
-)
-
-DIRECT_INTRO = PROTOCOL_TEMPLATE.format(
-    delivery="单独调用 `write_story` 交付正文原文。",
-    story="- 只通过 `write_story` 交付新增正文。工具输入直接写正文原文，不加 JSON 包装、交付标记或说明。"
-    "每次只调用一次该工具，不与其他调用同批，等程序确认接收后再继续。",
-    next_segment="每次单独调用一次 `write_story`",
-    remarks="普通文本只作过程备注",
-)
-
-PROTOCOL_PLOT_STEP = "   - 剧情规划为空时，结束本轮前必须用 `write_plot` 建纲。"
+STAGED_DELIVERY = "每段先单独调用 `begin_story`，参数为空对象。开写成功后，下一次回复只写本段正文原文，不调用工具，写完即停。"
+DIRECT_DELIVERY = "每段单独调用一次 `write_story`，直接传入正文原文，不加 JSON 包装。"
+PROTOCOL_PLOT_STEP = "\n   - 剧情规划为空时，结束本轮前必须用 `write_plot` 建纲。"
 
 PROTOCOL_NOTE = (
     "- **笔记（note）**：按主题长期保存的资料，记录事实、人物的说法、推测，以及人物自己的打算（`kind=plan`）。"
@@ -51,7 +30,7 @@ PROTOCOL_NOTE = (
 
 PROTOCOL_HANDOFF = (
     "- **交接（handoff）**：换窗时留给下一个窗口的摘要，见 `<tavern_memory>`。"
-    "只写当前场景、重要经历、约束、未决事项、仍在生效的场外要求和必要的检索线索，不抄写完整笔记或剧情规划。"
+    "只写当前场景、重要经历、约束、未决事项、仍在生效的场外要求和必要的检索线索，不抄写完整笔记或作者构思。"
     "更新时以 `<tavern_memory>` 和你之后成功写入的版本中较新的一份为基础。"
 )
 
@@ -73,8 +52,6 @@ PROTOCOL_PLOT_ON = (
     "无需每轮重写，已结束的阶段和已兑现的锚点简记在“已完成”中。\n"
     "  - 大纲不作既成事实或角色知识，不写入笔记或交接，不在正文提前透露。"
 )
-
-PROTOCOL_PLOT_OFF = "- **剧情规划**：已关闭。不要维护作者大纲，也不要按历史中旧的规划安排剧情。"
 
 PROTOCOL_RETRIEVAL = (
     "- **检索线索**：有具体线索能帮助下一轮查找世界书时，可用本轮提供的 `set_retrieval_query` 保存。"
@@ -170,12 +147,14 @@ class StoryConfig(BaseModel):
 def tool_protocol(config: StoryConfig, *, compact=False, plot_enabled=False, direct_story=False):
     # Gemini has no native single-call switch. Keep the instruction and runtime
     # guard consistent for every provider, including relays ignoring API flags.
-    intro = DIRECT_INTRO if direct_story else PROTOCOL_INTRO
-    if plot_enabled:
-        intro += "\n" + PROTOCOL_PLOT_STEP
+    intro = PROTOCOL_TEMPLATE.format(
+        delivery=DIRECT_DELIVERY if direct_story else STAGED_DELIVERY,
+        plot_step=PROTOCOL_PLOT_STEP if plot_enabled else "",
+    )
     # Cloud compaction has no handoff or window switching to describe.
     memory = [PROTOCOL_NOTE, *([] if compact else [PROTOCOL_HANDOFF])]
-    memory.append(PROTOCOL_PLOT_ON if plot_enabled else PROTOCOL_PLOT_OFF)
+    if plot_enabled:
+        memory.append(PROTOCOL_PLOT_ON)
     if config.auto_retrieval:
         memory.append(PROTOCOL_RETRIEVAL)
     calls = [

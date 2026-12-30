@@ -44,7 +44,7 @@ class WebRead(BaseModel):
     )
     service: Literal["exa", "tavily", "local"] | None = Field(
         default=None,
-        description="Omit on the first read to use configured fallback order. For subsequent pages pass the returned service to keep offsets tied to the same extractor. A selected service must be enabled and will not fall back on failure. Each request fetches the current source again; restart at offset=0 if it changes.",
+        description="Omit on the first read. For subsequent pages pass the returned service to keep offsets tied to the same extractor. Each request fetches the source again. If it changes or the extractor fails, omit service and restart at offset=0.",
     )
 
 

@@ -536,9 +536,9 @@ async def test_tools_handoff_rollover_and_recovery(story):
             assert request["messages"][0]["content"] == store.settings().story_system_prompt
             assert request["messages"][1]["content"].startswith("# 剧情工具协议")
             assert request["messages"][2]["role"] == "system"
-            assert request["messages"][2]["content"].startswith("本次上下文窗口上限为")
+            assert request["messages"][2]["content"].startswith("仅在收到窗口提醒后")
             assert (
-                sum(m.get("content", "").startswith("本次上下文窗口上限为") for m in request["messages"]) == 1
+                sum(m.get("content", "").startswith("仅在收到窗口提醒后") for m in request["messages"]) == 1
             )
         with store.connection() as db:
             assert (
@@ -1874,9 +1874,14 @@ def test_lore_tool_description_matches_enabled_retrieval(channels, rerank):
     description = next(
         t["function"]["description"] for t in definitions if t["function"]["name"] == "recall_lore"
     )
-    for channel, marker in (("keyword", "keyword"), ("bm25", "BM25"), ("embedding", "semantic")):
+    for channel, marker in (
+        ("keyword", "exact names"),
+        ("bm25", "distinctive terms"),
+        ("embedding", "short sentence"),
+    ):
         assert (marker in description) == (channel in channels)
-    assert ("Reranking orders" in description) == rerank
+    settings.local_models.reranker_enabled = not rerank
+    assert tool_definitions({}, settings=settings) == definitions
     assert "Previous-turn retrieval clues" not in description
 
 
@@ -2058,7 +2063,8 @@ async def test_prompt_tags_and_tool_contracts_reach_model(story):
         wire = model.requests[-1]
         assert wire["messages"][0]["content"] == STORY_PROMPT
         assert "剧情工具协议" in wire["messages"][1]["content"]
-        assert wire["messages"][2]["content"].startswith("本次上下文窗口上限为")
+        assert wire["messages"][2]["content"].startswith("仅在收到窗口提醒后")
+        assert "剧情规划已关闭" not in wire["messages"][1]["content"]
         assert all(name not in STORY_PROMPT for name in SPECS)
         assert any(
             m.get("content", "").startswith("<user_character>\n用户：")
@@ -2190,7 +2196,7 @@ def test_explicit_window_and_memory_inventory(story, window_number, notes, expec
     )
     status = next(m["content"] for m in result["trace"] if m["source"] == "context_status")
     assert expected in status
-    assert f"当前第 {window_number} 个" in status
+    assert "当前第" not in status and "当前用户输入引用 H" in status
     assert "总计" not in status and "还可调用模型" not in status
     assert "无需搜索" not in status and "尚未换窗" not in status
     assert "不可自动注入的归档内容" not in str(result["messages"])
@@ -2262,10 +2268,11 @@ def test_pressure_notice_changes_only_with_actionable_state(story, monkeypatch):
     measured[0] = None
     cleared = compile_current()
     assert not cleared["rollover_required"]
-    # Capacity is now declared in the fixed window header. Updating it rebuilds
-    # that prefix and retires obsolete warnings, while retaining tool exchanges.
+    # Capacity changes retire obsolete warnings without exposing the policy
+    # in the fixed header or dropping completed tool exchanges.
     assert cleared["context_ledger"]["rebuild_reason"] == "context_sources_changed"
-    assert f"{settings.context_tokens} tokens" in cleared["messages"][2]["content"]
+    assert cleared["messages"][2]["content"] == probe["messages"][2]["content"]
+    assert str(settings.context_tokens) not in cleared["messages"][2]["content"]
     assert not any(m["source"] == "context_budget" for m in cleared["trace"])
     assert complete_text in next(
         m["content"] for m in cleared["messages"] if m.get("tool_call_id") == "long-read"

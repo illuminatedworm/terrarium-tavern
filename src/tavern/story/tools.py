@@ -293,6 +293,22 @@ def result_field(session, tool, field):
     return session.get("tool_result_options", {}).get(tool, {}).get(field, RESULT_FIELDS[tool][field])
 
 
+LORE_QUERY_HINTS = {
+    "keyword": ("keyword", "Use exact names, aliases or trigger phrases."),
+    "bm25": ("BM25", "Include distinctive terms likely to appear in the entry."),
+    "embedding": ("semantic", "Describe the situation or relationship in a short sentence."),
+}
+
+
+def lore_query_hint(channels: list[str]) -> str:
+    # Channel order does not affect how to phrase a query. Keep the tool
+    # prefix stable across ranking and priority changes.
+    selected = [info for channel, info in LORE_QUERY_HINTS.items() if channel in channels]
+    labels = [label for label, _ in selected]
+    names = labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
+    return f"Uses {names} recall. " + " ".join(hint for _, hint in selected)
+
+
 # Insertion order is the API order; keep it aligned with StoryTools.vue groups.
 SPECS = {
     "find_lore_for_edit": (
@@ -356,7 +372,7 @@ SPECS = {
         "Attribute claims to whoever made them, keep uncertainty visible, and "
         "treat retracted information as no longer valid.\n"
         "kind: fact needs H sources from this branch; hypothesis marks uncertainty; plan records a character's own "
-        "intentions inside the story. Author-level outlines belong in write_plot.\n"
+        "intentions inside the story, never the author's plans.\n"
         "Writing to an archived key reactivates it.",
     ),
     "archive_note": (
@@ -523,18 +539,7 @@ def tool_definitions(
         "write_plot": f" Content limit: {config.plot_tokens} tokens.",
     }
     if settings is not None:
-        mechanisms = {
-            "keyword": "keyword",
-            "bm25": "BM25",
-            "embedding": "semantic",
-        }
-        channels = list(dict.fromkeys(settings.retrieval.channels))
-        labels = [mechanisms[c] for c in channels]
-        channel_names = labels[0] if len(labels) == 1 else ", ".join(labels[:-1]) + " and " + labels[-1]
-        mechanism = " Uses " + channel_names + " recall."
-        if settings.local_models.reranker_enabled:
-            mechanism += " Reranking orders and filters candidates by relevance."
-        limits["recall_lore"] = mechanism
+        limits["recall_lore"] = " " + lore_query_hint(settings.retrieval.channels)
     if story_format != "plain":
         limits["begin_story"] = " " + ENCODED_STORY_DESCRIPTIONS[story_format]
     if kemini:
@@ -658,7 +663,7 @@ class AgentTools:
             raise ToolError("UNKNOWN_TOOL", f"工具不存在：{name}；请使用本轮提供的工具名称")
         allowed = {tool_spec(t)["name"] for t in owner.definitions}
         if name not in allowed:
-            raise ToolError("PERMISSION_DENIED", "当前模式或授权不允许此工具")
+            raise ToolError("PERMISSION_DENIED", "本轮不可使用此工具")
         if name == "patch_state":
             if not owner.request.update_variables:
                 raise ToolError("PERMISSION_DENIED", "本轮未要求更新 MVU 变量，不允许调用 patch_state")
@@ -804,7 +809,6 @@ class AgentTools:
                 state["handoff"] = {**handoff, "revision": state["handoff"]["revision"] + 1}
             return {
                 "saved_to_draft": True,
-                "window": state["window"]["number"],
                 # Current C numbering, so a later call in this window can revise or merge.
                 "chapters": chapter_index(handoff, history),
                 "notice": "正文完成后与本回合统一提交。",

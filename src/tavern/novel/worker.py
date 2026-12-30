@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 import re
 import time
 
@@ -19,7 +20,7 @@ from tavern.novel.tools import READ_SPECS, WORKER_SPECS, definitions, read_book
 from tavern.scripting.native_response import completion_message, message_digest
 from tavern.scripting.request_context import configure_operation, response_origin
 from tavern.storage.store import dump
-from tavern.web.client import WebTools
+from tavern.web.client import WebTools, WebUnavailable, web_evidence
 from tavern.web.tools import SPECS as WEB_SPECS
 
 SUMMARY_PREFIX = "此前调查过程的摘要：\n"
@@ -32,7 +33,10 @@ class NovelWorker:
     def __init__(self, service, job, cfg, request_context):
         self.service, self.data, self.job, self.cfg = service, service.data, job, cfg
         self.request_context = request_context
-        self.trace = [r["message"] for r in self.data.trace(job["id"])]
+        self.trace = []
+        self.pending_web: set[str] = set()
+        for record in self.data.trace(job["id"]):
+            self.append_record(record["message"])
         self.tick = time.monotonic()
         self.started = self.tick - job["elapsed"]
         instructions = [SYSTEM]
@@ -78,6 +82,23 @@ class NovelWorker:
         self.view.reserved.difference_update(self.view.reverse)
         self.header = self.view.messages(self.header)
 
+    def append_record(self, message: dict) -> None:
+        # Keep diagnostics in the archived result only. Both compaction and
+        # resumed requests use this projection, keyed by the paired call.
+        for call in message.get("tool_calls", ()):
+            if call["function"]["name"] in WEB_SPECS:
+                self.pending_web.add(call["id"])
+        if message["role"] == "tool" and message.get("tool_call_id") in self.pending_web:
+            self.pending_web.remove(message["tool_call_id"])
+            try:
+                result = json.loads(message["content"])
+            except json.JSONDecodeError as error:
+                raise ValueError("调查记录中的联网工具结果不是有效的 JSON") from error
+            if not isinstance(result, dict):
+                raise ValueError("调查记录中的联网工具结果格式无效")
+            message = {**message, "content": dump(web_evidence(result))}
+        self.trace.append(message)
+
     def web_event(self, kind, payload):
         if kind == "web_sources":
             self.web_sources = payload["sources"]
@@ -107,7 +128,7 @@ class NovelWorker:
         if not saved:
             raise asyncio.CancelledError
         if message is not None:
-            self.trace.append(message)
+            self.append_record(message)
         self.service.notify()
         if cancelled is not None:
             raise cancelled
@@ -276,6 +297,8 @@ class NovelWorker:
                     result = await read_book(self.book, name, args, self.view)
             except ValidationError as error:
                 result = {"error": error.errors(include_input=False, include_url=False)}
+            except WebUnavailable as error:
+                result = {"error": error.action, "attempts": [{"reason": str(error)}]}
             except ValueError as error:
                 result = {"error": str(error)}
             returned.add(call["id"])

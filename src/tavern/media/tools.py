@@ -59,36 +59,31 @@ class MediaDraft:
     def catalog(self):
         # Historical image names are located through read_history; don't inject an
         # ever-growing whole-story media library into every model request.
-        visible = {m["id"] for m in self.owner.history[self.owner.state["window"]["start"] :]}
-        pictures = (
-            [
+        result = {}
+        instructions = []
+        limits = {}
+        if self.config.speech.enabled or self.config.image.enabled:
+            instructions.append("按需安排媒体。正文提交后才开始生成，登记成功不代表生成成功。")
+            result["limits"] = limits
+        if self.config.speech.enabled:
+            instructions.append("配音直接使用 text，不与正文核对，无需正文编号。")
+            limits.update(
+                speech_segments=self.config.max_speech_segments,
+                speech_characters=self.config.max_speech_characters,
+                character_unit="Unicode 码点，包含空格与标点；不得截断已有文本以凑额度",
+            )
+        if self.config.image.enabled:
+            limits["images"] = self.config.max_images
+            result["image_sizes"] = list(image_sizes(self.config.image))
+        if self.config.view_images:
+            instructions.append("用 view_image 查看原图。")
+        if self.config.image.enabled or self.config.view_images:
+            visible = {m["id"] for m in self.owner.history[self.owner.state["window"]["start"] :]}
+            result["images"] = [
                 {"ref": "I" + str(a["ref"]), "name": a["name"], "description": a["description"]}
                 for a in image_catalog(self.owner.store, self.owner.session["id"], visible, selected=True)
             ]
-            if self.config.image.enabled or self.config.view_images
-            else []
-        )
-        result = {
-            "instructions": "自主按需安排媒体。生成只在本轮正文提交后开始；登记成功不代表生成成功。"
-            "TTS 直接使用 text，不与正文核对，不需要正文编号。view_image 才会把图片送入当前模型。",
-            "image_sizes": list(image_sizes(self.config.image)),
-            "limits": {
-                "images": self.config.max_images,
-                "speech_segments": self.config.max_speech_segments,
-                "speech_characters": self.config.max_speech_characters,
-                "character_unit": "Unicode 码点，包含空格与标点；不得截断已有文本以凑额度",
-            },
-            "images": pictures,
-        }
-        if not self.config.speech.enabled:
-            for key in ("speech_segments", "speech_characters", "character_unit"):
-                result["limits"].pop(key)
-        if not self.config.image.enabled:
-            result.pop("image_sizes")
-            result["limits"].pop("images")
-        elif self.config.image.adapter == "openai_images":
-            result["quality"] = self.config.image.quality
-        return result
+        return {"instructions": "".join(instructions), **result}
 
     def execute(self, name, args):
         if name == "view_image":
@@ -125,7 +120,9 @@ class MediaDraft:
             try:
                 validate_voice(self.config.speech, voice)
             except ValueError as exc:
-                raise ToolError("INVALID_ARGUMENTS", "此角色的配音设置需要用户调整") from exc
+                raise ToolError(
+                    "INVALID_ARGUMENTS", "此角色的声线暂不可用。", next_action="跳过该角色的配音，继续本轮。"
+                ) from exc
             request["voice"] = voice
             request["story_model"] = self.owner.session["media_story_model"]
             self.config.voices[args.speaker] = voice
@@ -145,7 +142,7 @@ class MediaDraft:
             ]
             request["references"] = [asset["id"] for asset in selected]
         self.plans.append({"kind": kind, "request": request})
-        return {"saved_to_draft": True, "message": "已登记；正文接受并提交后开始生成，可在回复下查看进度"}
+        return {"saved_to_draft": True, "message": "已登记，正文提交后开始生成。"}
 
     def image_frame(self):
         if not self.pending_images:
@@ -166,7 +163,7 @@ class MediaDraft:
             # view call. Forks must not recycle that reference for different bytes.
             **(
                 {"_media_catalog_refs": [item["ref"] for item in catalog["images"]]}
-                if catalog["images"]
+                if catalog.get("images")
                 else {}
             ),
         }

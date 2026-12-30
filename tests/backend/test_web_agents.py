@@ -111,6 +111,9 @@ async def test_shared_web_pages_reach_model_intact_and_off_is_enforced(tmp_path,
     )
     results = [json.loads(m["content"]) for m in provider.call_log[-1] if m.get("role") == "tool"]
     pages = [r for r in results if "returned_chars" in r]
+    assert all("auth_mode" not in r and "attempts" not in r for r in results)
+    assert "service" not in results[0]
+    assert all(page["service"] == "tavily" for page in pages)
     assert [p["offset"] for p in pages] == [0, 12000]
     assert [p["has_more"] for p in pages] == [True, False]
     assert "".join(p["text"] for p in pages) == source

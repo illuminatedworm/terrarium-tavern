@@ -176,7 +176,7 @@ Read a note in full by key, including archived notes. Metadata may include kind 
 
 ```text
 Create a note or fully replace one by key. Updates are cumulative: start from the note's current text, keep information that is still valid, and record how things happened and changed, not just the current state. Attribute claims to whoever made them, keep uncertainty visible, and treat retracted information as no longer valid.
-kind: fact needs H sources from this branch; hypothesis marks uncertainty; plan records a character's own intentions inside the story. Author-level outlines belong in write_plot.
+kind: fact needs H sources from this branch; hypothesis marks uncertainty; plan records a character's own intentions inside the story, never the author's plans.
 Writing to an archived key reactivates it.
 ```
 
@@ -247,7 +247,7 @@ Update the handoff in this window. Use the latest <tavern_memory> or your later 
 成功返回：
 
 ```json
-{"ok":true,"data":{"saved_to_draft":true,"window":1,"chapters":[],"notice":"正文完成后与本回合统一提交。"}}
+{"ok":true,"data":{"saved_to_draft":true,"chapters":[],"notice":"正文完成后与本回合统一提交。"}}
 ```
 
 ## `new_context`
@@ -269,7 +269,7 @@ Call alone to switch windows. A mixed batch is rejected in full. Earlier tool ca
 成功返回：
 
 ```json
-{"ok":true,"data":{"saved_to_draft":true,"window":2,"chapters":[],"notice":"正文完成后与本回合统一提交。"}}
+{"ok":true,"data":{"saved_to_draft":true,"chapters":[],"notice":"正文完成后与本回合统一提交。"}}
 ```
 
 ## `read_state`
@@ -406,7 +406,7 @@ Delegate a question about reference material to a new read-only investigator. Re
 ## `list_novel_research`
 
 ```text
-List investigators that are not destroyed: status, remaining requests and seconds, whether a report or question is waiting to be delivered, and any failure reason. Also returns free slots and starts left this turn.
+List investigators that are not destroyed: status, remaining requests and seconds, whether a report or question is waiting to be delivered. Also returns free slots and starts left this turn.
 ```
 
 请求：
@@ -508,13 +508,13 @@ Arrange a character voice clip. Generation starts only after this story turn is 
 成功返回：
 
 ```json
-{"ok":true,"data":{"saved_to_draft":true,"message":"已登记；正文接受并提交后开始生成，可在回复下查看进度"}}
+{"ok":true,"data":{"saved_to_draft":true,"message":"已登记，正文提交后开始生成。"}}
 ```
 
 ## `generate_image`
 
 ```text
-Arrange one story illustration. Generation starts only after this story turn is committed. Quality and model are controlled by the user.
+Arrange one story illustration. Generation starts only after this story turn is committed.
 ```
 
 请求：
@@ -526,7 +526,7 @@ Arrange one story illustration. Generation starts only after this story turn is 
 成功返回：
 
 ```json
-{"ok":true,"data":{"saved_to_draft":true,"message":"已登记；正文接受并提交后开始生成，可在回复下查看进度"}}
+{"ok":true,"data":{"saved_to_draft":true,"message":"已登记，正文提交后开始生成。"}}
 ```
 
 ## `view_image`
@@ -605,5 +605,7 @@ Button.on.press sits beside props and takes one {action,params} or a list of 1-3
 | `new_context` | `Limits: current {handoff_tokens} tokens, each chapter {chapter_tokens}, all chapters {chapters_total_tokens}.` | 同上，适用于换窗时提交的交接。 |
 | `write_note` | `Content limit: {note_tokens} tokens.` | 当前单条笔记上限。 |
 | `write_plot` | `Content limit: {plot_tokens} tokens.` | 当前剧情规划上限。 |
-| `recall_lore` | `Uses {channel_names} recall.` | 提供检索设置时追加；通道依次去重，映射为 keyword、BM25、semantic；多项使用逗号及最后的 ` and ` 连接。 |
-| `recall_lore` | `Reranking orders and filters candidates by relevance.` | 开启 reranker 时追加在上一句之后。 |
+| `recall_lore` | `Uses {channel_names} recall.` | 按下表顺序列出查询方式，最后两项用 ` and ` 连接。 |
+| `recall_lore` | `Use exact names, aliases or trigger phrases.` | 选用 `keyword`（keyword）时追加。 |
+| `recall_lore` | `Include distinctive terms likely to appear in the entry.` | 选用 `bm25`（BM25）时追加。 |
+| `recall_lore` | `Describe the situation or relationship in a short sentence.` | 选用 `embedding`（semantic）时追加。 |

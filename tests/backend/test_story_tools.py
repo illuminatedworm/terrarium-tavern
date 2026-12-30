@@ -177,6 +177,11 @@ async def test_global_media_follows_settings_without_changing_authorizations_or_
             if t["function"]["name"] == "generate_image"
         )
         assert tool["parameters"]["properties"]["references"]["maxItems"] == 10
+        catalog = next(
+            m["content"] for m in model.requests[0]["messages"] if "<tavern_media>" in m.get("content", "")
+        )
+        assert "image_sizes" in catalog and "配音" not in catalog and "view_image" not in catalog
+        assert "quality" not in catalog and "speech_segments" not in catalog
         error = next(m for m in model.requests[1]["messages"] if m["role"] == "tool")
         assert "参考图数量超过" in json.loads(error["content"])["error"]["message"]
         (job,) = storage.jobs(store, sid, [current["head"]])
@@ -1309,9 +1314,11 @@ async def test_novel_research_isolates_reads_and_delivers_cross_turn_once(story)
         status = next(
             message
             for message in first.requests[0]["messages"]
-            if message.get("content", "").startswith("资料调查运行状态：")
+            if message.get("content", "").startswith("可委派的调查来源与现有调查者：")
         )
         assert status["role"] == "system"
+        assert json.loads(status["content"].split("\n", 1)[1])["sources"] == ["F1（原著.txt）"]
+        assert "enabled" not in status["content"] and "imported_at" not in status["content"]
         assert current["messages"][-1]["raw"] == "先独立完成本轮正文。"
         release.set()
         await asyncio.gather(*list(research.tasks.values()))
@@ -1354,6 +1361,10 @@ async def test_novel_research_isolates_reads_and_delivers_cross_turn_once(story)
             if message.get("content", "").startswith("资料调查消息：")
         ]
         assert reports and all(message["role"] == "user" for message in reports)
+        for message in reports:
+            packet = json.loads(message["content"].split("\n", 1)[1])
+            assert packet["file"] == "F1（原著.txt）"
+            assert "web_enabled" not in packet and "imported_at" not in message["content"]
         assert "原著独有证据尾" not in sent and original not in sent
         assert source_id not in sent and job["id"] not in sent
         assert research.data.inbox(session["id"]) == []
