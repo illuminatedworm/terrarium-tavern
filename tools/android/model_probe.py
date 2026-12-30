@@ -21,7 +21,7 @@ from pathlib import Path
 
 from dev import Device
 from model_reference import CACHE, inputs, sources
-from recover_native import DEFAULT_CACHE, sha256, verify, write_json
+from wheelhouse import DEFAULT_CACHE, sha256, verify, write_json
 
 REMOTE = "/data/local/tmp/terrarium-model-probe"
 CONTEXT = 512

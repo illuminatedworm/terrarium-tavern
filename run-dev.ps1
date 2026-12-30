@@ -31,7 +31,7 @@ try {
         } catch {
             throw "端口 $port 已被占用，但无法确认是 Terrarium Tavern 后端。"
         }
-        if ($health.runtime -ne 'KohakuTerrarium') { throw "端口 $port 上不是 Terrarium Tavern 后端。" }
+        if ($health.runtime -ne 'Terrarium Tavern') { throw "端口 $port 上不是 Terrarium Tavern 后端。" }
         Write-Host "复用已运行的后端（端口 $port）。"
     } else {
         $backend = Start-Process -FilePath $tavernPython `
@@ -42,7 +42,7 @@ try {
         for ($attempt = 0; $attempt -lt 120; $attempt++) {
             try {
                 $health = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/health" -TimeoutSec 1
-                if ($health.runtime -eq 'KohakuTerrarium') { $ready = $true; break }
+                if ($health.runtime -eq 'Terrarium Tavern') { $ready = $true; break }
             } catch {
                 # The backend may still be starting.
             }

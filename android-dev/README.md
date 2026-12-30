@@ -8,7 +8,8 @@
 | `jdk/`、`sdk/`、`gradle-8.13/` | JDK 17、SDK/NDK/ADB 和 Gradle |
 | `cargo/`、`rustup/` | 固定 Rust 工具链和交叉编译依赖 |
 | `downloads/`、`native-sources/`、`python-prefix/` | 已校验下载、原生扩展源码和 Python 交叉编译 sysroot |
-| `wheels/`、`requirements.txt`、`*-builds.json`、`wheel-manifest.json` | Android wheelhouse、锁定清单及来源记录 |
+| `wheels/`、`requirements.txt`、`*-builds.json`、`wheel-manifest.json` | Android 依赖缓存、锁定清单及来源记录 |
+| `gradle-wheels/` | 仅含本次核验通过的 wheel，供 Gradle 离线安装 |
 | `llama-jni/`、`distribution-assets/` | APK 的原生引擎和第三方许可资产 |
 | `model-probe/` | 模型转换工具、GGUF 权重、推理探针及其记录 |
 | `gradle-home/`、`gradle-project/`、`build/` | Gradle 依赖、增量构建状态和 APK |

@@ -7,8 +7,8 @@ from pathlib import Path
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Terrarium Tavern — powered by KohakuTerrarium",
-        epilog="KohakuTerrarium: https://github.com/Kohaku-Lab/KohakuTerrarium",
+        description="Terrarium Tavern — local-first roleplay",
+        epilog="Thanks to KohakuTerrarium for the original foundation: https://github.com/Kohaku-Lab/KohakuTerrarium",
     )
     parser.add_argument("--port", type=int, default=51273)
     parser.add_argument("--data", default="data")

@@ -6,7 +6,6 @@ import json
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from kohakuterrarium.llm.base import NativeToolCall
 
 from tavern.application.api import create_app
 from tavern.character.card_author import CardAuthorService
@@ -14,6 +13,7 @@ from tavern.character.editor_sandbox import test_card as probe_card
 from tavern.character.editor_tools import EditorTools, tool_definitions
 from tavern.core.models import CardAuthorRequest, SessionCreate, WorldbookEdit
 from tavern.core.settings import SettingsDocument
+from tavern.scripting.native_response import NativeToolCall
 from tavern.storage import worldbooks
 from tavern.storage.backup import backup, restore
 from tavern.storage.store import SCHEMA_VERSION, Conflict, Store, dump, uid

@@ -38,7 +38,7 @@ try:
 except (OSError, ValueError):
     print(f"端口 {port} 上没有可访问的酒馆服务。")
     sys.exit(0)
-if not isinstance(health, dict) or health.get("runtime") != "KohakuTerrarium":
+if not isinstance(health, dict) or health.get("runtime") != "Terrarium Tavern":
     sys.exit("目标不是 Terrarium Tavern，未执行关停。")
 
 request = urllib.request.Request(

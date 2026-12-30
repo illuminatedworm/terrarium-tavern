@@ -59,11 +59,11 @@ chaquopy {
     defaultConfig {
         version = "3.13"
         buildPython(System.getenv("TAVERN_BUILD_PYTHON") ?: new File(androidDev, "build-env/Scripts/python.exe").absolutePath)
-        extractPackages("tavern", "kohakuterrarium", "jieba", "sudachidict_core")
+        extractPackages("tavern", "jieba", "sudachidict_core")
         pip {
             // The Android lock explicitly lists the complete dependency closure.
             // Desktop extras must not be pulled back in through upstream metadata.
-            options "--no-deps", "--no-index", "--only-binary=:all:", "--find-links", new File(androidDev, "wheels").absolutePath
+            options "--no-deps", "--no-index", "--only-binary=:all:", "--find-links", new File(androidDev, "gradle-wheels").absolutePath
             install "-r", (System.getenv("TAVERN_REQUIREMENTS") ?: new File(androidDev, "requirements.txt").absolutePath)
         }
     }

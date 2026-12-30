@@ -5,14 +5,20 @@ build-backend = "hatchling.build"
 [project]
 name = "terrarium-tavern"
 version = "0.9.5"
-description = "Local-first roleplay agents powered by KohakuTerrarium"
+description = "Local-first roleplay with branching stories and character authoring"
 license = "LicenseRef-Terrarium-Tavern-NonCommercial-1.1"
 license-files = ["LICENSE/*", "vendor/mvu/LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
-  "kohakuterrarium @ https://github.com/Kohaku-Lab/KohakuTerrarium/archive/e4fb517939ba07086481251717e888cb74dc19a4.zip",
+  "openai>=3.14,<4",
+  "pydantic>=2.12,<3",
+  "pydantic-core>=2.41,<3",
+  "starlette>=1,<2",
+  "anyio>=4,<5",
+  "jsonpointer>=3,<4",
   "fastapi>=0.115,<1",
-  "uvicorn>=0.34,<1",
+  "uvicorn[standard]>=0.34,<1; sys_platform != 'android'",
+  "uvicorn>=0.34,<1; sys_platform == 'android'",
   "python-multipart>=0.0.20",
   "jieba>=0.42.1,<0.43",
   "SudachiPy==0.6.11",
@@ -27,7 +33,13 @@ dependencies = [
   "websockets>=15,<17",
   "pyjwt[crypto]>=2.10,<3",
   "filelock>=3.18,<4",
+  # Desktop downloads weights independently of the optional inference stack.
+  "huggingface-hub>=0.30,<1; sys_platform != 'android'",
   "markitdown[docx,xlsx]>=0.1.8,<0.2",
+  # Android's document service imports these converters directly.
+  "mammoth>=1.11,<2; sys_platform == 'android'",
+  "markdownify>=1.2,<2; sys_platform == 'android'",
+  "openpyxl>=3.1,<4; sys_platform == 'android'",
   "tiktoken>=0.12,<1",
   "regex>=2024.9.11",
   "google-genai>=2.31.0,<3",
@@ -37,7 +49,6 @@ dependencies = [
 retrieval = [
   "torch==2.11.0",
   "transformers>=4.51,<5",
-  "huggingface-hub>=0.30,<1",
   "safetensors>=0.5",
   "accelerate>=1.6,<2",
   "bitsandbytes>=0.48,<1",
@@ -55,7 +66,7 @@ dev = [
 tavern = "tavern.__main__:main"
 
 [project.urls]
-Upstream = "https://github.com/Kohaku-Lab/KohakuTerrarium"
+Repository = "https://github.com/illuminatedworm/terrarium-tavern"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tavern"]

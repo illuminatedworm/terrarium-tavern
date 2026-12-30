@@ -22,7 +22,6 @@ PORTABLE_RESOURCE_PROBE = """
 import io
 import zipfile
 import numpy as np
-import pymupdf
 from markitdown import StreamInfo
 from markitdown.converters import DocxConverter, XlsxConverter
 from openpyxl import Workbook
@@ -68,12 +67,6 @@ workbook.save(sheet)
 workbook.close()
 sheet.seek(0)
 assert 'portable XLSX reference' in XlsxConverter().convert(sheet, stream_info=StreamInfo(extension='.xlsx')).markdown
-with pymupdf.open() as document:
-    page = document.new_page()
-    page.insert_text((72, 72), 'portable PDF reference')
-    pdf = document.tobytes()
-with pymupdf.open(stream=pdf, filetype='pdf') as document:
-    assert 'portable PDF reference' in document[0].get_text()
 """
 
 
@@ -215,11 +208,10 @@ def verify(archive_path):
         run(
             python,
             "-c",
-            "import importlib.metadata as metadata,json,tomllib; from pathlib import Path; "
-            "expected=next(p for p in tomllib.loads(Path('uv.lock').read_text(encoding='utf-8'))['package'] "
-            "if p['name']=='kohakuterrarium'); installed=metadata.distribution('kohakuterrarium'); "
-            "assert installed.version==expected['version']; "
-            "assert json.loads(installed.read_text('direct_url.json'))['url']==expected['source']['url']",
+            "import importlib.metadata as metadata, tomllib; from pathlib import Path; "
+            "packages=tomllib.loads(Path('uv.lock').read_text(encoding='utf-8'))['package']; "
+            "expected=next(p for p in packages if p['name']=='terrarium-tavern'); "
+            "assert metadata.version(expected['name']) == expected['version']",
         )
         # Exercise Windows PowerShell 5 as shipped with Windows, including UTF-8
         # script decoding, rather than bypassing the launcher with python -m.
@@ -266,6 +258,7 @@ def verify(archive_path):
                         raise RuntimeError("Fresh installation did not start")
                     response = httpx.get(f"{base}/api/health", trust_env=False, timeout=1)
                     response.raise_for_status()
+                    assert response.json()["runtime"] == "Terrarium Tavern"
                     break
                 except httpx.HTTPError:
                     if process.poll() is not None:
@@ -305,7 +298,7 @@ def verify(archive_path):
         "production_build": not portable,
         "system_browser_execution": portable,
         "dependency_records": portable,
-        "tokenizers_office_pdf": portable,
+        "tokenizers_office": portable,
         "no_torch_startup": not manifest.get("retrieval", False),
         "duplicate_start_rejected": True,
         "backup_restore": True,

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from dev import run
 from model_reference import CACHE, ROOT, cached_checkpoint, sources
-from recover_native import download, sha256, verify, write_json
+from wheelhouse import download, sha256, verify, write_json
 
 
 def prepare(cache: Path, models_root: Path):

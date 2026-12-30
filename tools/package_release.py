@@ -120,7 +120,6 @@ def package(destination=None):
     assert "src/tavern/static/web/index.html" in contents, "Run npm run build first"
     for name in ("PROJECT_LICENSE.md", "KohakuTerrarium.txt", "THIRD_PARTY_NOTICES.md", "README.md"):
         assert f"LICENSE/{name}" in contents, f"Missing license file: {name}"
-    assert any("kohakuterrarium" in name.lower() and "license" in name.lower() for name in contents)
     manifest = {name: hashlib.sha256(data).hexdigest() for name, data in sorted(contents.items())}
     contents["release-manifest.json"] = json.dumps(
         {"version": version, "files": manifest}, ensure_ascii=False, indent=2

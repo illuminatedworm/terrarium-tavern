@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 from build_wheels import NDK_VERSION, RUST_VERSION
-from recover_native import DEFAULT_CACHE, ROOT, download
+from wheelhouse import DEFAULT_CACHE, ROOT, download
 
 PYTHON_VERSION = "3.13.15"
 JDK_FOLDER = "jdk-17.0.17+10"
@@ -144,7 +144,7 @@ def setup(accept_sdk_licenses: bool) -> None:
         [root / "cargo/bin/rustup.exe", "target", "add", "aarch64-linux-android", "--toolchain", RUST_VERSION]
     )
     print(
-        f"Android 工具链已准备：{root}\n下一步：android-dev/build-env/Scripts/python.exe tools/android/prepare.py --prefer-pypi-native"
+        f"Android 工具链已准备：{root}\n下一步：android-dev/build-env/Scripts/python.exe tools/android/prepare.py"
     )
 
 

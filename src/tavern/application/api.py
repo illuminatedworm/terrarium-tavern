@@ -256,7 +256,7 @@ def create_app(data_dir=None):
     async def health():
         return {
             "ok": True,
-            "runtime": "KohakuTerrarium",
+            "runtime": "Terrarium Tavern",
             "version": VERSION,
             "platform": "android" if android else "desktop",
             "capabilities": {

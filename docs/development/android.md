@@ -5,7 +5,7 @@ Android 版把 Python/FastAPI 后端、Vue 前端和脚本 WebView 装入同一�
 ## 设备范围
 
 - Android 9（API 28）及以上，`arm64-v8a`，需要较新的 Android System WebView；缺少所需特性时应用提示更新。
-- **仅支持 4 KiB 内存页设备。** libfreetype、libxml2、libexslt、libxslt、jiter、kohakuvault、rpds 仍是 4 KiB 的 ELF 加载段对齐；支持 16 KiB 设备需要重新构建这些依赖并验证完整 APK。
+- **仅支持 4 KiB 内存页设备。** libfreetype、libxml2、libexslt、libxslt 仍是 4 KiB 的 ELF 加载段对齐；支持 16 KiB 设备需要重新构建这些依赖并验证完整 APK。
 - 本地向量与重排只接受两个固定的 Qwen3 0.6B Q8_0 GGUF，可分别选择 CPU、OpenCL GPU（API 34+）或实验性 Hexagon NPU（API 34+），权重单独导入。
 
 `dev.py doctor` 可查看已连接设备的 ABI、API 级别与内存页大小。
@@ -22,7 +22,7 @@ Android 版把 Python/FastAPI 后端、Vue 前端和脚本 WebView 装入同一�
 | 持久格式 | 数据库 schema、设置文档版本、个人数据包；Android 备份可导入桌面，反之亦然。格式变化须两端都能升级 |
 | 界面 | `web/`、`compat/`、`vendor/mvu/` 只有一份，APK 打包同一次 `npm run build` 的产物 |
 | 脚本隔离约定 | [`realm.py`](../../src/tavern/scripting/realm.py) 的后端接口，以及 [`network_guard.py`](../../src/tavern/scripting/network_guard.py) 的文档起始脚本（桌面受控窗口与 Android WebView 共用） |
-| 依赖与版本 | `uv.lock`、Python 3.13 基准、应用版本号；Android 从 `uv.lock` 导出后裁剪，不另设锁文件 |
+| 依赖与版本 | `uv.lock`、Python 3.13 基准、应用版本号；Android 从 `uv.lock` 导出后裁剪，平台专用 wheel 另记录文件名和哈希 |
 
 改共用代码时核对桌面输出不变，并确认 Android 裁剪的依赖（见[固定来源与适配](#固定来源与适配)）没有被新代码引用。
 
@@ -82,34 +82,29 @@ python tools/android/setup.py --accept-sdk-licenses
 ## 准备依赖
 
 ```powershell
-android-dev/build-env/Scripts/python.exe tools/android/prepare.py --prefer-pypi-native
+android-dev/build-env/Scripts/python.exe tools/android/prepare.py
 ```
 
-该命令依次从固定 APK 恢复原生依赖、编译三个扩展、按 Android 裁剪 `uv export` 清单、构建 Jieba 与固定 KohakuTerrarium 源码 wheel，再下载其余 `android_24_arm64_v8a`、`cp313` wheel。产物在 `android-dev/wheels/`；最终的 `android-dev/requirements.txt` 带 `--no-index`、`--require-hashes`，Gradle 只消费本地 wheelhouse。
+首次迁入新构建流程时，运行一次上述完整准备命令。工具直接从各组件的发行源取得依赖，不读取其他应用的 APK。旧的 `android-dev/` 可以保留，校验通过的缓存会复用。哈希不匹配或源码含未声明的修改时会报错。
 
-已有产物校验通过后复用；未知来源、哈希冲突或未声明的源码修改会报错。迁入此前另行验证的本地编译 wheel 时传 `--reuse-existing-builds`。各阶段也可单独执行：
-
-```powershell
-android-dev/build-env/Scripts/python.exe tools/android/recover_native.py --skip-pypi-native
-android-dev/build-env/Scripts/python.exe tools/android/build_wheels.py --jobs 4
-android-dev/build-env/Scripts/python.exe tools/android/prepare.py --receipts-only
-```
-
-`--receipts-only` 只为已有 wheelhouse 重新生成哈希清单和许可资产。
+- `android-dev/wheels/` 保存下载和编译缓存。工具只把当前清单选中的 wheel 硬链接到同一卷的 `android-dev/gradle-wheels/`，避免旧版同名包参与安装。
+- `android-dev/requirements.txt` 使用精确版本、`--no-index` 和 `--require-hashes`。Gradle 只从 `gradle-wheels/` 安装。因安装使用 `--no-deps`，准备阶段按 Android 平台检查所选 wheel 的依赖和版本范围，包括项目和其他 wheel 逐层启用的可选依赖（extras）。
+- 已有完整缓存时可用 `prepare.py --receipts-only` 离线重新生成 Gradle 依赖目录和许可资产。它与完整准备共用原生 wheel 校验，核对源码、构建脚本、独立 Cargo.lock 和 wheel 哈希，并检查 RECORD 与 tiktoken 插件。构建脚本或锁文件变更后，先运行完整 `prepare.py` 重建受影响的 wheel。
+- 迁入另行验证过的本地编译 wheel 时可用 `--reuse-existing-builds`。显式导入的原生 wheel 没有当前构建脚本与 Cargo.lock 的校验记录，后续使用 `--receipts-only` 前须先通过完整准备重新编译。
 
 ## 固定来源与适配
 
-应用使用的 KohakuTerrarium **始终是 2.1.5**，源码固定在 [`e4fb517939ba07086481251717e888cb74dc19a4`](https://github.com/Kohaku-Lab/KohakuTerrarium/tree/e4fb517939ba07086481251717e888cb74dc19a4)。
+[prepare.py](../../tools/android/prepare.py) 按 Android 的平台标记裁剪 `uv export`。普通 wheel 根据 CPython 3.13 和 Android ARM64 标签从 `uv.lock` 选择，使用锁内 URL 和 SHA-256。Jieba 使用锁定源码构建纯 Python wheel。
 
-原生依赖的备用来源固定为 [KohakuTerrarium 2.1.7 Android APK](https://github.com/Kohaku-Lab/KohakuTerrarium/releases/download/v2.1.7/kohakuterrarium-2.1.7-android.apk)（SHA-256 `1234727d90444b841e947ddd0a6970d96b57cdc36b97b20e1073b79516996835`），只提取依赖二进制，不升级上述源码。`--prefer-pypi-native` 改用 PyPI 的 MarkupSafe 3.0.4 与 KohakuVault 0.8.6 Android wheel。
+NumPy、Pillow、lxml、cryptography 等平台组件及其原生库来自 [Chaquopy 官方仓库](https://chaquo.com/pypi-13.1/)。[文件清单](../../tools/android/chaquopy-wheels.json)只记录这些平台构建的文件名和 SHA-256。该清单覆盖相应的桌面版本，更新时须复核 ABI、依赖关系、内存页对齐和许可。
 
-tiktoken 0.14.0、SudachiPy 0.6.11、pydantic-core 2.41.5 取自 `uv.lock` 的已校验 sdist，使用 [Chaquopy Python 3.13.7 sysroot](https://repo.maven.apache.org/maven2/com/chaquo/python/python/3.13.7/python-3.13.7-aarch64-linux-android.tar.gz)（SHA-256 `0d889ce4237b0e37f3c8b45e6094aec693bb5faaf5cbdfb7167e16fedbc1a40e`）交叉编译：
+tiktoken 0.14.0、SudachiPy 0.6.11、pydantic-core 2.41.5 和 jiter 0.17.0 取自 `uv.lock` 的已校验 sdist，使用 [Chaquopy Python 3.13.7 sysroot](https://repo.maven.apache.org/maven2/com/chaquo/python/python/3.13.7/python-3.13.7-aarch64-linux-android.tar.gz)（SHA-256 `0d889ce4237b0e37f3c8b45e6094aec693bb5faaf5cbdfb7167e16fedbc1a40e`）交叉编译：
 
 - tiktoken 与 SudachiPy 改用 maturin；SudachiPy 的插件 `.so` 命名条件增加 Android，脚本只接受已核对的补丁结果。
-- tiktoken 与 SudachiPy 使用 `tools/android/native-locks/` 中的固定 Cargo.lock，pydantic-core 沿用 sdist 自带锁文件，统一 `--locked` 编译。
+- tiktoken 与 SudachiPy 使用 `tools/android/native-locks/` 中的固定 Cargo.lock，pydantic-core 和 jiter 沿用 sdist 自带锁文件，统一 `--locked` 编译。
 - 可用 `build_wheels.py --package <名称>` 单独重建。
 
-Android 裁剪 Playwright、CUDA/Hugging Face 推理、MarkItDown/Magika/ONNX 等不用的依赖，Office 改用 mammoth、markdownify 与 openpyxl。裁剪集合与覆盖版本集中在 `tools/android/prepare.py`。
+Android 裁剪 Playwright、CUDA/Hugging Face 推理、MarkItDown/Magika/ONNX 等不用的依赖。Office 解析直接依赖 mammoth、markdownify 与 openpyxl，在 `pyproject.toml` 中按 Android 平台声明。Android 使用 asyncio 和 h11，仅桌面启用 `uvicorn[standard]`。
 
 ## 构建和安装
 
@@ -247,7 +242,7 @@ $env:PYTHONUTF8 = "1"
 
 `android-dev/distribution-assets/third-party/` 随 APK 打包，包含原始 METADATA、wheel 内许可、项目许可、wheel 哈希清单和来源记录。SudachiPy 0.6.11 的 sdist 没有独立 LICENSE，工具另存其[固定上游 Git blob](https://api.github.com/repos/WorksApplications/sudachi.rs/git/blobs/261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64)中的 Apache-2.0 文本。
 
-这些清单记录技术来源，不代表发行授权审查已通过；html2text 的 GPL 与项目非商业授权的兼容性仍按[许可维护](licensing.md)记录为未决。
+清单记录技术来源，发行前还须按[许可维护](licensing.md)复核实际分发内容。
 
 ## 手机端运行约束
 

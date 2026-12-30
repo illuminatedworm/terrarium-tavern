@@ -3,10 +3,8 @@
 import copy
 from contextlib import aclosing
 
-from kohakuterrarium.llm.base import ToolSchema
-
 from tavern.core.async_io import call_hook
-from tavern.scripting.protocols import tool_spec
+from tavern.scripting.protocols import ToolSchema, tool_spec
 from tavern.web.sources import source_links as public_links
 
 HOSTED_TOOL = {"type": "web_search", "external_web_access": True}

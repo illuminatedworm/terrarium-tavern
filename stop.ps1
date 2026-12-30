@@ -6,7 +6,7 @@ try {
     Write-Host "端口 $Port 上没有可访问的酒馆服务。"
     exit 0
 }
-if ($health.runtime -ne 'KohakuTerrarium') { throw '目标不是 Terrarium Tavern，未执行关停。' }
+if ($health.runtime -ne 'Terrarium Tavern') { throw '目标不是 Terrarium Tavern，未执行关停。' }
 try {
     Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/api/shutdown" -ContentType 'application/json' -Body '{"confirm":true}' -TimeoutSec 5 | Out-Null
     Write-Host '正在关闭服务，未完成的回合将保留草稿。'

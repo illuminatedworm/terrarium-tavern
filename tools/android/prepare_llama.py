@@ -8,7 +8,7 @@ from pathlib import Path
 
 from dev import run
 from model_reference import sources
-from recover_native import DEFAULT_CACHE, download, sha256, verify, write_json
+from wheelhouse import DEFAULT_CACHE, download, sha256, verify, write_json
 
 LIBRARIES = (
     "libggml-base.so",

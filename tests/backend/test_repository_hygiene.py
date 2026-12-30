@@ -138,8 +138,8 @@ def test_portable_pruning_preserves_runtime_licenses_and_matching_records(tmp_pa
         "jieba/lac_small/model_baseline/word_emb": b"unused Paddle weights",
         "bin/magika.exe": b"CLI",
         "magika/models/standard_v3_3/model.onnx": b"Python classifier model",
-        "pymupdf/mupdf-devel/include/mupdf.h": b"C++ header",
-        "pymupdf/mupdfcpp64.dll": b"runtime DLL",
+        "google/genai/tests/test_client.py": b"SDK test",
+        "google/genai/client.py": b"SDK client",
         "unreviewed_plugin/tests/runtime.py": b"unknown package stays intact",
     }
     rows = []
@@ -173,7 +173,7 @@ def test_portable_pruning_preserves_runtime_licenses_and_matching_records(tmp_pa
         "jieba/dict.txt",
         "jieba/finalseg/prob_emit.py",
         "magika/models/standard_v3_3/model.onnx",
-        "pymupdf/mupdfcpp64.dll",
+        "google/genai/client.py",
         "unreviewed_plugin/tests/runtime.py",
     ):
         assert (site / name).read_bytes() == files[name]
@@ -197,3 +197,84 @@ def test_portable_pruning_rejects_escaping_record_before_any_deletion(tmp_path):
         prune_resources(site)
     assert outside.read_text(encoding="utf-8") == "keep"
     assert candidate.is_file() and record.read_bytes() == original
+
+
+@pytest.fixture
+def android_prepare(monkeypatch):
+    directory = Path(__file__).resolve().parents[2] / "tools/android"
+    if not directory.is_dir():
+        pytest.skip("The desktop source archive excludes Android build tools")
+    monkeypatch.syspath_prepend(str(directory))
+    from tools.android import prepare
+
+    return prepare
+
+
+def test_android_receipts_require_current_native_build_and_plugin(tmp_path, android_prepare):
+    import base64
+    import hashlib
+    import zipfile
+
+    import build_wheels
+
+    lock = android_prepare.locked_packages()
+    version = lock["tiktoken"]["version"]
+    path = tmp_path / "wheels" / f"tiktoken-{version}-cp313-cp313-android_24_arm64_v8a.whl"
+    path.parent.mkdir()
+    # A self-consistent RECORD alone cannot detect a build that omitted tiktoken_ext.
+    dist = f"tiktoken-{version}.dist-info"
+    metadata = f"Name: tiktoken\nVersion: {version}\n".encode()
+    digest = base64.urlsafe_b64encode(hashlib.sha256(metadata).digest()).decode().rstrip("=")
+    with zipfile.ZipFile(path, "w") as wheel:
+        wheel.writestr(f"{dist}/METADATA", metadata)
+        wheel.writestr(
+            f"{dist}/RECORD", f"{dist}/METADATA,sha256={digest},{len(metadata)}\n{dist}/RECORD,,\n"
+        )
+    recipe = Path(build_wheels.__file__)
+    recipe_hash = android_prepare.sha256(recipe)
+    cargo_hash = android_prepare.sha256(recipe.parent / "native-locks/tiktoken-Cargo.lock")
+
+    def renew(recipe_sha256, rust_lock_sha256):
+        record = {
+            "version": version,
+            "wheel": path.name,
+            "sha256": android_prepare.sha256(path),
+            "source": android_prepare.source_record(lock["tiktoken"]),
+            "recipe_sha256": recipe_sha256,
+            "rust_lock_sha256": rust_lock_sha256,
+        }
+        android_prepare.write_json(tmp_path / "native-builds.json", {"packages": {"tiktoken": record}})
+        build_wheels.build(tmp_path, lock=lock, packages=["tiktoken"], offline=True)
+
+    with pytest.raises(ValueError, match="完整 prepare.py"):
+        renew("old", cargo_hash)
+    with pytest.raises(ValueError, match="完整 prepare.py"):
+        renew(recipe_hash, "old")
+    with pytest.raises(ValueError, match="tiktoken_ext"):
+        renew(recipe_hash, cargo_hash)
+
+
+def test_android_wheel_extras_propagate_through_cycles(android_prepare):
+    project = ["sdk[network]; sys_platform == 'android'", "sdk[desktop]; sys_platform == 'win32'"]
+    requires = {
+        "sdk": ["google-auth[requests]; extra == 'network'", "unused; extra == 'desktop'"],
+        "google-auth": ["requests>=2.30; extra == 'requests'", "sdk[network]; extra == 'requests'"],
+        "requests": [],
+    }
+    records = {name: {"wheel": f"{name}.whl", "version": "1"} for name in requires}
+    records["requests"]["version"] = "2.29"
+    with pytest.raises(ValueError, match="google-auth.whl.*requests>=2.30"):
+        android_prepare._check_dependencies(records, requires, project)
+    records["requests"]["version"] = "2.30"
+    android_prepare._check_dependencies(records, requires, project)
+
+
+def test_android_office_dependencies_survive_desktop_pruning(android_prepare):
+    import tomllib
+
+    project = tomllib.loads((android_prepare.ROOT / "pyproject.toml").read_text("utf-8"))["project"]
+    direct = dict(android_prepare._android_requirements(project["dependencies"]))
+    assert "markitdown" not in direct
+    assert {"mammoth", "markdownify", "openpyxl"} <= direct.keys()
+    assert not direct["uvicorn"].extras
+    assert direct["pyjwt"].extras == {"crypto"}

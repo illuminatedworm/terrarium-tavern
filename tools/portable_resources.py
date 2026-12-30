@@ -7,33 +7,18 @@ from pathlib import Path, PurePosixPath
 # such as numpy.testing and sympy.testing are deliberately outside this selection.
 TEST_PACKAGES = frozenset(
     (
-        "adodbapi",
         "annotated_types",
         "certifi",
         "colorama",
         "cryptography",
-        "dulwich",
         "fsspec",
-        "gitdb",
         "greenlet",
-        "isapi",
-        "joblib",
-        "jsonschema",
-        "jsonschema_specifications",
-        "libcst",
         "mpmath",
         "numpy",
         "pandas",
-        "referencing",
         "regex",
-        "smmap",
         "sniffio",
         "sympy",
-        "tld",
-        "win32",
-        "win32com",
-        "win32comext",
-        "winpty",
     )
 )
 
@@ -49,7 +34,6 @@ def _development_resource(name: PurePosixPath) -> bool:
         ("jieba", "analyse"),
         ("jieba", "posseg"),
         ("jieba", "lac_small"),
-        ("pymupdf", "mupdf-devel"),
     }:
         return True
     if parts[:2] == ("jieba", "finalseg") and name.name in {"prob_start.p", "prob_trans.p", "prob_emit.p"}:

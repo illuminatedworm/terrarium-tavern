@@ -27,6 +27,10 @@ flowchart TD
 
 [application/service.py](../../src/tavern/application/service.py) 管理游玩服务和共享资源。[ScriptRuntime](../../src/tavern/scripting/runtime.py) 执行隔离卡片脚本，[StoryRuntime](../../src/tavern/story/runtime.py) 负责回合调度与提交。
 
+## 模型传输
+
+[提供商入口](../../src/tavern/core/provider.py)按接入方式选择 [ModelTransport](../../src/tavern/scripting/model_transport.py) 或 [ChatGPTProvider](../../src/tavern/chatgpt/provider.py)。酒馆直接管理完整回复、流式片段、请求关闭和用量记录。[原生响应](../../src/tavern/scripting/native_response.py)保留工具参数原文及模型的完成信号。各角色先校验整批调用并保存进度，再按授权执行工具。脚本、审核与正式提交由各自的运行时负责。
+
 ## 数据所有权与事务
 
 SQLite 保存正式剧情和状态。消息通过父节点构成历史，快照保存状态、记忆、世界书注入、脚本变量与对话设定。回合先保存可恢复进度。正文处理、脚本回调和必要审核完成后，消息、快照、会话 `head` 与 `revision`、[媒体计划](../guides/media.md)和提交事件在同一事务中生效。配音和生图在提交后执行，失败不回滚正文。资料调查有独立的任务记录，单独停止剧情不会停止调查。

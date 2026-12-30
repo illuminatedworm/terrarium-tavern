@@ -2,8 +2,6 @@
 
 import argparse
 import base64
-import contextlib
-import io
 import json
 import os
 import shutil
@@ -13,23 +11,21 @@ import tempfile
 import tomllib
 import urllib.request
 import zipfile
+from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from build_wheels import build, python_version
 from packaging.markers import default_environment
 from packaging.requirements import Requirement
-from recover_native import (
+from packaging.tags import compatible_tags, cpython_tags
+from packaging.utils import parse_wheel_filename
+from wheelhouse import (
     ANDROID_TAG,
-    APK_PAYLOAD,
-    APK_SHA256,
-    APK_URL,
     DEFAULT_CACHE,
-    PACKAGES,
     ROOT,
-    _existing_payload_matches,
     download,
     normalized,
-    recover,
     sha256,
     verify,
     wheel_info,
@@ -37,6 +33,7 @@ from recover_native import (
     write_json,
 )
 
+CHAQUOPY_INDEX = "https://chaquo.com/pypi-13.1"
 PYPI_INDEX = "https://pypi.org/simple"
 ANDROID_COMPATIBILITY = {
     "min_sdk": 28,
@@ -48,64 +45,84 @@ ANDROID_COMPATIBILITY = {
         "libxml2",
         "libexslt",
         "libxslt",
-        "jiter",
-        "kohakuvault",
-        "rpds",
     ],
-    "note": "The three locally compiled wheels use 16 KiB alignment; the entire APK does not yet support 16 KiB devices.",
+    "note": "The locally compiled wheels use 16 KiB alignment; the entire APK does not yet support 16 KiB devices.",
 }
 SUDACHI_LICENSE_BLOB = "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64"
 SUDACHI_LICENSE_URL = (
     "https://api.github.com/repos/WorksApplications/sudachi.rs/git/blobs/" + SUDACHI_LICENSE_BLOB
 )
 SUDACHI_LICENSE_SHA256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
-NATIVE_BUILDS = {"tiktoken": "0.14.0", "sudachipy": "0.6.11", "pydantic-core": "2.41.5"}
-SOURCE_BUILDS = {"jieba", "kohakuterrarium"}
-PYPI_OVERRIDES = {
-    "libcst": "0.3.23",
-    "trafilatura": "2.0.0",
-    "mypy-extensions": "1.1.0",
-    "typing-inspect": "0.9.0",
-    "markupsafe": "3.0.4",
-    "kohakuvault": "0.8.6",
-}
+SOURCE_BUILDS = {"jieba": "0.42.1"}
+# Android uses WebView, native inference and its own Office parsers.
 DROP = {
-    "bcrypt",
-    "cloudpickle",
     "coloredlogs",
-    "colorama",
-    "ddgs",
-    "dulwich",
     "flatbuffers",
-    "gitdb",
-    "gitpython",
     "greenlet",
-    "hf-xet",
-    "httptools",
     "humanfriendly",
-    "lxml-html-clean",
     "magika",
     "markitdown",
-    "model2vec",
     "mpmath",
     "onnxruntime",
     "pandas",
     "playwright",
-    "primp",
     "protobuf",
     "pyee",
-    "pymupdf",
-    "pyreadline3",
-    "pywin32",
-    "pywinpty",
-    "pyyaml-ft",
-    "safetensors",
-    "smmap",
     "sympy",
-    "tokenizers",
-    "uvloop",
-    "watchfiles",
 }
+
+
+def _android_environment() -> dict:
+    environment = default_environment()
+    environment.update(
+        {
+            "sys_platform": "android",
+            "os_name": "posix",
+            "platform_system": "Android",
+            "platform_machine": "aarch64",
+            "python_version": "3.13",
+            "python_full_version": "3.13.7",
+        }
+    )
+    return environment
+
+
+def _fetch_wheel(cache: Path, filename: str, url: str, digest: str, *, offline: bool) -> None:
+    path = cache / "wheels" / filename
+    if offline:
+        if not path.is_file():
+            raise ValueError(f"缺少 {filename}，请运行完整 prepare.py")
+        verify(path, digest)
+    else:
+        download(url, path, digest)
+
+
+def chaquopy_wheels(cache: Path, *, offline: bool) -> dict:
+    """Only the reviewed Android builds may override desktop versions in uv.lock."""
+    pins = json.loads(Path(__file__).with_name("chaquopy-wheels.json").read_text("utf-8"))
+    records = {}
+    for filename, digest in pins.items():
+        name, version, _, tags = parse_wheel_filename(filename)
+        if (
+            name in records
+            or Path(filename).name != filename
+            or not all(
+                tag.platform in {"android_21_arm64_v8a", ANDROID_TAG}
+                and (tag.interpreter, tag.abi) in {("cp313", "cp313"), ("py3", "none")}
+                for tag in tags
+            )
+        ):
+            raise ValueError(f"Chaquopy wheel 重复或目标不符：{filename}")
+        url = f"{CHAQUOPY_INDEX}/{name}/{filename}"
+        _fetch_wheel(cache, filename, url, digest, offline=offline)
+        records[name] = {
+            "name": name,
+            "version": str(version),
+            "wheel": filename,
+            "sha256": digest,
+            "source": {"kind": "chaquopy-wheel", "url": url, "sha256": digest},
+        }
+    return records
 
 
 def locked_packages() -> dict:
@@ -116,22 +133,9 @@ def locked_packages() -> dict:
 def source_record(package: dict) -> dict:
     sdist = package["sdist"]
     return {
-        "url": sdist.get("url") or package["source"]["url"],
+        "url": sdist["url"],
         "sha256": sdist["hash"].removeprefix("sha256:"),
     }
-
-
-def pinned_requirements(path: Path) -> dict[str, str]:
-    result = {}
-    for line in path.read_text("utf-8").splitlines():
-        if not line.strip() or line.lstrip().startswith(("#", "--")):
-            continue
-        requirement = Requirement(line.split(" --hash=", 1)[0])
-        versions = [item.version for item in requirement.specifier if item.operator == "=="]
-        if len(versions) != 1 or len(requirement.specifier) != 1:
-            raise ValueError(f"Android 清单必须是精确版本：{line}")
-        result[normalized(requirement.name)] = versions[0]
-    return result
 
 
 def sudachi_license(cache: Path, *, offline: bool) -> Path:
@@ -152,146 +156,119 @@ def sudachi_license(cache: Path, *, offline: bool) -> Path:
     return path
 
 
-def _existing_origin(path: Path, info: dict, digest: str, lock: dict, apk_archive) -> dict:
-    """Import the first prototype's evidence without pretending to repeat compilation."""
-    name, version = info["name"], info["version"]
-    package = lock.get(name, {})
-    if package.get("version") == version:
-        for wheel in package.get("wheels", []):
-            if Path(urlsplit(wheel["url"]).path).name == path.name:
-                if digest != wheel["hash"].removeprefix("sha256:"):
-                    raise ValueError(f"wheel 与 uv.lock 的哈希不匹配：{path.name}")
-                return {"kind": "pypi-wheel", "url": wheel["url"], "verified_by": "uv.lock"}
-    with zipfile.ZipFile(path) as wheel:
-        notes = [member for member in wheel.namelist() if member.endswith("/ANDROID_SOURCE.txt")]
-        if notes:
-            key = next(key for key in PACKAGES if normalized(key) == name)
-            expected_version, prefixes = PACKAGES[key]
-            if expected_version != version or apk_archive is None:
-                raise ValueError(f"恢复依赖需要对应的固定 APK：{path.name}")
-            dist = info["dist_info"]
-            entries = [
-                member
-                for member in apk_archive.namelist()
-                if not member.endswith("/")
-                and member not in {dist + "/WHEEL", dist + "/RECORD"}
-                and (
-                    member.startswith(dist + "/")
-                    or any(member.startswith(p) if p.endswith("/") else member == p for p in prefixes)
-                )
-            ]
-            if not _existing_payload_matches(path, apk_archive, entries, dist):
-                raise ValueError(f"已有恢复 wheel 与 APK 内容不一致：{path.name}")
-            return {"kind": "apk-recovery", "url": APK_URL, "sha256": APK_SHA256, "member": APK_PAYLOAD}
-    wheel_record_valid(path)
-    if name in NATIVE_BUILDS or name in SOURCE_BUILDS:
-        if package.get("version") != version:
-            raise ValueError(f"已有源码构建 wheel 与 uv.lock 版本不同：{path.name}")
-        return {
-            "kind": "existing-source-build",
-            **source_record(package),
-            "verification": "Existing wheel metadata and RECORD checked; compilation was not repeated.",
-        }
-    # A receipts-only pass performs no downloads. These few Android overrides have
-    # different versions from uv.lock; retain that limitation in the visible receipt.
-    expected = PYPI_OVERRIDES.get(name)
-    if expected != version:
-        raise ValueError(f"已有 wheel 没有锁文件或已知来源：{path.name}")
-    return {
-        "kind": "existing-pypi-override",
-        "release": f"https://pypi.org/pypi/{name}/{version}/json",
-        "verification": "Existing wheel metadata and RECORD checked; no network hash lookup in receipts-only mode.",
-    }
-
-
 def _license_member(name: str) -> bool:
     return any(
-        part.lower().startswith(("license", "licence", "copying", "notice")) for part in name.split("/")
+        part.lower().startswith(("license", "licence", "copying", "notice", "ftl.txt"))
+        for part in name.split("/")
     )
 
 
 def _asset_path(root: Path, relative: str) -> Path:
     path = PurePosixPath(relative)
-    if path.is_absolute() or ".." in path.parts:
+    if path.is_absolute() or ".." in path.parts or "\\" in relative or ":" in relative:
         raise ValueError(f"wheel 内资源路径越界：{relative}")
     return root.joinpath(*path.parts)
 
 
-def receipts(
-    cache: Path, *, records: dict | None = None, offline: bool = False, required: dict | None = None
-) -> dict:
-    cache = cache.resolve()
-    required = required if required is not None else pinned_requirements(cache / "requirements.txt")
-    lock = locked_packages()
-    wheels = {}
-    for path in sorted((cache / "wheels").glob("*.whl")):
-        info = wheel_info(path)
-        if required.get(info["name"]) == info["version"]:
-            if info["name"] in wheels:
-                raise ValueError(f"同一依赖有多个候选 wheel：{info['name']}")
-            wheels[info["name"]] = (path, info)
-    missing = required.keys() - wheels.keys()
-    if missing:
-        raise ValueError("缺少 Android wheel：" + ", ".join(sorted(missing)))
-    assets = cache / "distribution-assets" / "third-party"
-    assets.mkdir(parents=True, exist_ok=True)
+def _android_requirements(lines: Iterable[str]) -> Iterator[tuple[str, Requirement]]:
+    """Apply the same platform selection to the project and its frozen export."""
+    environment = _android_environment()
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        requirement = Requirement(line)
+        name = normalized(requirement.name)
+        if name in DROP or requirement.marker and not requirement.marker.evaluate(environment):
+            continue
+        yield name, requirement
+
+
+def _check_dependencies(records: dict, requires_dist: dict[str, list[str]], project: list[str]) -> None:
+    """Check the selected wheels' actual metadata before Gradle installs with --no-deps."""
+    environment = _android_environment()
+    pending = [(name, "") for name in records]
+    # uv export flattens extras. Recover the application's requests first.
+    for name, requirement in _android_requirements(project):
+        if name not in records:
+            raise ValueError(f"Android 清单缺少项目依赖：{requirement}")
+        pending.extend((name, normalized(extra)) for extra in requirement.extras)
+
+    # A later wheel may enable an extra on an already visited dependency.
+    # Process each (wheel, extra) once, even in a cycle.
+    checked = set()
+    while pending:
+        name, extra = pending.pop()
+        if (name, extra) in checked:
+            continue
+        checked.add((name, extra))
+        context = {**environment, "extra": extra}
+        for spec in requires_dist[name]:
+            requirement = Requirement(spec)
+            if requirement.marker and not requirement.marker.evaluate(context):
+                continue
+            dependency = normalized(requirement.name)
+            selected = records.get(dependency)
+            if not selected or selected["version"] not in requirement.specifier:
+                actual = selected["version"] if selected else "未包含"
+                raise ValueError(f"{records[name]['wheel']} 需要 {spec}，Android 清单中为 {actual}")
+            pending.extend((dependency, normalized(item)) for item in requirement.extras)
+
+
+def _write_receipts(cache: Path, records: dict, assets: Path, *, offline: bool) -> dict:
+    """Write only the selected wheels' metadata, even when the cache spans several releases."""
+    assets.mkdir(parents=True)
+    requires_dist = {}
     manifest = {
         "format": 1,
         "uv_lock_sha256": sha256(ROOT / "uv.lock"),
         "android_compatibility": ANDROID_COMPATIBILITY,
         "packages": [],
     }
-    with contextlib.ExitStack() as stack:
-        apk_archive = None
-        apk_path = cache / "downloads" / "upstream-2.1.7.apk"
-        if records is None and apk_path.exists():
-            verify(apk_path, APK_SHA256)
-            apk = stack.enter_context(zipfile.ZipFile(apk_path))
-            apk_archive = stack.enter_context(zipfile.ZipFile(io.BytesIO(apk.read(APK_PAYLOAD))))
-        for name, (path, info) in wheels.items():
-            digest = sha256(path)
-            if records is not None:
-                record = records[name]
-                if record["sha256"] != digest or record["wheel"] != path.name:
-                    raise ValueError(f"准备后 wheel 内容已改变：{path.name}")
-                origin = record["source"]
-            else:
-                origin = _existing_origin(path, info, digest, lock, apk_archive)
-            relative = f"{name}-{info['version']}"
-            license_files = []
-            with zipfile.ZipFile(path) as wheel:
-                members = [
-                    member
-                    for member in wheel.namelist()
-                    if not member.endswith("/")
-                    and (
-                        _license_member(member)
-                        or member
-                        in {
-                            info["dist_info"] + "/METADATA",
-                            info["dist_info"] + "/WHEEL",
-                            info["dist_info"] + "/ANDROID_SOURCE.txt",
-                        }
-                    )
-                ]
-                for member in members:
-                    destination = _asset_path(assets, relative + "/" + member)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_bytes(wheel.read(member))
-                    if _license_member(member):
-                        license_files.append(relative + "/" + member)
-            manifest["packages"].append(
-                {
-                    "name": name,
-                    "version": info["version"],
-                    "wheel": path.name,
-                    "sha256": digest,
-                    "source": origin,
-                    "license_files": license_files,
-                }
-            )
+    for name, record in sorted(records.items()):
+        if Path(record["wheel"]).name != record["wheel"]:
+            raise ValueError(f"无效的 wheel 文件名：{record['wheel']}")
+        path = cache / "wheels" / record["wheel"]
+        verify(path, record["sha256"])
+        info = wheel_info(path)
+        if info["name"] != name or info["version"] != record["version"]:
+            raise ValueError(f"wheel 与准备清单不符：{path.name}")
+        requires_dist[name] = info["requires_dist"]
+        relative = f"{name}-{info['version']}"
+        license_files = []
+        with zipfile.ZipFile(path) as wheel:
+            members = [
+                member
+                for member in wheel.namelist()
+                if not member.endswith("/")
+                and (
+                    _license_member(member)
+                    or member
+                    in {
+                        info["dist_info"] + "/METADATA",
+                        info["dist_info"] + "/WHEEL",
+                    }
+                )
+            ]
+            for member in members:
+                destination = _asset_path(assets, relative + "/" + member)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(wheel.read(member))
+                if _license_member(member):
+                    license_files.append(relative + "/" + member)
+        manifest["packages"].append(
+            {
+                "name": name,
+                "version": info["version"],
+                "wheel": path.name,
+                "sha256": record["sha256"],
+                "source": record["source"],
+                "license_files": license_files,
+            }
+        )
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]
+    _check_dependencies(records, requires_dist, project["dependencies"])
     license_path = sudachi_license(cache, offline=offline)
-    target = assets / f"sudachipy-{required['sudachipy']}" / "LICENSE-Apache-2.0.txt"
+    target = assets / f"sudachipy-{records['sudachipy']['version']}" / "LICENSE-Apache-2.0.txt"
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(license_path, target)
     sudachi = next(item for item in manifest["packages"] if item["name"] == "sudachipy")
@@ -303,7 +280,6 @@ def receipts(
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
     write_json(assets / "manifest.json", manifest)
-    write_json(cache / "wheel-manifest.json", manifest)
     (assets / "SHA256SUMS.txt").write_text(
         "".join(f"{item['sha256']}  {item['wheel']}\n" for item in manifest["packages"]), "utf-8"
     )
@@ -311,21 +287,53 @@ def receipts(
         "Terrarium Tavern Android dependency receipts.\n"
         "METADATA and available license files are copied unchanged from the selected wheels.\n"
         "manifest.json records source evidence and any receipts-only verification limits.\n"
-        "The fixed v2.1.7 APK supplies dependency binaries, not the app's KohakuTerrarium source.\n"
-        "KohakuTerrarium remains pinned to 2.1.5 / e4fb517939ba07086481251717e888cb74dc19a4.\n"
+        "Native wheels come directly from Chaquopy or from locally compiled, pinned sources.\n"
         "SudachiPy's sdist omits a standalone license; its upstream Apache-2.0 text is included separately.\n"
         "These records describe technical provenance and do not resolve the licensing issues documented by the project.\n",
         "utf-8",
     )
-    # Gradle already provides the absolute --find-links directory. No index or ambient
-    # pip configuration can replace a pinned native wheel with a same-name remote one.
-    lines = ["--no-index", "--only-binary=:all:", "--require-hashes"]
-    lines.extend(
-        f"{item['name']}=={item['version']} --hash=sha256:{item['sha256']}" for item in manifest["packages"]
-    )
-    (cache / "requirements.txt").write_text("\n".join(lines) + "\n", "utf-8")
-    print(f"已生成 {len(wheels)} 个 wheel 的本地锁定清单与许可证资产：{assets}", flush=True)
     return manifest
+
+
+def receipts(cache: Path, records: dict, required: dict, *, offline: bool) -> None:
+    if {name: item["version"] for name, item in records.items()} != required:
+        raise ValueError("Android wheel 与当前依赖计划不一致")
+    # Old caches can contain differently built wheels with the same version. Give
+    # Gradle only the verified files and regenerate Python notices as one set.
+    assets = cache / "distribution-assets" / "third-party"
+    assets.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="receipts-", dir=cache) as work:
+        stage = Path(work)
+        manifest = _write_receipts(cache, records, stage / "third-party", offline=offline)
+        if (assets / "llama.cpp").is_dir():
+            shutil.copytree(assets / "llama.cpp", stage / "third-party" / "llama.cpp")
+        wheels = stage / "gradle-wheels"
+        wheels.mkdir()
+        lines = ["--no-index", "--only-binary=:all:", "--require-hashes"]
+        for item in manifest["packages"]:
+            filename = item["wheel"]
+            (wheels / filename).hardlink_to(cache / "wheels" / filename)
+            lines.append(f"{item['name']}=={item['version']} --hash=sha256:{item['sha256']}")
+        write_json(stage / "wheel-manifest.json", manifest)
+        (stage / "requirements.txt").write_text("\n".join(lines) + "\n", "utf-8")
+        # Roll back all generated inputs if a running Gradle process holds a file open.
+        targets = [assets, cache / "gradle-wheels", cache / "wheel-manifest.json", cache / "requirements.txt"]
+        published = []
+        try:
+            for target in targets:
+                old = stage / ("old-" + target.name)
+                if target.exists():
+                    target.rename(old)
+                published.append((target, old))
+                (stage / target.name).rename(target)
+        except OSError:
+            for target, old in reversed(published):
+                if target.exists():
+                    target.rename(stage / target.name)
+                if old.exists():
+                    old.rename(target)
+            raise
+    print(f"已生成 {len(records)} 个 wheel 的本地锁定清单与许可证资产：{assets}", flush=True)
 
 
 def _pip_environment() -> dict:
@@ -355,6 +363,7 @@ def _requirements_plan(cache: Path, native: dict) -> dict:
             "uv",
             "export",
             "--frozen",
+            "--offline",
             "--no-dev",
             "--no-emit-project",
             "--no-hashes",
@@ -365,38 +374,12 @@ def _requirements_plan(cache: Path, native: dict) -> dict:
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    environment = default_environment()
-    environment.update(
-        {
-            "sys_platform": "android",
-            "os_name": "posix",
-            "platform_system": "Android",
-            "platform_machine": "aarch64",
-            "python_version": "3.13",
-            "python_full_version": "3.13.7",
-        }
-    )
     selected = {}
-    for line in output.read_text("utf-8").splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        requirement = Requirement(line)
-        name = normalized(requirement.name)
-        if name in DROP or requirement.marker and not requirement.marker.evaluate(environment):
-            continue
-        if name == "kohakuterrarium":
-            if (
-                requirement.url
-                != "https://github.com/Kohaku-Lab/KohakuTerrarium/archive/e4fb517939ba07086481251717e888cb74dc19a4.zip"
-            ):
-                raise ValueError("KohakuTerrarium 固定源码地址已变化；先人工复核 Android 适配")
-            selected[name] = "2.1.5"
-        else:
-            versions = [item.version for item in requirement.specifier if item.operator == "=="]
-            if len(versions) != 1 or len(requirement.specifier) != 1:
-                raise ValueError(f"uv 导出项没有精确锁定：{line}")
-            selected[name] = versions[0]
-    selected.update(PYPI_OVERRIDES)
+    for name, requirement in _android_requirements(output.read_text("utf-8").splitlines()):
+        versions = [item.version for item in requirement.specifier if item.operator == "=="]
+        if len(versions) != 1 or len(requirement.specifier) != 1:
+            raise ValueError(f"uv 导出项没有精确锁定：{requirement}")
+        selected[name] = versions[0]
     selected.update({name: value["version"] for name, value in native.items()})
     (cache / "requirements-plan.txt").write_text(
         "".join(f"{name}=={version}\n" for name, version in sorted(selected.items())), "utf-8"
@@ -404,22 +387,30 @@ def _requirements_plan(cache: Path, native: dict) -> dict:
     return selected
 
 
-def _source_wheels(cache: Path, lock: dict, *, reuse_existing: bool) -> dict:
+def _source_wheels(cache: Path, lock: dict, *, reuse_existing: bool, offline: bool) -> dict:
     record_path = cache / "source-builds.json"
     previous = json.loads(record_path.read_text("utf-8"))["packages"] if record_path.exists() else {}
     records = {}
-    for name in sorted(SOURCE_BUILDS):
+    for name, version in SOURCE_BUILDS.items():
         package = lock[name]
-        version = "0.42.1" if name == "jieba" else "2.1.5"
         if package["version"] != version:
             raise ValueError(f"{name} 的固定版本已变化，请复核构建方法")
         source = source_record(package)
         path = cache / "wheels" / f"{name}-{version}-py3-none-any.whl"
         prior = previous.get(name)
-        if prior and prior["source"]["sha256"] == source["sha256"]:
+        if (
+            prior
+            and prior["version"] == version
+            and prior["wheel"] == path.name
+            and prior["source"]["sha256"] == source["sha256"]
+            and path.is_file()
+        ):
             verify(path, prior["sha256"])
+            wheel_record_valid(path)
             records[name] = prior
             continue
+        if offline:
+            raise ValueError(f"缺少匹配的 {name} 源码构建产物或记录，请运行完整 prepare.py")
         if path.exists() and reuse_existing:
             info = wheel_info(path)
             if info["name"] != name or info["version"] != version:
@@ -451,136 +442,57 @@ def _source_wheels(cache: Path, lock: dict, *, reuse_existing: bool) -> dict:
             "sha256": sha256(path),
             "source": origin,
         }
-        write_json(record_path, {"format": 1, "packages": {**previous, **records}})
+    if not offline:
+        write_json(record_path, {"format": 1, "packages": records})
     return records
 
 
-def _expected_pypi_wheel(cache: Path, lock: dict, name: str, version: str, filename: str) -> dict:
-    package = lock.get(name, {})
-    if package.get("version") == version:
-        matches = [
-            item for item in package.get("wheels", []) if Path(urlsplit(item["url"]).path).name == filename
-        ]
-        if matches:
-            item = matches[0]
-            return {
-                "url": item["url"],
-                "sha256": item["hash"].removeprefix("sha256:"),
-                "verified_by": "uv.lock",
-            }
-    # Android's explicit version overrides have no matching lock entry. Resolve only
-    # that immutable release and verify the selected filename against its official digest.
-    url = f"https://pypi.org/pypi/{name}/{version}/json"
-    metadata_path = cache / "pypi-metadata" / f"{name}-{version}.json"
-    if metadata_path.exists():
-        release = json.loads(metadata_path.read_text("utf-8"))
-    else:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            release = json.load(response)
-        write_json(metadata_path, release)
-    if normalized(release["info"]["name"]) != name or release["info"]["version"] != version:
-        raise ValueError(f"PyPI 固定版本元数据不匹配：{name}=={version}")
-    matches = [
-        item
-        for item in release["urls"]
-        if item["filename"] == filename and item["packagetype"] == "bdist_wheel"
+def _pypi_wheels(cache: Path, pending: dict[str, str], lock: dict, *, offline: bool) -> dict:
+    """Select the best target wheel from uv.lock, never from a scan of the shared cache."""
+    platforms = [ANDROID_TAG]
+    tags = [
+        *cpython_tags((3, 13), abis=["cp313"], platforms=platforms),
+        *compatible_tags((3, 13), interpreter="cp313", platforms=platforms),
     ]
-    if len(matches) != 1:
-        raise ValueError(f"PyPI 固定版本没有唯一的目标 wheel：{filename}")
-    item = matches[0]
-    return {"url": item["url"], "sha256": item["digests"]["sha256"], "verified_by": url}
-
-
-def _download_wheels(cache: Path, required: dict, records: dict, lock: dict) -> dict:
-    wheelhouse = cache / "wheels"
-    pending = {name: version for name, version in required.items() if name not in records}
-    for path in sorted(wheelhouse.glob("*.whl")):
-        info = wheel_info(path)
-        name, version = info["name"], info["version"]
-        if pending.get(name) != version:
-            continue
-        source = _expected_pypi_wheel(cache, lock, name, version, path.name)
-        verify(path, source["sha256"])
+    rank = {tag: index for index, tag in enumerate(tags)}
+    records = {}
+    for name, version in sorted(pending.items()):
+        candidates = []
+        for item in lock[name].get("wheels", []):
+            filename = Path(urlsplit(item["url"]).path).name
+            package, release, _, wheel_tags = parse_wheel_filename(filename)
+            matches = wheel_tags & rank.keys()
+            if matches and package == name and str(release) == version:
+                candidates.append((min(rank[tag] for tag in matches), filename, item))
+        if not candidates:
+            raise ValueError(f"uv.lock 中没有适合 Android ARM64 的 wheel：{name}=={version}")
+        _, filename, item = min(candidates)
+        digest = item["hash"].removeprefix("sha256:")
+        _fetch_wheel(cache, filename, item["url"], digest, offline=offline)
         records[name] = {
             "name": name,
             "version": version,
-            "wheel": path.name,
-            "sha256": source["sha256"],
-            "source": {"kind": "pypi-wheel", **source},
+            "wheel": filename,
+            "sha256": digest,
+            "source": {"kind": "pypi-wheel", "url": item["url"], "sha256": digest, "verified_by": "uv.lock"},
         }
-        del pending[name]
-    if not pending:
-        return records
-    request = cache / "download-requirements.txt"
-    request.write_text("".join(f"{name}=={version}\n" for name, version in sorted(pending.items())), "utf-8")
-    # Native/rebuilt packages are excluded from this request. --find-links alone
-    # would let an index race a local wheel with the same package/version/filename.
-    with tempfile.TemporaryDirectory(prefix="download-wheel-", dir=cache) as stage:
-        _pip(
-            [
-                "download",
-                "--no-deps",
-                "--only-binary=:all:",
-                "--platform",
-                ANDROID_TAG,
-                "--python-version",
-                "3.13",
-                "--abi",
-                "cp313",
-                "--implementation",
-                "cp",
-                "--find-links",
-                str(wheelhouse),
-                "--dest",
-                stage,
-                "-r",
-                str(request),
-            ],
-            cache / "download-wheels.log",
-        )
-        for path in sorted(Path(stage).glob("*.whl")):
-            info = wheel_info(path)
-            name, version = info["name"], info["version"]
-            if pending.get(name) != version:
-                raise ValueError(f"pip 返回了未请求的依赖：{path.name}")
-            source = _expected_pypi_wheel(cache, lock, name, version, path.name)
-            verify(path, source["sha256"])
-            destination = wheelhouse / path.name
-            if destination.exists():
-                verify(destination, source["sha256"])
-            temporary = destination.with_name(destination.name + ".part")
-            shutil.copyfile(path, temporary)
-            temporary.replace(destination)
-            records[name] = {
-                "name": name,
-                "version": version,
-                "wheel": path.name,
-                "sha256": source["sha256"],
-                "source": {"kind": "pypi-wheel", **source},
-            }
-            del pending[name]
-    if pending:
-        raise ValueError("pip 未提供完整的 Android wheel 清单：" + ", ".join(sorted(pending)))
     return records
 
 
-def prepare(
-    cache: Path, *, ndk: Path | None, jobs: int, reuse_existing: bool, prefer_pypi_native: bool
-) -> None:
-    from build_wheels import build, python_version
-
+def prepare(cache: Path, *, ndk: Path | None, jobs: int, reuse_existing: bool, offline: bool) -> None:
     python_version()
     cache = cache.resolve()
     cache.mkdir(parents=True, exist_ok=True)
-    alternative = {"markupsafe", "kohakuvault"} if prefer_pypi_native else set()
-    records = recover(cache, exclude=alternative)
-    records.update(build(cache, ndk=ndk, jobs=jobs, reuse_existing=reuse_existing))
-    required = _requirements_plan(cache, records)
     lock = locked_packages()
-    records.update(_source_wheels(cache, lock, reuse_existing=reuse_existing))
-    records = _download_wheels(cache, required, records, lock)
-    sudachi_license(cache, offline=False)
-    receipts(cache, records=records, offline=True, required=required)
+    records = chaquopy_wheels(cache, offline=offline)
+    records.update(
+        build(cache, ndk=ndk, jobs=jobs, reuse_existing=reuse_existing, offline=offline, lock=lock)
+    )
+    records.update(_source_wheels(cache, lock, reuse_existing=reuse_existing, offline=offline))
+    required = _requirements_plan(cache, records)
+    pending = {name: version for name, version in required.items() if name not in records}
+    records.update(_pypi_wheels(cache, pending, lock, offline=offline))
+    receipts(cache, records, required, offline=offline)
 
 
 if __name__ == "__main__":
@@ -594,19 +506,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reuse-existing-builds", action="store_true", help="显式复用已另行验证的本地编译 wheel"
     )
-    parser.add_argument(
-        "--prefer-pypi-native",
-        action="store_true",
-        help="MarkupSafe 3.0.4 与 KohakuVault 0.8.6 使用官方 PyPI Android wheel，其余恢复依赖仍来自固定 APK",
-    )
     args = parser.parse_args()
-    if args.receipts_only:
-        receipts(args.cache, offline=True)
-    else:
-        prepare(
-            args.cache,
-            ndk=args.ndk,
-            jobs=args.jobs,
-            reuse_existing=args.reuse_existing_builds,
-            prefer_pypi_native=args.prefer_pypi_native,
-        )
+    prepare(
+        args.cache,
+        ndk=args.ndk,
+        jobs=args.jobs,
+        reuse_existing=args.reuse_existing_builds,
+        offline=args.receipts_only,
+    )

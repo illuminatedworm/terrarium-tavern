@@ -7,7 +7,6 @@ import time
 from pathlib import Path
 
 import pytest
-from kohakuterrarium.testing.llm import ScriptedLLM
 
 from tavern.advisor.config import SYSTEM
 from tavern.advisor.context import runtime_config
@@ -20,6 +19,7 @@ from tavern.storage.store import Conflict, Store, dump, uid
 from tavern.storage.transfer import ExportSelection, export_package, import_package, read_package
 from tests.backend.test_advisor import Failure, ask, setup
 from tests.backend.test_card_author import ToolLLM
+from tests.support.model_transport import ScriptedLLM
 
 
 def test_independent_models_but_immutable_channel(tmp_path):

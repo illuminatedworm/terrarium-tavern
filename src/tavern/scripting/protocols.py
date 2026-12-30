@@ -3,6 +3,7 @@
 import copy
 import json
 from base64 import b64encode
+from dataclasses import dataclass
 
 from tavern.core.message_adapter import type_definition
 from tavern.scripting.image_content import anthropic_content, gemini_content, response_content
@@ -137,6 +138,21 @@ def response_input(messages, marker=None):
                 }
             )
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSchema:
+    """Function metadata exposed to chat providers. Custom tools retain their native form."""
+
+    name: str
+    description: str
+    parameters: dict
+
+    def to_api_format(self) -> dict:
+        return {
+            "type": "function",
+            "function": {"name": self.name, "description": self.description, "parameters": self.parameters},
+        }
 
 
 def definitions(tools):

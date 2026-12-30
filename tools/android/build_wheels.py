@@ -1,4 +1,4 @@
-"""Cross-compile the three missing CPython 3.13 Android wheels from locked sources."""
+"""Cross-compile the missing CPython 3.13 Android wheels from locked sources."""
 
 import argparse
 import hashlib
@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from recover_native import (
+from wheelhouse import (
     DEFAULT_CACHE,
     ROOT,
     download,
@@ -26,7 +26,7 @@ from recover_native import (
     write_json,
 )
 
-VERSIONS = {"tiktoken": "0.14.0", "sudachipy": "0.6.11", "pydantic-core": "2.41.5"}
+VERSIONS = {"tiktoken": "0.14.0", "sudachipy": "0.6.11", "pydantic-core": "2.41.5", "jiter": "0.17.0"}
 NDK_VERSION = "27.2.12479018"
 RUST_VERSION = "1.99.1"
 PREFIX_URL = "https://repo.maven.apache.org/maven2/com/chaquo/python/python/3.13.7/python-3.13.7-aarch64-linux-android.tar.gz"
@@ -93,7 +93,7 @@ def _unpack_source(archive: Path, destination: Path, name: str) -> tuple[Path, l
             source.extractall(destination, filter="data")
         patched = {}
         original_config = source.extractfile(top + "/pyproject.toml").read().decode("utf-8")
-        if name != "pydantic-core":
+        if name in {"tiktoken", "sudachipy"}:
             patched["pyproject.toml"] = _maturin_config(original_config, name).encode()
         if name == "sudachipy":
             original = source.extractfile(top + "/" + SUDACHI_LOADER).read().decode("utf-8")
@@ -195,7 +195,7 @@ def _environment(cache: Path, ndk: Path, prefix: Path, jobs: int) -> dict:
             "CC_aarch64-linux-android": str(linker),
             "AR_aarch64-linux-android": str(archive_tool),
             # Cargo's encoded form preserves paths containing spaces. The linker option
-            # aligns these three new libraries; it does not certify the entire APK for 16 KiB pages.
+            # aligns these libraries; it does not certify the entire APK for 16 KiB pages.
             "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(
                 ["-L", f"native={prefix}", "-C", "link-arg=-Wl,-z,max-page-size=16384"]
             ),
@@ -229,16 +229,23 @@ def build(
     jobs: int = 4,
     reuse_existing: bool = False,
     packages: list[str] | None = None,
+    offline: bool = False,
+    lock: dict | None = None,
 ) -> dict:
     python_version()
     cache = cache.resolve()
     wheelhouse = cache / "wheels"
-    wheelhouse.mkdir(parents=True, exist_ok=True)
-    lock = {normalized(p["name"]): p for p in tomllib.loads((ROOT / "uv.lock").read_text("utf-8"))["package"]}
+    if not offline:
+        wheelhouse.mkdir(parents=True, exist_ok=True)
+    if lock is None:
+        lock = {
+            normalized(p["name"]): p for p in tomllib.loads((ROOT / "uv.lock").read_text("utf-8"))["package"]
+        }
     record_path = cache / "native-builds.json"
     previous = json.loads(record_path.read_text("utf-8"))["packages"] if record_path.exists() else {}
     output = {}
     env = None
+    recipe = sha256(Path(__file__))
     for name, version in VERSIONS.items():
         if packages and name not in packages:
             continue
@@ -251,20 +258,28 @@ def build(
         }
         path = wheelhouse / f"{name.replace('-', '_')}-{version}-cp313-cp313-android_24_arm64_v8a.whl"
         prior = previous.get(name)
-        recipe = sha256(Path(__file__))
         rust_lock = Path(__file__).parent / "native-locks" / f"{name}-Cargo.lock"
         rust_lock_hash = sha256(rust_lock) if rust_lock.exists() else None
         if (
             prior
+            and prior["version"] == version
+            and prior["wheel"] == path.name
             and prior.get("recipe_sha256") == recipe
             and prior.get("rust_lock_sha256") == rust_lock_hash
             and prior["source"]["sha256"] == source_info["sha256"]
+            and path.is_file()
         ):
             verify(path, prior["sha256"])
             validate_payload(path, name)
             output[name] = prior
             print(f"复用已校验原生 wheel：{path.name}", flush=True)
             continue
+        # An explicit import has no proof of the recipe or Cargo.lock used to build it.
+        # Receipt renewal must never promote it (or a stale build) to a verified build.
+        if offline:
+            raise ValueError(
+                f"{name} 原生 wheel 缺失或构建记录与当前源码、脚本或 Cargo.lock 不符，请运行完整 prepare.py"
+            )
         if path.exists() and reuse_existing:
             info = wheel_info(path)
             if info["name"] != name or info["version"] != version:
@@ -342,7 +357,8 @@ def build(
         }
         write_json(source / "ANDROID_PATCHES.json", origin)
         write_json(record_path, {"format": 1, "packages": {**previous, **output}})
-    write_json(record_path, {"format": 1, "packages": {**previous, **output}})
+    if not offline:
+        write_json(record_path, {"format": 1, "packages": {**previous, **output}})
     return output
 
 
@@ -355,7 +371,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reuse-existing",
         action="store_true",
-        help="显式复用已另行验证的三个本地编译 wheel，仅检查元数据与 RECORD",
+        help="显式复用已另行验证的本地编译 wheel，仅检查元数据与 RECORD",
     )
     args = parser.parse_args()
     build(

@@ -70,7 +70,7 @@ client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
     with client.open("http://127.0.0.1:51273/api/health", timeout=1) as response:
         health = json.load(response)
-    sys.exit(0 if isinstance(health, dict) and health.get("runtime") == "KohakuTerrarium" else 1)
+    sys.exit(0 if isinstance(health, dict) and health.get("runtime") == "Terrarium Tavern" else 1)
 except (OSError, ValueError):
     sys.exit(1)
 PY

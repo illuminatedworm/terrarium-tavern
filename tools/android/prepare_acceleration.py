@@ -4,7 +4,7 @@ import json
 import shutil
 import tarfile
 
-from recover_native import download, sha256, verify, write_json
+from wheelhouse import download, sha256, verify, write_json
 
 LIBRARIES = (
     "libggml-base.so",

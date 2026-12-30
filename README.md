@@ -43,7 +43,7 @@
 
 ## 简介
 
-Terrarium Tavern 是基于 [Kohaku Terrarium](LICENSE/KohakuTerrarium.txt) 的本地角色扮演应用，兼容 SillyTavern 的部分角色卡与世界书格式。
+Terrarium Tavern 是本地优先的角色扮演应用，兼容 SillyTavern 的部分角色卡与世界书格式。
 
 你可以用一张角色卡开始故事，让剧情模型查阅设定、维护笔记，在上下文换窗时交接剧情。想尝试另一条路线时，可以从已保存的回复创建分支。
 
@@ -151,26 +151,20 @@ Windows 示例直连下载，省略 `-Proxy` 时与 Linux 一样沿用环境代�
 |:--|:--|
 | 前端 | Vue 3 · TypeScript · Vite |
 | 后端 | Python · FastAPI · SQLite |
-| Agent 基座 | Kohaku Terrarium |
+| 剧情运行时 | 酒馆内置的[模型循环、工具与回合管理](docs/design/story.md) |
 | 卡片脚本 | 桌面用 Playwright 驱动系统 Edge 或 Chrome，Android 使用独立进程中的 WebView |
 
 ## 许可与致谢
 
 本项目原创代码及随附原创资料采用 **[Terrarium Tavern 非商业许可 1.1](LICENSE/PROJECT_LICENSE.md)**，仅限非商业使用、修改和免费再分发，授权范围以许可全文为准。
 
-Kohaku Terrarium 及其他第三方组件保留各自许可，详见[许可范围](LICENSE/README.md)。当前依赖中的 GPL／AGPL 许可兼容性仍有待解决，见[许可审查与发行边界](docs/development/licensing.md)。
+第三方组件保留各自许可，详见[许可范围](LICENSE/README.md)和[许可审查与发行边界](docs/development/licensing.md)。
 
 特别感谢以下项目：
 
-- **[Kohaku Terrarium](https://github.com/Kohaku-Lab/KohakuTerrarium)** — Agent 运行基座
+- **[KohakuTerrarium](https://github.com/Kohaku-Lab/KohakuTerrarium)** — 酒馆早期版本的运行基础。感谢 Shih-Ying Yeh（KohakuBlueLeaf）和各位贡献者。
 - **SillyTavern** — 角色扮演工作流的参考
 - **MagVarUpdate** — MVU 核心
 - **Tavern Helper** — 脚本接口适配的参考
 
 其他组件及贡献者见[第三方声明](LICENSE/THIRD_PARTY_NOTICES.md)。
-
-<br>
-
-<div align="center">
-<sub>Powered by <b>KohakuTerrarium</b> · Copyright 2024–2026 Shih-Ying Yeh (KohakuBlueLeaf) and contributors</sub>
-</div>

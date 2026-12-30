@@ -1,10 +1,32 @@
-"""Inspect the production adapter/cache preparation path without dispatching HTTP."""
+"""Local model fixtures and request preparation without dispatching HTTP."""
 
 import json
 
 import httpx
 
 from tavern.core.message_adapter import adapt_messages
+from tavern.scripting.native_response import ChatResponse
+
+
+class ScriptedLLM:
+    """Record calls and consume one fixture per completion. Unexpected retries must fail."""
+
+    def __init__(self, replies: list[str]) -> None:
+        self.replies = iter(replies)
+        self.call_log: list[list[dict]] = []
+        self.call_count = 0
+
+    async def chat_complete(self, messages: list[dict], **kwargs) -> ChatResponse:
+        self.call_log.append(messages)
+        self.call_count += 1
+        try:
+            content = next(self.replies)
+        except StopIteration:
+            raise AssertionError("Unexpected model request") from None
+        return ChatResponse(content=content, finish_reason="stop", usage={}, model="fixture")
+
+    async def close(self) -> None:
+        pass
 
 
 async def request_payload(provider, messages, *, tools=None, **kwargs):

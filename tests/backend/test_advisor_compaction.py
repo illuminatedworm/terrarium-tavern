@@ -5,15 +5,15 @@ import json
 
 import httpx
 import pytest
-from kohakuterrarium.llm.base import ChatResponse
-from kohakuterrarium.testing.llm import ScriptedLLM
 
 from tavern.advisor.runtime import ConsultationRequest
 from tavern.core.models import SessionCreate
+from tavern.scripting.native_response import ChatResponse
 from tavern.search.retrieval_config import ModelProfile, Provider
 from tavern.storage.store import dump, uid
 from tests.backend.test_advisor import ask, setup
 from tests.backend.test_card_author import ToolLLM
+from tests.support.model_transport import ScriptedLLM
 
 
 async def test_resume_after_context_rejection_compacts_before_repeating_consultation(tmp_path):

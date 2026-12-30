@@ -1,0 +1,18 @@
+{
+  "cffi-1.17.1-0-cp313-cp313-android_24_arm64_v8a.whl": "09dc4a8ee1e51fec0d130421c40f19f74997fadd2144355585efa4436737b6aa",
+  "chaquopy_freetype-2.9.1-2-py3-none-android_21_arm64_v8a.whl": "7a8262dc69d1bbf7209b3b7576744743670bd5a8cba48c7d8f08c151943ccbc7",
+  "chaquopy_libcxx-180000-0-py3-none-android_24_arm64_v8a.whl": "811547210b01eefb0fb850fd35bd27b53a00a76b9466b8c03e049b7e8175004b",
+  "chaquopy_libffi-3.3-3-py3-none-android_24_arm64_v8a.whl": "86873c2f8e5e43b07b72233bf35e06ad8dae41ba98e0556202d61d00d7ad952f",
+  "chaquopy_libgfortran-4.9-0-py3-none-android_21_arm64_v8a.whl": "0b4caed1147f2a19707d4ba730afea57f7b8f2d8c046d8a48cf49377741c4604",
+  "chaquopy_libjpeg-1.5.3-1-py3-none-android_21_arm64_v8a.whl": "5555be57a2633fb5a3c0c810e89c8b705c471e3dabd95aa596fc7fdd48322728",
+  "chaquopy_libxml2-2.9.8-2-py3-none-android_21_arm64_v8a.whl": "f8a7adf4f565e4cec6add811a9886be2191e8214913987dce24a3bb522dcb4e3",
+  "chaquopy_libxslt-1.1.32-2-py3-none-android_21_arm64_v8a.whl": "0526c414fc0af6f02b9e922042c79e3aa0e3c28fe093de3a38d834755ffc2a27",
+  "chaquopy_libyaml-0.2.5-0-py3-none-android_24_arm64_v8a.whl": "77f594d82adf2a1baf5f8340324ef06b7f54b1b0725b7d9b4ce8367e270ad5a2",
+  "chaquopy_openblas-0.2.20-5-py3-none-android_21_arm64_v8a.whl": "1e8e67a4f9e2fcde384890678bafbf7ffefe7b2cb4887e5c2996ba7607f4324c",
+  "cryptography-42.0.8-1-cp313-cp313-android_24_arm64_v8a.whl": "26b8a65b249cb1b8e467931fc95e3144f07c569f847159a44308ddde8bfd309d",
+  "lxml-5.3.0-0-cp313-cp313-android_24_arm64_v8a.whl": "d509c438f9907e40afdf7a634abacd3b1750f58683b32dac2217ff9b48578e48",
+  "numpy-1.26.2-0-cp313-cp313-android_24_arm64_v8a.whl": "05db9adc14aa49f075a5ea5c59559c361e54efd926f321eddd3b37e2fd05b721",
+  "pillow-11.0.0-0-cp313-cp313-android_24_arm64_v8a.whl": "0d380685ae11d55ab6ac8152b1eb79999913c458f412fa50d7cc9157558bd174",
+  "pyyaml-6.0.3-0-cp313-cp313-android_24_arm64_v8a.whl": "d8de072bb9fe7b4606b776b118ed4ad1d04de3f43fa9acf6bf43ef10cf8970cb",
+  "regex-2024.9.11-0-cp313-cp313-android_24_arm64_v8a.whl": "274c2dd67720d49662be17eacb58ad693b040d6e392b2243d9bf3e4622050332"
+}

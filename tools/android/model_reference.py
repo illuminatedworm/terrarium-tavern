@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from recover_native import DEFAULT_CACHE, ROOT
+from wheelhouse import DEFAULT_CACHE, ROOT
 
 CACHE = DEFAULT_CACHE / "model-probe"
 QUERY = "北岸港口的守卫住在哪里？"

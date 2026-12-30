@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from recover_native import DEFAULT_CACHE, ROOT
+from wheelhouse import DEFAULT_CACHE, ROOT
 
 APP = "com.terrarium.tavern"
 DEV_APP = APP + ".dev"

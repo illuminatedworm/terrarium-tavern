@@ -301,7 +301,7 @@ class ChatGPTProvider(ModelTransport):
                     "cache_write_tokens": observed["cache_write_input_tokens"],
                     "raw_usage": copy.deepcopy(raw),
                 }
-                # Terrarium's numeric compatibility view is separate from the
+                # Keep the numeric compatibility view separate from the
                 # persisted billing evidence, where absent counters stay null.
                 self._last_usage = {
                     **billed,

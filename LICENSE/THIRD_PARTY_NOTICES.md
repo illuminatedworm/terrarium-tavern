@@ -7,11 +7,11 @@
 ## Kohaku Terrarium
 
 - 项目来源：[Kohaku-Lab/KohakuTerrarium](https://github.com/Kohaku-Lab/KohakuTerrarium)
-- 固定提交：`e4fb517939ba07086481251717e888cb74dc19a4`（2.1.5）
+- 历史依赖提交：`e4fb517939ba07086481251717e888cb74dc19a4`（2.1.5）
 - 版权所有：2024–2026 Shih-Ying Yeh（KohakuBlueLeaf）及贡献者。
 - 许可名称：**KohakuTerrarium License 1.0**。
 
-本项目将 Kohaku Terrarium 作为依赖安装，并在应用名称与可见署名中保留 Terrarium 标识。其代码继续适用上游许可；本仓库随附固定提交的[许可原文](KohakuTerrarium.txt)，上游发行内容中的许可及声明也须保留。
+感谢 KohakuTerrarium 为酒馆早期版本提供的运行基础。当前版本由酒馆独立实现模型传输与角色运行时，安装、测试和 Android 构建均不依赖该项目。保留历史署名和当时的[许可原文](KohakuTerrarium.txt)。
 
 ## MagVarUpdate
 
@@ -30,13 +30,7 @@
 
 ## Python 依赖及其许可
 
-以下组件由固定版本的 Kohaku Terrarium 引入，版本及依赖关系见 [uv.lock](../uv.lock)：
-
-- **pathspec 1.1.1**：MPL-2.0，上游路径忽略规则匹配依赖；许可原文随该依赖发行包保留。
-- **html2text 2025.4.15**：GPL-3.0-or-later，见[该版本许可](https://github.com/Alir3z4/html2text/blob/2025.4.15/COPYING)。上游网页读取工具直接导入并调用该库。
-- **PyMuPDF 1.28.2**：AGPL-3.0 或另行取得的商业许可，见[官方许可说明](https://pymupdf.readthedocs.io/en/latest/about.html#license-and-copyright)。上游 PDF 读取工具通过 `fitz` 导入并调用。依赖被安装不表示本项目或用户已取得商业许可。
-
-上述组件不能被本项目重新许可为仅限非商业用途。GPL／AGPL 对组合程序及分发的义务可能与本项目的非商业限制冲突，不能仅靠保留声明解决。这里记录来源与风险，不宣称本项目已完成兼容性确认；详见[许可审查与发行边界](../docs/development/licensing.md)。其他 Python 依赖仍适用各自许可。
+桌面 Python 依赖见 [uv.lock](../uv.lock)。Android 从同一份清单选择运行依赖，另从 [Chaquopy 官方仓库](https://chaquo.com/pypi-13.1/)取得适配 Android 的二进制包。各包保留各自许可。随附的来源、版本和许可文件见[依赖许可资产](../docs/development/android.md#依赖许可资产)。
 
 ## Office 文档解析
 

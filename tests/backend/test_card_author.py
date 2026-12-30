@@ -7,8 +7,6 @@ import zipfile
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from kohakuterrarium.llm.base import NativeToolCall
-from kohakuterrarium.testing.llm import ScriptedLLM
 from PIL import Image, PngImagePlugin
 
 from tavern.application.service import StoryService
@@ -17,9 +15,10 @@ from tavern.character.card_author_store import EditorStore
 from tavern.character.card_workflow import validate_document, validation_report
 from tavern.character.cards import export_card, parse_card
 from tavern.core.models import CardAuthorRequest, SessionCreate
-from tavern.scripting.native_response import ResponseCompletion
+from tavern.scripting.native_response import NativeToolCall, ResponseCompletion
 from tavern.storage.store import Conflict, Store
 from tavern.story.context import compile_window
+from tests.support.model_transport import ScriptedLLM
 
 
 def fixture():

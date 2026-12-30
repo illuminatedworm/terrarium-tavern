@@ -2383,10 +2383,10 @@ async def test_provider_sends_complete_request_without_preflight_estimate(story,
     captured = []
     provider = await make_provider(settings, captured.append)
     try:
-        assert await provider._recover_from_overflow([], None) is None
         messages = [{"role": "user", "content": "history " * 12000}]
         response = await provider.chat_complete(messages)
         assert response.content == "ok"
+        assert len(requests) == 1
         assert requests[0]["messages"] == messages
     finally:
         await provider.close()
@@ -2399,7 +2399,6 @@ async def test_responses_forced_rollover_tool_choice_matches_protocol(story):
     settings.kemini.enabled = True
     provider = await make_provider(settings)
     try:
-        assert await provider._recover_from_overflow([], None) is None
         tools = [{"type": "function", "function": {"name": "new_context", "parameters": {"type": "object"}}}]
         provider.operation_purpose = "narrative"
         payload = await request_payload(

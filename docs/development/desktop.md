@@ -17,6 +17,10 @@
 
 日常用 `build.ps1` / `build.sh` 构建界面，用 `run-dev.ps1` / `run-dev.sh` 启动开发模式。直接在终端调用 `npm` 时，版本由该终端的 PATH 决定；需要固定版本时使用 `desktop-dev/node/` 中的 npm。
 
+## 服务身份
+
+`GET /api/health` 的 `runtime` 为 `Terrarium Tavern`。Windows 和 Linux 的开发启动与停止脚本用该值识别酒馆进程，不能只凭端口判断。升级前先用旧版本的脚本停止旧服务。
+
 ## 系统浏览器
 
 桌面窗口、剧情脚本、制卡 agent 的本地验证和卡片模块打包，都通过 Playwright 使用系统安装的 Microsoft Edge 或 Google Chrome 稳定版。源码安装和便携包都不下载、不分发 Chromium、Headless Shell、FFmpeg 或 WinLDD；浏览器测试也使用同一选择入口。
@@ -64,7 +68,7 @@
 
 - 从 `uv.lock` 冻结导出带哈希的依赖，在新的临时目录安装，并独立构建应用 wheel，不复制当前开发环境。Python 原始下载在使用前检查固定的 SHA-256，校验失败时保留文件并报错。
 - 浏览器由目标机器提供，包内清单记录 `browsers.source=system` 和支持的稳定版渠道。构建不启动、不复制浏览器，也不接受旧的 `--browser-cache` 参数；已有的 Playwright 缓存不会被修改或清理。成品不复制个人浏览器资料目录，首次启动也不会补下载浏览器组件。受控窗口、卡片脚本与模块打包共用浏览器选择规则，后台使用所选浏览器的无头模式。
-- 只在新安装的临时运行时中，按已核对的包名与路径裁剪：依赖测试、基准文件、Jieba 的 Paddle／词性标注／关键词提取模块和 Jython pickle、Magika 命令行程序、PyMuPDF 的 C/C++ 开发资源。中文词典、HMM 概率代码、运行模块、模型和第三方许可保留，并同步更新受影响的 `.dist-info/RECORD`。开发环境和源码包不裁剪。Office 仍使用 MarkItDown 转换。
+- 只在新安装的临时运行时中，按已核对的包名与路径裁剪：依赖测试、基准文件、Jieba 的 Paddle／词性标注／关键词提取模块和 Jython pickle、Magika 命令行程序。中文词典、HMM 概率代码、运行模块、模型和第三方许可保留，并同步更新受影响的 `.dist-info/RECORD`。开发环境和源码包不裁剪。Office 仍使用 MarkItDown 转换。
 - 包内保留运行时与依赖许可、`uv.lock`、依赖清单、运行时来源和逐文件校验清单；归档旁生成 SHA-256。源码包由 `tools/package_release.py` 单独生成。
 
 **日文词典**：桌面依赖不安装 `SudachiDict-core`，`SudachiPy` 固定为 0.6.11。
@@ -85,7 +89,7 @@ Linux 包面向 Ubuntu 22.04/24.04、Debian 12 x64 等 glibc 发行版，不支�
 在目标平台运行 `tools/verify_release.py <归档路径>`。
 
 - 源码包验证会重新安装开发依赖。
-- 便携包验证不联网安装，使用解压后的 Python、Playwright 自带的 Node 驱动和系统 Edge/Chrome，检查：包内无浏览器组件、文件哈希、符号链接、应用来源、基础包不含 torch、浏览器执行、依赖 RECORD 一致性、无词典时中英文分词正常且日文明确报错、Office 转换、PDF 读写、隔离数据目录启动、拒绝重复启动、正常关停与备份恢复。
+- 便携包验证不联网安装，使用解压后的 Python、Playwright 自带的 Node 驱动和系统 Edge/Chrome，检查：包内无浏览器组件、文件哈希、符号链接、应用来源、基础包不含 torch、浏览器执行、依赖 RECORD 一致性、无词典时中英文分词正常且日文明确报错、Office 转换、隔离数据目录启动、拒绝重复启动、正常关停与备份恢复。
 - Windows 验证会从 PATH 中去掉开发用的 Python/Node/uv；Linux 验证使用标准系统命令目录。
 - 便携启动、构建和验证都会清除继承的 `PLAYWRIGHT_NODEJS_PATH` 和 `PLAYWRIGHT_BROWSERS_PATH`，确保使用锁定 Playwright 自带的驱动与系统浏览器。隔离的发行验证使用 `auto` 选择，不继承开发环境的 `TAVERN_` 设置。
 - 验证目录、报告和日志位于受忽略的 `.cache/` 下，不使用个人数据。

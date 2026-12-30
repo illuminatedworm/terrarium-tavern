@@ -1,15 +1,15 @@
-"""Four HTTP protocols behind the same Terrarium chat/tool contract."""
+"""Shared chat, streaming and tool calls across the four model protocols."""
 
 import asyncio
 import copy
 import hashlib
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
+from dataclasses import dataclass, replace
 
 import httpx
-from kohakuterrarium.llm.base import BaseLLMProvider, ChatResponse, LLMConfig, NativeToolCall
 from openai import AsyncOpenAI
 
 from tavern.core.async_io import call_hook, run_io, settled_call
@@ -38,6 +38,8 @@ from tavern.scripting.image_content import request_preview
 from tavern.scripting.model_stream import StreamState
 from tavern.scripting.native_response import (
     RESPONSE_CALLS,
+    ChatResponse,
+    NativeToolCall,
     attachment,
     completion_message,
     prepare_messages,
@@ -60,13 +62,17 @@ from tavern.scripting.sent_breakpoints import APIS, FIELD, SentBreakpoints, mark
 from tavern.scripting.sse import stream_events
 
 
-class ModelTransport(BaseLLMProvider):
+@dataclass(frozen=True, slots=True)
+class GenerationConfig:
+    model: str
+    temperature: float | None
+    max_tokens: int
+
+
+class ModelTransport:
     def __init__(self, settings, key, capture=None, *, http_client=None, request_context=None):
-        super().__init__(
-            LLMConfig(
-                model=settings.model, temperature=settings.temperature, max_tokens=settings.reply_tokens
-            )
-        )
+        self.config = GenerationConfig(settings.model, settings.temperature, settings.reply_tokens)
+        self._last_tool_calls: list[NativeToolCall] = []
         self.settings, self.key, self.capture = settings, key, capture
         self._http = (
             http_client
@@ -113,10 +119,10 @@ class ModelTransport(BaseLLMProvider):
             )
         return self._genai
 
-    async def chat_complete(self, messages, **kwargs):
+    async def chat_complete(self, messages: list[dict], **kwargs) -> ChatResponse:
         with self._failure_debug.operation(self) as capture:
             try:
-                result = await super().chat_complete(messages, **kwargs)
+                result = await self._complete_chat(messages, **kwargs)
                 if capture is not None and result.finish_reason in ("length", "content_filter"):
                     capture.error_type = "IncompleteResponse"
                 return result
@@ -126,10 +132,16 @@ class ModelTransport(BaseLLMProvider):
             finally:
                 await self._finish_unobserved_request(cancelled=True)
 
-    async def chat(self, messages, **kwargs):
+    async def chat(self, messages: list[dict], *, stream: bool = True, **kwargs) -> AsyncIterator[str]:
         with self._failure_debug.operation(self):
             try:
-                async with aclosing(super().chat(messages, **kwargs)) as chunks:
+                self._last_tool_calls = []
+                # This flag selects how the caller consumes the reply. The configured
+                # request mode still controls streaming on the wire.
+                if not stream:
+                    yield (await self._complete_chat(messages, **kwargs)).content
+                    return
+                async with aclosing(self._stream_chat(messages, **kwargs)) as chunks:
                     async for chunk in chunks:
                         yield chunk
             except Exception as error:
@@ -158,13 +170,18 @@ class ModelTransport(BaseLLMProvider):
             if cancellation is not None:
                 raise cancellation
 
-    async def _recover_from_overflow(self, current, state):
-        return None
+    @property
+    def last_tool_calls(self) -> list[NativeToolCall]:
+        return self._last_tool_calls
 
     @property
-    def last_usage(self):
-        # Terrarium's numeric accounting cannot add None. Preserve the real values
-        # separately for the application's usage event and keep raw evidence.
+    def last_assistant_extra_fields(self) -> dict:
+        return self._last_assistant_extra_fields
+
+    @property
+    def last_usage(self) -> dict:
+        # Existing callers add cache counters. Preserve unknown values separately
+        # in usage_history and the raw response used for metering.
         return {
             **self._last_usage,
             "cached_tokens": self._last_usage.get("cached_tokens") or 0,
@@ -193,12 +210,7 @@ class ModelTransport(BaseLLMProvider):
             return self
         clone = copy.copy(self)
         clone.settings = self.settings.model_copy(deep=True, update={"model": name})
-        clone.config = (
-            self.config.model_copy(update={"model": name})
-            if hasattr(self.config, "model_copy")
-            else copy.copy(self.config)
-        )
-        clone.config.model = name
+        clone.config = replace(self.config, model=name)
         clone.capability_key = capability_key(clone.settings, self.key)
         clone._last_tool_calls, clone._last_usage, clone._last_assistant_extra_fields, clone.usage_history = (
             [],

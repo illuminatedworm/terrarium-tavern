@@ -21,6 +21,23 @@ def response_arguments(item: dict) -> str:
     return item["arguments"]
 
 
+@dataclass(frozen=True, slots=True)
+class NativeToolCall:
+    """Keep the wire arguments intact until the owning role validates the whole batch."""
+
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChatResponse:
+    content: str
+    finish_reason: str
+    usage: dict
+    model: str
+
+
 @dataclass(frozen=True)
 class ResponseCompletion:
     action: Literal["tools", "continue", "end", "incomplete"]
