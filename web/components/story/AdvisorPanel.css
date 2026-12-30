@@ -475,13 +475,13 @@
   font-size: var(--fs-2xs);
 }
 .advisor-empty {
-  padding: 24px 0 12px;
+  padding: 12px 0 4px;
 }
 .advisor-empty > svg {
   width: 38px;
   height: 38px;
   color: var(--accent);
-  margin-bottom: 12px;
+  margin-bottom: 6px;
 }
 .advisor-empty h3 {
   font-size: var(--fs-lg);
@@ -491,7 +491,7 @@
 .advisor-empty p {
   color: var(--text-muted);
   font-size: var(--fs-sm);
-  margin: 0 0 22px;
+  margin: 0 0 16px;
 }
 .advisor-questions {
   display: grid;
@@ -499,23 +499,33 @@
   gap: 8px;
 }
 .advisor-questions button {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+  display: grid;
+  align-content: center;
+  min-width: 0;
   text-align: left;
-  gap: 4px;
+  gap: 3px 8px;
   background: rgb(255 255 255 / 0.025);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  padding: 11px 9px;
-  color: var(--text-secondary);
+  padding: 9px 8px;
+  color: var(--text-primary);
   font-size: var(--fs-sm);
   text-wrap: balance;
 }
-.advisor-questions button svg {
-  width: 14px;
-  height: 14px;
-  color: var(--text-muted);
+.advisor-questions button span {
+  font-weight: 600;
+}
+.advisor-questions button small {
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+}
+.advisor-questions button:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 42px;
 }
 .advisor-questions button:hover:not(:disabled),
 .advisor-compose-tools > button:hover:not(:disabled),
@@ -562,9 +572,6 @@
 @container advisor (max-width: 315px) {
   .advisor-empty .advisor-questions button {
     padding-inline: 6px;
-  }
-  .advisor-empty .advisor-questions svg {
-    display: none;
   }
 }
 @container advisor (max-width: 263px) {
