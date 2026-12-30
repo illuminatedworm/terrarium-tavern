@@ -81,6 +81,7 @@ TYPES = {
             MessageType(name, label, "tavern_" + name, True, True)
             for name, label in (
                 ("turn_instruction", "本轮额外要求"),
+                ("ending", "尾声专用协议补丁"),
                 ("regenerate_instruction", "重生成要求"),
                 ("turn_variable_instruction", "本轮变量要求"),
                 ("roleplay_draft", "本轮正文草稿"),
@@ -152,6 +153,7 @@ SCOPES = {
             "regenerate_instruction",
             "turn_variable_instruction",
             "roleplay_draft",
+            "ending",
             "turn_commit",
             "context_status",
             "context_budget",
@@ -267,7 +269,12 @@ def default_rule(name, api, lane="story"):
         # Anthropic disallows a content-bearing system message after assistant
         # prose or immediately before the next user input. Keep the choice in
         # the public defaults so explicit conversation mappings still win.
-        after_reply = lane == "story" and name in {"roleplay_draft", "turn_commit", "reply_correction"}
+        after_reply = lane == "story" and name in {
+            "roleplay_draft",
+            "turn_commit",
+            "reply_correction",
+            "ending",
+        }
         role = "user" if api == "gemini" or (api == "anthropic" and after_reply) else "system"
     elif role == "developer" and api in ("anthropic", "gemini"):
         role = "system"

@@ -113,6 +113,8 @@ Content-Type: application/json
 
 | 操作 | 请求与返回 |
 |---|---|
+| `PUT /api/sessions/{sid}/story/ending` | 必填 `expected_revision` 和 `action`。进入 `enter` 和保存期待 `wishes` 时传完整 `wishes`（默认空，最多 16000 字）与 `extended`（提高额度，默认 false）。另有 `dismiss` 暂不落幕、`return` 放弃草稿、`leave` 退出尾声、`seal` 永久封笔。返回新 `revision` |
+| `POST /api/sessions/{sid}/turns` | `write_ending` 默认 false。true 时须处于尾声，使用 send、空正文，`ooc` 可传答复或修改意见，不允许授权改变量或设定。沿用回合幂等、取消、事件和续接。只提交尾声资料时 `committed` 带 `ending_only: true`，原消息节点不变 |
 | `POST /api/turns/{tid}/review` | `accept` 必须是 JSON 布尔值。`true` 提交整轮，`false` 拒绝并终止该草稿。缺失、数字或字符串返回 422，保留待审核状态 |
 | `PUT /api/cards/{cid}/permission` | `enabled` 必须是布尔值。建议带 `expected_revision`，过期返回 409。只修改书架卡，已有故事不受影响 |
 | `PUT /api/sessions/{sid}/script-permission` | 必填 `enabled` 和 `expected_revision`，仅修改当前故事。`changes_only=true` 返回新修订号和权限 |
@@ -325,11 +327,11 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 
 | 格式 | 当前版本 |
 |---|---|
-| 数据库 schema | **51** |
+| 数据库 schema | **52** |
 | 设置文档 | **30** |
-| 剧情快照 `story.version` | **4**（handoff 由模型维护，不含章节手工标记） |
-| 个人数据包 | **29** |
-| 剧情回合续接进度 | **14** |
+| 剧情快照 `story.version` | **5**（可选尾声资料，兼容版本 4） |
+| 个人数据包 | **30** |
+| 剧情回合续接进度 | **15** |
 | 剧情上下文账本 | **13** |
 
 整轮重试从 schema 9 开始。缺少可恢复回合结构的旧数据库会在写入前给出处理说明。对可升级的数据库，程序先备份，再迁移已有的分支、回合及快照。旧数据包预览会列出格式过旧的故事和同包可导入的资料。快照版本 1 的自由文本 handoff 与版本 2 的开发数据需要用对应旧版读取。
@@ -390,6 +392,7 @@ ZIP 只包含 `dataset.json` 和 `blobs/<sha256>`。清单格式为 `terrarium-t
 - **49** 在剧情事件索引中计算可清理的字节数，存储预览和空闲清理可按回合汇总。增加游玩与制卡 agent 用量、回合变更、媒体操作和参考文件引用的索引。事件内容与序号、清理口径、设置和个人数据包格式不变。
 - **50** 为制卡对话列表、附件信息、任务续接关系和撤销版本建立索引。读取工作区时按需提取任务信息，草稿、历史、待续进度和个人数据包格式不变。
 - **51** 为书架和对话列表建立表达式索引，复用角色简介、变量标记和头像来源。资源表或素材声明超过 4 KiB 时仍读取完整原文。书架改名、对话冻结的头像和原卡删除后的名称沿用原有规则。设置、剧情和个人数据包格式不变。
+- **52** 引入 `sessions.sealed_at`（Unix 秒，未封笔为 null）。剧情快照版本 5 可含 `story.ending`，版本 4 读取时按没有尾声处理。续接进度版本 15 保留仅提交尾声的结束标记。个人数据包版本 30 携带作品及封笔状态。旧对话不自动进入尾声。
 
 ### 设置格式变更
 

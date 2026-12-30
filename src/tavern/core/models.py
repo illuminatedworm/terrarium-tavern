@@ -245,6 +245,7 @@ class TurnRequest(BaseModel):
     regenerate_include_reply: bool = False
     replacement_text: str | None = None
     resume_turn_id: str | None = None
+    write_ending: bool = Field(default=False, strict=True)
 
     @field_validator("ooc")
     @classmethod

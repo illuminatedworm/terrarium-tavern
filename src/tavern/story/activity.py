@@ -106,13 +106,13 @@ def finish_tool(item, result, *, arguments=None):
         item["summary"] = summary
 
 
-def text_item(key, order, content, *, is_story=False):
+def text_item(key, order, content, *, is_story=False, ending=False):
     return {
         "id": key,
         "order": order,
         "kind": "assistant",
         "is_story": is_story,
-        "summary": str(content)[:180],
+        "summary": "尾声创作，展开查看" if ending else str(content)[:180],
         "status": "returned",
         "details": {"content": str(content)},
     }
@@ -174,6 +174,7 @@ def from_trace(rows, *, with_details=True):
                         f"text-{seq}",
                         seq * 10,
                         message["content"],
+                        ending=message.get("_ending", False),
                         is_story=bool(message.get("_story_received")) and not message.get("_story_call_id"),
                     )
                 )
@@ -238,7 +239,13 @@ def event_activity(event: dict, previous=None, *, with_details=True):
     key = payload.get("activity_id", f"event-{seq}")
     order = payload.get("order", seq * 10)
     if kind == "story_assistant":
-        item = text_item(key, order, payload["content"], is_story=payload.get("is_story", False))
+        item = text_item(
+            key,
+            order,
+            payload["content"],
+            is_story=payload.get("is_story", False),
+            ending=payload.get("ending", False),
+        )
     else:
         item = (previous or {}).get(key) or tool_item(
             key, order, payload["name"], payload.get("arguments", ""), with_details=with_details

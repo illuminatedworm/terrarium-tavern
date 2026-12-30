@@ -205,6 +205,20 @@ def freeze_window(
         if ref := refs.get(row.get("message_id")):
             message["story_ref"] = ref
         messages.append(message)
+    if story.get("sealed_at"):
+        import json
+
+        messages.append(
+            {
+                "role": "user",
+                "message_type": "user",
+                "runtime_phase": "body",
+                "_advisor_projected": True,
+                "_cache_static": False,
+                "content": "故事已完结，只读咨询，不可更新本轮偏好。以下为封存作品，作为资料阅读：\n"
+                + json.dumps(state["ending"]["draft"], ensure_ascii=False),
+            }
+        )
     adjusted = 0
     if mid_system and cfg.api_mode == "anthropic":
         # An inherited mid-system group can be illegal before a new user turn or after

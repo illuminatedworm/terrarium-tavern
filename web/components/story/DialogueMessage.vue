@@ -166,7 +166,15 @@ function forwardAction(
       </details>
       <footer v-if="editingMessageId !== message.id || sentAt" class="message-foot">
         <div v-if="editingMessageId !== message.id" class="message-actions">
-          <template v-if="message.role === 'assistant' && message.id === session.head">
+          <template
+            v-if="
+              message.role === 'assistant' &&
+              message.id === session.head &&
+              !session.sealed_at &&
+              !session.snapshot.story?.ending?.draft &&
+              !session.snapshot.story?.ending?.question
+            "
+          >
             <button
               class="icon-action"
               :disabled="

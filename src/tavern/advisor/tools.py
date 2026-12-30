@@ -156,9 +156,11 @@ SPECS.update(
 )
 
 
-def definitions(*, novel=False, legacy=False, channels=()):
+def definitions(*, novel=False, legacy=False, channels=(), sealed=False):
     result = []
     for name, (model, description) in SPECS.items():
+        if sealed and name == "update_turn_preference":
+            continue
         if not novel and name in NOVEL_SPECS:
             continue
         if legacy and name == "read_lore_full":

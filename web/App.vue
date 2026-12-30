@@ -51,6 +51,7 @@ import { storyMediaKey } from './lib/media';
 import InlineMessageEditor from './components/story/InlineMessageEditor.vue';
 import MessageOoc from './components/story/MessageOoc.vue';
 import ConversationRail from './components/story/ConversationRail.vue';
+import EndingPanel from './components/story/EndingPanel.vue';
 import DialogueTools from './components/story/DialogueTools.vue';
 import ExpandableTextarea from './components/common/ExpandableTextarea.vue';
 import PromptField from './components/common/PromptField.vue';
@@ -102,6 +103,7 @@ import type {
   OrphanDraft,
   Session,
   SessionSummary,
+  StoryEnding,
   StoryMessageRecord,
   TurnRecord,
   Worldbook,
@@ -452,7 +454,10 @@ const composerHeight = ref(0);
 let composerObserver: ResizeObserver | undefined;
 watch(composer, (element, previous) => {
   if (previous) composerObserver?.unobserve(previous);
-  if (!element) return;
+  if (!element) {
+    composerHeight.value = 0;
+    return;
+  }
   composerObserver ??= new ResizeObserver(() => {
     if (composer.value) composerHeight.value = composer.value.offsetHeight;
   });
@@ -548,7 +553,61 @@ const storyLocked = computed(
     !!editingMessageId.value ||
     activeTurn.value?.status === 'awaiting_review',
 );
-const notesLocked = computed(() => storyLocked.value || contextBusy.value || switchingVersion.value);
+const ending = computed<StoryEnding | undefined>(() => session.value?.snapshot.story?.ending);
+const readingEnding = computed(() => !!(ending.value?.draft || ending.value?.question));
+const sealed = computed(() => !!session.value?.sealed_at);
+const endingLabel = computed(() =>
+  sealed.value
+    ? '阅读结局'
+    : ending.value?.question
+      ? '答复剧情模型'
+      : readingEnding.value
+        ? '结局草稿'
+        : ending.value?.active
+          ? '尾声'
+          : '走向结局',
+);
+const savingEnding = ref(false);
+const notesLocked = computed(
+  () =>
+    storyLocked.value || contextBusy.value || switchingVersion.value || sealed.value || readingEnding.value,
+);
+async function changeEnding(action: string, wishes = '', extended = false) {
+  if (savingEnding.value || storyLocked.value) return;
+  const { id, revision } = openStory();
+  savingEnding.value = true;
+  try {
+    await guarded(async () => {
+      await viewApi(
+        '/sessions/' + id + '/story/ending',
+        { action, expected_revision: revision, wishes, extended },
+        'PUT',
+      );
+      const updated: Session = await viewApi('/sessions/' + id + '?reader=true');
+      applyFullSession(updated);
+      if (activeTurn.value?.request.write_ending) turns.clearTurn();
+      const summary = sessions.value.find((s) => s.id === id);
+      if (summary) Object.assign(summary, { revision: updated.revision, sealed_at: updated.sealed_at });
+      if (action !== 'wishes' && panel.value === 'ending') panel.value = '';
+    });
+  } finally {
+    savingEnding.value = false;
+  }
+}
+async function writeEnding(message: string) {
+  const token = viewScope.current();
+  if ((await turns.writeEnding(message)) && viewScope.owns(token)) {
+    panel.value = '';
+    storyView.value = 'dialogue';
+  }
+}
+watch(
+  () => activeTurn.value?.status,
+  (status, previous) => {
+    if (status === 'committed' && activeTurn.value?.request.write_ending && previous && !panel.value)
+      panel.value = 'ending';
+  },
+);
 const {
   eligibleCacheReplies,
   cacheBreakpointBusy,
@@ -589,6 +648,7 @@ const mvuPanel = computed(() => {
 const scriptPermissionBusy = ref(false);
 const scriptPermissionDisabled = computed(
   () =>
+    sealed.value ||
     busy.value ||
     scriptPermissionBusy.value ||
     contextBusy.value ||
@@ -1239,6 +1299,7 @@ async function saveOptions(draft: SessionOptionsDraft) {
 async function frameAction(method: string, args: any, resolve: (v: any) => void, reject: (e: any) => void) {
   const token = viewScope.current();
   try {
+    if (sealed.value && method !== 'log') throw Error('故事已完结，无法再输入。');
     if (method === 'visual-input') {
       input.value = appendVisualInput(input.value, args.text);
       resolve(null);
@@ -1646,6 +1707,9 @@ useTimedError(error);
               >
                 <Icon name="search" /><span class="tool-label">搜索对话</span>
               </button>
+              <button :aria-label="endingLabel" :title="endingLabel" @click="panel = 'ending'">
+                <Icon name="feather" /><span class="tool-label">{{ endingLabel }}</span>
+              </button>
               <button aria-label="窗口与笔记" title="窗口与笔记" @click="panel = 'context-management'">
                 <Icon name="notebook" /><span class="tool-label">窗口与笔记</span>
               </button>
@@ -1670,6 +1734,31 @@ useTimedError(error);
             </div>
           </div>
         </header>
+        <div v-if="ending?.active" class="ending-bar" :class="{ sealed }">
+          <Icon :name="sealed ? 'book' : 'feather'" :size="16" />
+          <span>{{
+            sealed
+              ? '已完结'
+              : busy && activeTurn?.request.write_ending
+                ? '正在撰写结局…'
+                : readingEnding
+                  ? '尾声 · 等待审阅'
+                  : ending.invitation === 'shown'
+                    ? '故事已至可以落幕之处'
+                    : '尾声 · 可以只发场外消息商量结局'
+          }}</span>
+          <button
+            v-if="ending.invitation === 'shown' && !readingEnding"
+            class="quiet"
+            :disabled="storyLocked || savingEnding"
+            @click="changeEnding('dismiss')"
+          >
+            再留一会儿
+          </button>
+          <button class="ending-open" @click="panel = 'ending'">
+            {{ readingEnding ? endingLabel : '撰写结局' }}<Icon name="arrow-right" :size="15" />
+          </button>
+        </div>
         <div v-if="!session.channel_origin" class="channel-notice" role="status">
           <span>此旧对话需要确认渠道归属，确认后不可跨渠道更改。</span>
           <button @click="classifyChannel('standard')">归入普通 API</button>
@@ -1719,7 +1808,10 @@ useTimedError(error);
             @pointerdown="grabScrollbar"
             @keydown="readingPinned = false"
           >
-            <div v-if="runtimeCacheBreakpoints && !cacheBreakpointId" class="cache-breakpoint-fallback">
+            <div
+              v-if="!sealed && runtimeCacheBreakpoints && !cacheBreakpointId"
+              class="cache-breakpoint-fallback"
+            >
               <button
                 class="cache-breakpoint-dot"
                 :class="{ manual: !session.cache_breakpoint_auto }"
@@ -1760,7 +1852,7 @@ useTimedError(error);
                   :session-id="session.id"
                   :preview-chars="activeSettings.lore_preview_chars"
                   :show-title="activeSettings.lore_injection_title !== false"
-                  :removable="!pendingVisible"
+                  :removable="!pendingVisible && !sealed && !readingEnding"
                   :disabled="storyLocked || removingLore"
                   @remove="removeLore"
                 />
@@ -1773,7 +1865,7 @@ useTimedError(error);
                   :session="session"
                   :name="name"
                   :portrait-src="storyPortrait"
-                  :runtime-cache-breakpoints="runtimeCacheBreakpoints"
+                  :runtime-cache-breakpoints="runtimeCacheBreakpoints && !sealed"
                   :cache-eligible="eligibleCacheReplies.has(message.id)"
                   :cache-breakpoint-id="cacheBreakpointId"
                   :cache-breakpoint-busy="cacheBreakpointBusy"
@@ -1784,7 +1876,7 @@ useTimedError(error);
                   :regenerating-id="regeneratingId"
                   :busy="busy"
                   :switching-version="switchingVersion"
-                  :editable="editableMessageIds.has(message.id)"
+                  :editable="!sealed && !readingEnding && editableMessageIds.has(message.id)"
                   :editing-message-id="editingMessageId"
                   :saving-edit="savingMessageEdit"
                   v-model:editing-message-text="editingMessageText"
@@ -1798,6 +1890,10 @@ useTimedError(error);
                   @switch-version="switchReplyVersion"
                   @action="frameAction"
                 />
+                <aside v-for="(exchange, i) in message.ending_exchanges" :key="i" class="ending-exchange">
+                  <p v-if="exchange.player"><b>你 · 场外</b>{{ exchange.player }}</p>
+                  <p v-if="exchange.reply" class="ending-reply"><b>剧情模型 · 场外</b>{{ exchange.reply }}</p>
+                </aside>
               </template>
               <template #pending>
                 <template v-if="pendingVisible">
@@ -1835,7 +1931,10 @@ useTimedError(error);
                           :breaks="true"
                         />
                         <MessageOoc v-if="visiblePendingInput.ooc" :text="visiblePendingInput.ooc" />
-                        <footer v-if="retryableTurn" class="message-foot">
+                        <footer
+                          v-if="retryableTurn && !retryableTurn.request.write_ending"
+                          class="message-foot"
+                        >
                           <div class="message-actions">
                             <button
                               class="icon-action"
@@ -1905,7 +2004,7 @@ useTimedError(error);
             @navigate="navigateMessage"
           />
           <section
-            v-if="!busy && (latestReply || retryableTurn) && rewriteExpanded"
+            v-if="!sealed && !readingEnding && !busy && (latestReply || retryableTurn) && rewriteExpanded"
             class="regeneration-panel"
             aria-label="重新生成选项"
             @keydown.esc.prevent.stop="closeRewriteOptions"
@@ -1938,6 +2037,7 @@ useTimedError(error);
             </label>
           </section>
           <div
+            v-if="!sealed && (!readingEnding || busy || retryableTurn)"
             ref="composer"
             v-show="storyView === 'dialogue'"
             class="composer"
@@ -1982,7 +2082,8 @@ useTimedError(error);
                   </button>
                 </span>
               </div>
-              <div class="compose-box conversation-compose-frame">
+              <button v-if="readingEnding && busy" class="send stop" @click="stop">停止撰写</button>
+              <div v-else-if="!readingEnding" class="compose-box conversation-compose-frame">
                 <ExpandableTextarea
                   v-model="input"
                   label="用户输入"
@@ -1999,7 +2100,11 @@ useTimedError(error);
                   <ExpandableTextarea
                     v-model="ooc"
                     label="场外发言"
-                    placeholder="以作者身份给出指令或提醒，例如调整走向、修正设定；不属于故事内容"
+                    :placeholder="
+                      ending?.active
+                        ? '可以只聊结局，想让剧情继续时请明确说明'
+                        : '以作者身份给出指令或提醒，例如调整走向、修正设定；不属于故事内容'
+                    "
                     compact
                     :rows="1"
                     submit-on-enter
@@ -2245,7 +2350,7 @@ useTimedError(error);
           <MediaSettings
             :key="session.id"
             :session="session"
-            :disabled="storyLocked || previewMessagesBusy"
+            :disabled="sealed || storyLocked || previewMessagesBusy"
             :active="inspectorTab === 'media' && !panel"
             @saved="applyFullSession"
             @settings="
@@ -2267,7 +2372,7 @@ useTimedError(error);
             :sent-label="sentCacheLabel"
             :retention="storyCacheRetention"
             :runtime="runtimeCacheBreakpoints"
-            :disabled="storyLocked || cacheBreakpointBusy || switchingVersion"
+            :disabled="sealed || storyLocked || cacheBreakpointBusy || switchingVersion"
             @save="saveCacheBreakpoint"
             @save-retention="saveCacheRetention"
             @locate="locateCacheBreakpoint"
@@ -2307,7 +2412,7 @@ useTimedError(error);
             v-if="inspectorTab === 'tools'"
             :key="session.id"
             :session="session"
-            :disabled="storyLocked"
+            :disabled="storyLocked || sealed"
             :update-variables="updateVariables"
             :allow-content-edit="allowEdit"
             :unicode-story-enabled="settings?.shared.unicode_story_enabled ?? false"
@@ -2332,13 +2437,14 @@ useTimedError(error);
             :active="inspectorTab === 'scene' && !layout.rightCollapsed && !panel"
             :session="session"
             :locked="notesLocked"
-            :lore-disabled="busy || activeTurn?.status === 'awaiting_review'"
+            :lore-disabled="sealed || readingEnding || busy || activeTurn?.status === 'awaiting_review'"
             @edit-lore="editSessionLore"
           />
           <SessionOptions
             v-show="inspectorTab === 'options'"
             :key="session.id"
             :saving="savingStorySettings"
+            :inert="sealed"
             :session="session"
             :notice="optionsNotice"
             :scripts-enabled="!!sessionCard?.permission"
@@ -2404,17 +2510,18 @@ useTimedError(error);
     <Teleport to="body">
       <div v-if="panel" class="modal-backdrop" :class="{ 'settings-backdrop': panel === 'settings' }">
         <AppModal
-          :label="panel === 'settings' ? '设置' : '酒馆面板'"
+          :label="panel === 'settings' ? '设置' : panel === 'ending' ? endingLabel : '酒馆面板'"
           :class="{
             'context-management-modal': panel === 'context-management',
             'state-modal': panel === 'state',
             'share-modal': panel === 'share',
+            'ending-modal': panel === 'ending',
             // Sized by panel, not by loaded content, so the frame keeps its height
             // while the settings chunk is still loading.
             'settings-modal': panel === 'settings',
           }"
           :size="
-            ['settings', 'context', 'state', 'message-adapter', 'share'].includes(panel)
+            ['settings', 'context', 'state', 'message-adapter', 'share', 'ending'].includes(panel)
               ? 'large'
               : ['delete-card', 'fork', 'warmup'].includes(panel)
                 ? 'small'
@@ -2502,6 +2609,21 @@ useTimedError(error);
             :context-tokens="Number(activeModel?.context_tokens || 0)"
             :cache-rate="cacheRateLabel"
             :rounds="messageRounds"
+          />
+          <EndingPanel
+            v-else-if="panel === 'ending' && session"
+            :key="session.id + '-' + session.revision"
+            :style="readingStyle"
+            :title="session.title || name"
+            :rounds="storyRounds.at(-1) || 0"
+            :started="session.messages[0]?.created || 0"
+            :sealed="session.sealed_at"
+            :ending="ending"
+            :limits="activeSettings.tools"
+            :disabled="storyLocked || savingEnding || contextBusy || switchingVersion"
+            @change="changeEnding"
+            @write="writeEnding"
+            @close="panel = ''"
           />
           <ShareDialog
             v-else-if="panel === 'share' && session"

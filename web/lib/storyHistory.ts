@@ -4,6 +4,7 @@ export const DIRECT_MESSAGE_LIMIT = 120;
 export const DIRECT_TEXT_LIMIT = 200_000;
 
 export type HistoryMessage = {
+  ending_exchanges?: import('./types').EndingExchange[];
   id: string;
   /** Backend H ref of the branch position; absent before commit. */
   ref?: string;

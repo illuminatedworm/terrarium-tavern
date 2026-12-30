@@ -114,7 +114,7 @@ export function liveActivity(events: any[], turnId: string, status: string): Age
         order,
         kind: 'assistant',
         is_story: !!p.is_story,
-        summary: String(p.content).slice(0, 180),
+        summary: p.ending ? '尾声创作，展开查看' : String(p.content).slice(0, 180),
         status: 'returned',
         details: { content: String(p.content) },
       });

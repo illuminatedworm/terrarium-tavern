@@ -5,9 +5,10 @@ interface RetryTurn {
   id: string;
   status: string;
   retry_head?: string | null;
-  request?: { expected_revision: number };
+  request?: { expected_revision: number; write_ending?: boolean };
 }
 interface RetrySession {
+  sealed_at?: number | null;
   revision: number;
   head: string | null;
   turns: Array<{ id: string }>;
@@ -16,10 +17,11 @@ export function canRetryTurn(turn: RetryTurn | null, session: RetrySession | nul
   return !!(
     turn &&
     session &&
+    !session.sealed_at &&
     ['error', 'cancelled', 'interrupted'].includes(turn.status) &&
     session.turns[0]?.id === turn.id &&
     (turn.request?.expected_revision === session.revision ||
-      (turn.retry_head != null && turn.retry_head === session.head))
+      (!turn.request?.write_ending && turn.retry_head != null && turn.retry_head === session.head))
   );
 }
 /**

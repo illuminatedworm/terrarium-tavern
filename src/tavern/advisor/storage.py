@@ -141,7 +141,7 @@ class AdvisorStore:
     @staticmethod
     def frozen_story(db, sid, *, preview=False):
         row = db.execute(
-            """SELECT id,revision,head,channel_origin,persona,persona_data,turn_preference,plot_enabled,
+            """SELECT id,revision,head,channel_origin,persona,persona_data,turn_preference,plot_enabled,sealed_at,
                 context_strategy,title,empty_window_id,model_selection,kemini,unicode_story,disabled_tools,
                 media_config,cache_breakpoint_auto,cache_breakpoint_message,cache_breakpoint_follow FROM sessions WHERE id=?""",
             (sid,),

@@ -35,6 +35,8 @@ def turn_start(session: dict, request: TurnRequest) -> TurnStart:
             text, ooc = user["raw"], user.get("ooc", "")
         else:
             text = request.replacement_text
+    if request.write_ending and not ooc:
+        ooc = "请按最新约定撰写结局。"
     if not text.strip() and not ooc:
         raise ValueError("请输入消息")
     # A user snapshot is captured before any round processing. Replaying a

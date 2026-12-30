@@ -332,6 +332,47 @@ async def main(single_viewport=False, report_activity_only=False):
                     await expect(page.locator(".message.assistant .story-visual")).to_have_count(1)
                     assert "下一轮的新发言" in json.dumps(bodies[-3], ensure_ascii=False)
                     assert all(stream.closed for stream in streams)
+
+                    # An epilogue is committed over the same head. Verify SSE refresh,
+                    # confirmation and the offline copy without another narrative round.
+                    from tests.backend.test_story import Model
+                    from tests.browser.browser_history_navigation import seed
+
+                    sid, _, _ = seed(store, card["id"], 10)
+                    await page.evaluate("id => localStorage.setItem('tavern-session', id)", sid)
+                    await page.reload()
+                    await page.get_by_role("button", name="走向结局", exact=True).click()
+                    dialog = page.get_by_role("dialog")
+                    await dialog.get_by_label("结局期待").fill("旧港来信")
+                    await dialog.get_by_role("button", name="走向结局", exact=True).click()
+                    await expect(dialog).to_have_count(0)
+                    app.state.service.story.provider_factory = lambda: Model(
+                        {"content": "<场外>好，写封信。</场外>"}
+                    )
+                    await page.get_by_role("button", name="场外发言", exact=True).click()
+                    await page.get_by_role("textbox", name="场外发言", exact=True).fill("想读来信")
+                    await send.click()
+                    await expect(page.locator(".ending-exchange")).to_contain_text("好，写封信。")
+                    app.state.service.story.provider_factory = lambda: Model(
+                        {"content": "<历程>初到旧港</历程><继续撰写/>"},
+                        {
+                            "content": "<篇章1>信中写着 <script>旧港</script></篇章1><后记>下次见。</后记><交稿/>"
+                        },
+                    )
+                    await page.locator(".ending-bar button").last.click()
+                    await dialog.get_by_role("button", name="撰写结局", exact=True).click()
+                    await expect(dialog.locator("article")).to_contain_text("信中写着")
+                    await dialog.get_by_role("button", name="让故事落幕", exact=True).click()
+                    await dialog.get_by_role("button", name="确认让故事落幕", exact=True).click()
+                    await expect(page.locator(".ending-bar")).to_contain_text("已完结")
+                    await expect(composer).to_have_count(0)
+                    await page.reload()
+                    await page.locator(".ending-bar button").last.click()
+                    async with page.expect_download() as download:
+                        await dialog.get_by_role("button", name="导出离线 HTML").click()
+                    html = (await (await download.value).path()).read_text(encoding="utf-8")
+                    assert "&lt;script&gt;旧港&lt;/script&gt;" in html and "想读来信" not in html
+                    assert "初到旧港" in html and "下次见。" in html
                     assert not errors, errors
                     print(
                         f"Story previews, reload, session isolation, continuation before next input and {len(viewports)} viewport(s) passed."

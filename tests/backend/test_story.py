@@ -495,7 +495,7 @@ async def test_visuals_are_opt_in_and_follow_atomic_reply_versions(story):
 async def turn(service, session, model, **kwargs):
     service.story.provider_factory = (lambda: model) if model is not None else None
     request = TurnRequest(
-        text="我答应明天在钟楼见面。",
+        text=kwargs.pop("text", "我答应明天在钟楼见面。"),
         operation_id=kwargs.pop("operation_id", f"test-{session['revision']}"),
         expected_revision=session["revision"],
         **kwargs,

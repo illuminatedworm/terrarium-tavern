@@ -5,7 +5,8 @@ import uuid
 from tavern.core.history_refs import message_positions, message_ref
 
 # v4 uses immutable source identities and pre-turn snapshots. Earlier stories are rejected.
-VERSION = 4
+# v5 adds optional ending materials. v4 has no epilogue to migrate.
+VERSION = 5
 
 
 def new_state():
@@ -22,6 +23,8 @@ def story_state(snapshot):
     if "story" not in snapshot:
         snapshot["story"] = new_state()
     state = snapshot["story"]
+    if state.get("version") == 4 and "ending" not in state:
+        state["version"] = VERSION
     if state.get("version") != VERSION:
         raise ValueError(f"剧情状态格式版本 {state.get('version')} 不受支持；此对话来自旧版本，请新建对话")
     state.setdefault("plot", {"text": "", "revision": 0})

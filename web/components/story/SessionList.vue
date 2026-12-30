@@ -99,7 +99,8 @@ function open(event: MouseEvent, item: SessionSummary) {
           <span
             >{{ s.title || s.name }}<small v-if="deleting.has(s.id)" role="status">正在删除…</small
             ><small v-else
-              >{{ new Date(s.created * 1000).toLocaleDateString('zh-CN') }} · {{ s.persona }} ·
+              >{{ s.sealed_at ? '已完结 · ' : ''
+              }}{{ new Date(s.created * 1000).toLocaleDateString('zh-CN') }} · {{ s.persona }} ·
               {{ channelLabels[s.channel_origin as Channel] || '渠道待确认'
               }}{{ investigators[s.id] ? ` · 资料调查者 ${investigators[s.id]}` : '' }}</small
             ></span

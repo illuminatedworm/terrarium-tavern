@@ -796,7 +796,13 @@ def create_app(data_dir=None):
             raise ValueError("故事输入必须为文本")
         if not isinstance(ooc, str):
             raise ValueError("场外发言必须为文本")
+        writing = payload.get("write_ending") is True
+        ending = s["snapshot"]["story"].get("ending")
+        if writing and (not ending or not ending["active"] or s["sealed_at"]):
+            raise ValueError("只可在尾声中预览撰写请求")
         ooc = ooc.strip()
+        if writing:
+            text, ooc = "", ooc or "请按最新约定撰写结局。"
         text = with_ooc(text, ooc)
         from tavern.core.message_adapter import bind_adapter
         from tavern.story.context import compile_window, load_trace
@@ -823,8 +829,9 @@ def create_app(data_dir=None):
             ),
             trace=load_trace(store, sid, s["messages"]),
             stats_only=stats_only,
-            require_state_patch=payload.get("update_variables") is True,
-            allow_content_edit=payload.get("allow_content_edit") is True,
+            write_ending=writing,
+            require_state_patch=not writing and payload.get("update_variables") is True,
+            allow_content_edit=not writing and payload.get("allow_content_edit") is True,
         )
         return result, s, story_settings
 

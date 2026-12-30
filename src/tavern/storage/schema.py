@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 StagedCleanup = Callable[["Store", sqlite3.Connection], None]
 
 # Persistent database format; bump together with docs/guides/maintenance.md.
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 SETTINGS_VERSIONS = range(2, 31)
 # Columns added to sessions after schema 1, in introduction order. Missing ones are
 # appended on open; fresh databases get the original CREATE TABLE plus these.
@@ -52,6 +52,7 @@ SESSION_COLUMNS = {
     + StoryMediaSettings().model_dump_json().replace("'", "''")
     + "'",
     "empty_window_id": "TEXT",
+    "sealed_at": "REAL",
 }
 MESSAGE_COLUMNS = {
     "auxiliary": "TEXT NOT NULL DEFAULT '[]'",

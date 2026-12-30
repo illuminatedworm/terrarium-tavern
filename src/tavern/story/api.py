@@ -11,8 +11,10 @@ from tavern.core.tokens import count_text
 from tavern.media.config import SPECS as MEDIA_SPECS
 from tavern.novel.tools import MAIN_SPECS
 from tavern.scripting.protocols import tool_spec
+from tavern.storage.endings import change, writable
 from tavern.storage.store import Conflict, dump
 from tavern.story.activity import compact, message_items, part_page, turn_items
+from tavern.story.ending import EndingEdit
 from tavern.story.handoff import render_text, require_coverage
 from tavern.story.state import note_view, rollover, rollover_start, story_state
 from tavern.story.tools import RESULT_FIELDS, SPECS, result_field, tool_definitions
@@ -162,6 +164,7 @@ def register_story_routes(app, store, context_operations=None):
                 (sid,),
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
+            writable(db, sid)
             result = db.execute(
                 "UPDATE sessions SET disabled_tools=?,tool_result_options=coalesce(?,tool_result_options),"
                 "unicode_story=COALESCE(?,unicode_story),revision=revision+1 "
@@ -243,6 +246,10 @@ def register_story_routes(app, store, context_operations=None):
             "history_messages": len(session["messages"]),
         }
 
+    @app.put("/api/sessions/{sid}/story/ending")
+    def edit_ending(sid: str, edit: EndingEdit):
+        return change(store, sid, edit)
+
     @app.put("/api/sessions/{sid}/story/plot")
     def edit_plot(sid: str, edit: PlotEdit, changes_only: bool = False):
         session = store.story_outline(sid)
@@ -268,6 +275,7 @@ def register_story_routes(app, store, context_operations=None):
                 (sid,),
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
+            writable(db, sid)
             if session["revision"] != edit.expected_revision:
                 raise Conflict("会话已改变，请刷新后重试；未提交的规划仍可保留")
             result = db.execute(
@@ -313,6 +321,7 @@ def register_story_routes(app, store, context_operations=None):
                 (sid,),
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
+            writable(db, sid)
             result = db.execute(
                 "UPDATE sessions SET revision=revision+1 WHERE id=? AND revision=?",
                 (sid, request.expected_revision),

@@ -167,7 +167,13 @@ class AdvisorService:
             exchanges,
             state["context"],
             [],
-            web.definitions(definitions(novel=bool(novel_access), channels=cfg.retrieval.channels)),
+            web.definitions(
+                definitions(
+                    novel=bool(novel_access),
+                    channels=cfg.retrieval.channels,
+                    sealed=bool(story.get("sealed_at")),
+                )
+            ),
             current_sources=prepare_history(story, exchanges, precomputed=sources),
             stats_only=stats_only,
         )
@@ -490,7 +496,10 @@ class AdvisorRun:
         )
         legacy = "legacy_recent_exchanges" in request
         self.base_definitions = definitions(
-            novel=bool(self.novel_access), legacy=legacy, channels=cfg.retrieval.channels
+            novel=bool(self.novel_access),
+            legacy=legacy,
+            channels=cfg.retrieval.channels,
+            sealed=bool(self.story.get("sealed_at")),
         )
         self.definitions = self.web_session.definitions(self.base_definitions)
         self.tools = AdvisorTools(self, legacy=legacy)
@@ -591,6 +600,9 @@ class AdvisorRun:
         if db is None:
             with self.store.connection() as connection:
                 return self.check_preference_write(connection)
+        from tavern.storage.endings import writable
+
+        writable(db, self.sid)
         current = db.execute(
             "SELECT revision,turn_preference FROM sessions WHERE id=?", (self.sid,)
         ).fetchone()

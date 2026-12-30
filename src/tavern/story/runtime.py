@@ -161,12 +161,20 @@ class StoryRuntime:
             async with deadline:
                 request = TurnRequest.model_validate_json(turn["request"])
                 session, settings = await run_io(self._turn_context, turn["session"], request)
+                start = turn_start(session, request)
+                ending = start.snapshot.get("story", {}).get("ending", {})
+                if ending.get("active") and ending.get("extended"):
+                    # Explicit branch-local permission for these tasks only. Keep
+                    # provider limits and the global story settings untouched.
+                    factor = 3 if request.write_ending else 1.5
+                    budget = settings.story_config
+                    budget.max_steps = min(100, int(budget.max_steps * factor))
+                    budget.max_duration_seconds = min(7200, int(budget.max_duration_seconds * factor))
                 deadline.reschedule(
                     asyncio.get_running_loop().time() + settings.story_config.max_duration_seconds
                 )
                 if request.reasoning_effort is not None:
                     settings.reasoning_effort = request.reasoning_effort
-                start = turn_start(session, request)
                 history, reused, before = start.history, start.reused_user, start.snapshot
                 request.text, request.ooc = start.text, start.ooc
                 progress = await run_io(self.store.story_progress, tid) if request.resume_turn_id else None
@@ -189,7 +197,8 @@ class StoryRuntime:
                 )
                 await run_io(self.store.event, tid, "started", {"purpose": "story"})
                 script_card = {**card, "document": document}
-                manifest = await self.dependencies.resolve(script_card) if card["permission"] else None
+                scripts_allowed = bool(card["permission"]) and not request.write_ending
+                manifest = await self.dependencies.resolve(script_card) if scripts_allowed else None
 
                 def prepare_markup(html):
                     return self.dependencies.markup(script_card, html, manifest=manifest)
@@ -202,31 +211,41 @@ class StoryRuntime:
                         return False
                     raise ValueError("角色脚本不能发起模型请求，请在对话输入框发起剧情回合")
 
-                script = await self.runtime.open(
-                    document,
-                    history,
-                    snapshot,
-                    bool(card["permission"]),
-                    host,
-                    self.dependencies.scripts(script_card, manifest=manifest) if card["permission"] else None,
-                    prepare_markup,
-                    persona=session["persona"],
-                )
-                mirror = (
-                    copy.deepcopy(progress["script_mirror"]) if progress else await script.call("snapshot")
-                )
-                snapshot.update(state=mirror["state"], scopes=mirror["scopes"])
-                rules, input_raw = regex_scripts(document), request.text
+                # A manuscript has no playable messages. Never initialize the card
+                # realm, run regexes or copy the entire script mirror for a writing task.
+                mirror = None
+                rules, input_raw = [], request.text
                 from tavern.core.ooc import with_ooc
 
-                # Card regex sees only story text; every model reader gets the tagged ooc after it.
-                request.text = (
+                if not request.write_ending:
+                    script = await self.runtime.open(
+                        document,
+                        history,
+                        snapshot,
+                        scripts_allowed,
+                        host,
+                        self.dependencies.scripts(script_card, manifest=manifest)
+                        if scripts_allowed
+                        else None,
+                        prepare_markup,
+                        persona=session["persona"],
+                    )
+                    mirror = (
+                        copy.deepcopy(progress["script_mirror"])
+                        if progress
+                        else await script.call("snapshot")
+                    )
+                    snapshot.update(state=mirror["state"], scopes=mirror["scopes"])
+                    rules = regex_scripts(document)
+                model_input = (
                     progress["user"]["model"]
                     if progress
                     else with_ooc(
-                        await script.call("transform", input_raw, rules, 1, "model", 0), request.ooc
+                        await script.call("transform", input_raw, rules, 1, "model", 0) if script else "",
+                        request.ooc,
                     )
                 )
+                request.text = model_input
                 input_id, output_id = (
                     (progress["user"]["id"] if progress else reused["id"] if reused else uid()),
                     progress["output_id"] if progress else uid(),
@@ -241,12 +260,14 @@ class StoryRuntime:
                         "role": "user",
                         "raw": input_raw,
                         "model": request.text,
-                        "display": await script.call("transform", input_raw, rules, 1, "display", 0),
+                        "display": await script.call("transform", input_raw, rules, 1, "display", 0)
+                        if script
+                        else "",
                         "ooc": request.ooc,
-                        "snapshot": copy.deepcopy(before),
+                        "snapshot": copy.deepcopy(before) if script else {},
                     }
                 )
-                if not progress:
+                if not progress and script:
                     for mid, role, text in ((input_id, "user", input_raw), (output_id, "assistant", "")):
                         mirror["messages"].append(
                             {
@@ -257,10 +278,11 @@ class StoryRuntime:
                                 "variables": copy.deepcopy(snapshot["state"]),
                             }
                         )
-                # New progress owns this identity independently of mutable
-                # script mirrors; legacy progress used the reserved mirror ID.
-                mirror["messages"][-1]["id"] = output_id
-                await script.call("update", mirror)
+                if script:
+                    # New progress owns this identity independently of mutable
+                    # script mirrors; legacy progress used the reserved mirror ID.
+                    mirror["messages"][-1]["id"] = output_id
+                    await script.call("update", mirror)
                 # Construction reads the durable trace, versioned documents
                 # and request identity. Register only a fully initialized agent.
                 agent = await run_io(
@@ -278,7 +300,9 @@ class StoryRuntime:
                     self.retrieval,
                     progress,
                     script_mirror=mirror,
-                    novel=self.novel,
+                    novel=None
+                    if request.write_ending or (ending.get("active") and not input_raw.strip())
+                    else self.novel,
                     story_format=story_format,
                     output_id=output_id,
                 )
@@ -293,6 +317,14 @@ class StoryRuntime:
                     provider_factory=self.provider_factory,
                     request_observer=observe_request if settings.debug_story_prefix else None,
                 )
+                if not agent.epilogue and (inactive := agent.state.get("ending")):
+                    inactive["exchanges"] = []
+                    inactive["discussion_start"] = 0
+                if text is None:
+                    from tavern.storage.endings import commit_exchange
+
+                    await run_commit(commit_exchange, self.store, tid, session["head"], agent.state["ending"])
+                    return
                 try:
                     mirror = await script.call("snapshot")
                     mirror["messages"][-1]["message"] = text

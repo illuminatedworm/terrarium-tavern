@@ -57,7 +57,8 @@ const recentSessions = computed(() =>
             ><strong>{{ s.title || s.name }}</strong
             ><small v-if="deleting.has(s.id)" role="status">正在删除…</small
             ><small v-else
-              >{{ new Date(s.created * 1000).toLocaleDateString('zh-CN') }} · {{ s.persona }}</small
+              >{{ s.sealed_at ? '已完结 · ' : ''
+              }}{{ new Date(s.created * 1000).toLocaleDateString('zh-CN') }} · {{ s.persona }}</small
             ><small>{{ channelLabels[s.channel_origin as Channel] || '渠道待确认' }}</small></span
           >
         </button>

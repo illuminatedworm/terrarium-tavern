@@ -39,7 +39,7 @@ MAX_UNPACKED = 512 * 1024 * 1024
 MAX_DATASET = 64 * 1024 * 1024
 MAX_FILES = 20000
 FORMAT = "terrarium-tavern-personal-data"
-PACKAGE_VERSION = 29
+PACKAGE_VERSION = 30
 JSON_FIELDS = {
     "worldbooks": {"book"},
     "cards": {"resources", "document", "report"},
@@ -458,7 +458,7 @@ def validate_story_sources(messages, traces=(), admissions=()):
     children = {}
     for message in messages.values():
         children.setdefault(message["parent"], []).append(message["id"])
-    entered, exited, depths = {}, {}, {}
+    entered, exited, depths, rounds = {}, {}, {}, {}
     stack = [(mid, 1, False) for mid in children.get(None, [])]
     while stack:
         mid, depth, leaving = stack.pop()
@@ -466,6 +466,13 @@ def validate_story_sources(messages, traces=(), admissions=()):
             exited[mid] = len(entered)
         else:
             entered[mid], depths[mid] = len(entered), depth
+            message = messages[mid]
+            rounds[mid] = rounds.get(message["parent"], 0) + (message["role"] == "user")
+            if message["snapshot"]["story"].get("ending", {}).get("active"):
+                from tavern.story.ending import MIN_ROUNDS
+
+                if rounds[mid] - (message["role"] == "user") < MIN_ROUNDS:
+                    raise ValueError("尾声节点未达到最低游玩轮数")
             stack.append((mid, depth, True))
             stack.extend((child, depth + 1, False) for child in children.get(mid, []))
 
@@ -807,6 +814,15 @@ def validate_package(store, package, blobs):
                 if not snapshot.get("story"):
                     raise ValueError("对话缺少 剧情状态")
                 read_story_state(snapshot)
+                if "ending" in snapshot["story"]:
+                    from tavern.story.ending import Ending
+
+                    if package["version"] < 30:
+                        raise ValueError("旧数据包不能包含尾声资料")
+                    ending = Ending.model_validate(snapshot["story"]["ending"])
+                    if ending.draft and not ending.question and not ending.draft.complete():
+                        raise ValueError("结局草稿不完整")
+                    snapshot["story"]["ending"] = ending.model_dump()
                 for key in ("state", "scopes"):
                     if not isinstance(snapshot.get(key, {}), dict):
                         raise ValueError("对话变量状态无效")
@@ -831,6 +847,24 @@ def validate_package(store, package, blobs):
                 by_id[message["id"]] = message
             if session["head"] is not None and session["head"] not in by_id:
                 raise ValueError("对话当前进度缺失")
+            if (sealed := session.get("sealed_at")) is not None:
+                from math import isfinite
+
+                from tavern.story.ending import Ending
+
+                owner = by_id.get(session["head"])
+                if (
+                    package["version"] < 30
+                    or type(sealed) not in (float, int)
+                    or not isfinite(sealed)
+                    or sealed <= 0
+                    or not owner
+                    or owner["role"] != "assistant"
+                ):
+                    raise ValueError("完结时间或封存节点无效")
+                ending = Ending.model_validate(owner["snapshot"]["story"].get("ending", {}))
+                if not ending.active or ending.question or not ending.draft or not ending.draft.complete():
+                    raise ValueError("已完结故事缺少完整作品")
             # Validate every branch in linear time, including inactive alternatives.
             done = set()
             for mid in by_id:

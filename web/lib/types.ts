@@ -76,7 +76,24 @@ export interface CardDefaults {
 }
 
 /** Sidebar projection. Portraits always belong to the frozen session card. */
+export interface EndingExchange {
+  player: string;
+  reply: string;
+}
+
+export interface StoryEnding {
+  active: boolean;
+  extended: boolean;
+  wishes: string;
+  source: 'discussion' | 'player';
+  invitation: 'none' | 'shown' | 'dismissed';
+  exchanges: EndingExchange[];
+  draft: { history: string; chapters: string[]; farewell: string } | null;
+  question: boolean;
+}
+
 export interface SessionSummary {
+  sealed_at?: number | null;
   id: string;
   title: string;
   name: string;
@@ -89,6 +106,7 @@ export interface SessionSummary {
 }
 
 export interface StoryMessageRecord {
+  ending_exchanges?: EndingExchange[];
   id: string;
   parent: string | null;
   role: 'user' | 'assistant';
@@ -109,6 +127,7 @@ export interface StoryMessageRecord {
 }
 
 export interface TurnRequest {
+  write_ending?: boolean;
   operation_id: string;
   expected_revision: number;
   mode?: 'send' | 'regenerate';
@@ -145,6 +164,7 @@ export interface TurnRecord {
 
 /** `Store.session()`: one opened story with its current branch. */
 export interface Session {
+  sealed_at?: number | null;
   work_count: number;
   media_config: import('./media').MediaConfig;
   media_source: import('./media').MediaSource;

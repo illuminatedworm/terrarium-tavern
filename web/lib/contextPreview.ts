@@ -19,6 +19,7 @@ const contextLabels: Record<string, string> = {
   handoff: '交接笔记',
   handoff_chapters: '交接章节',
   roleplay_draft: '本轮正文草稿',
+  ending: '尾声专用协议补丁',
   kemini_filler: 'Kemini 填充文本',
   kemini_clear: 'Kemini 清理提示',
   kemini_identity: 'Kemini 身份提示',

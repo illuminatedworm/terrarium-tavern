@@ -110,6 +110,7 @@ def compile_window(
     lore_replay: LoreReplay | None = None,
     stats_only=False,
     committed_only=False,
+    write_ending=False,
 ):
     state = story_state(snapshot)
     from tavern.core.kemini import TURN_SOURCES, prefix_frames, turn_frames
@@ -308,6 +309,8 @@ def compile_window(
         source = message.get("source")
         # Older versions persisted Kemini request requirements as append frames.
         # Keep those audit rows, but never replay them into a later request.
+        if (committed_only or session.get("sealed_at")) and source == "ending":
+            return
         if source in TURN_SOURCES:
             return
         if complete_source and source in (
@@ -553,6 +556,22 @@ def compile_window(
                 + "\n</tavern_memory>",
                 value=current,
             )
+    ending = state.get("ending")
+    if (
+        not committed_only
+        and not session.get("sealed_at")
+        and ((ending and ending["active"]) or "ending" in ledger.seen)
+    ):
+        from tavern.story.ending import supplement
+
+        # The fixed protocol and tool definitions never change. Reassert after a
+        # checkpoint, and explicitly revoke when the player leaves the epilogue.
+        # The running manuscript is already present in this task's assistant
+        # replies. Re-send it only when rebuilding the window or checkpoint.
+        key = [fingerprint(input_id), planning["checkpoint"]] if write_ending else None
+        if not write_ending or ledger.seen.get("ending") != key:
+            patch = supplement(ending or {}, write_ending)
+            update("ending", patch, value=key or [fingerprint(patch), planning["checkpoint"]])
     if committed_only:
         # The side conversation branches after complete exchanges. Include current
         # committed memory updates, never the next turn's input or runtime orders.

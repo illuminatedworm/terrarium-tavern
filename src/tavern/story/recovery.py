@@ -7,7 +7,7 @@ from tavern.scripting.native_response import portable
 from tavern.story.delivery import StoryFormat
 from tavern.story.protocol import failed as tool_failed
 
-PROGRESS_VERSION = 14
+PROGRESS_VERSION = 15
 
 
 def saved_story_format(progress: dict) -> StoryFormat:
@@ -28,6 +28,16 @@ def load_progress(progress):
         version >= 7 and progress.get("story_format") not in ("plain", "unicode_full", "unicode_partial")
     ):
         raise ValueError("剧情回合进度缺少有效的正文传输格式；原进度未修改")
+    if version >= 15 and (
+        type(progress.get("ending_only", False)) is not bool
+        or progress.get("ending_only")
+        and (
+            not progress.get("model_completed")
+            or progress.get("story") is not None
+            or not progress["snapshot"]["story"].get("ending", {}).get("active")
+        )
+    ):
+        raise ValueError("尾声交付状态无效；原进度未修改")
     if version >= 14 and (
         type(progress.get("awaiting_story")) is not bool
         or type(progress.get("replay_submission", False)) is not bool

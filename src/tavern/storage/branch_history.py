@@ -22,6 +22,7 @@ HistoryView = Literal["full", "reader", "preview", "turn"]
 READER_COLUMNS = """
     m.id,m.session,m.parent,m.role,m.raw,m.model,m.display,m.created,m.retrieval_query,
     m.auxiliary,m.story_segments,m.ooc,
+    CASE WHEN m.role='assistant' THEN json_extract(m.snapshot,'$.story.ending.exchanges') END AS ending_exchanges,
     (SELECT json_group_object(key,value) FROM json_each(m.snapshot)
         WHERE key IN ('state','scopes','lore_injections')) AS snapshot,
     json_extract(m.snapshot,'$.content.document') AS document"""
@@ -130,6 +131,8 @@ def branch_history(
     ):
         message = dict(row)
         message["snapshot"] = json.loads(message["snapshot"])
+        if view == "reader" and (exchanges := message.pop("ending_exchanges")):
+            message["ending_exchanges"] = json.loads(exchanges)
         if view == "reader" and (document := message.pop("document")) is not None:
             message["snapshot"]["content"] = {
                 "document": documents.display(document, scripts=scripts and "<" in message["display"])

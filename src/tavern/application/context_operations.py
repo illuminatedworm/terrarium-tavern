@@ -118,6 +118,9 @@ class ContextOperations:
                 ):
                     raise Conflict("相同操作 ID 不能用于不同上下文请求")
                 return self.get(previous["id"]), False
+            from tavern.storage.endings import writable
+
+            writable(db, sid)
             if request.kind == "compact" and session["context_strategy"] != "openai_compact":
                 raise ValueError("请先切换为云端 compact 模式")
             if not session["head"]:
@@ -394,6 +397,9 @@ class ContextOperations:
             op = db.execute("SELECT session,status FROM context_operations WHERE id=?", (oid,)).fetchone()
             if op is None:
                 raise NotFound("上下文操作不存在")
+            from tavern.storage.endings import writable
+
+            writable(db, op["session"])
             if op["status"] not in ("error", "cancelled", "interrupted"):
                 raise Conflict("此操作不可恢复")
             if db.execute(

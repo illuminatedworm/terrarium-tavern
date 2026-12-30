@@ -126,6 +126,36 @@
   width: min(1040px, 94vw);
   height: min(870px, 90dvh);
 }
+/* Keep the frame steady while opening a section or confirming a decision. */
+.modal.ending-modal {
+  width: 736px;
+  height: min(608px, calc(100dvh - 32px));
+}
+.modal.ending-modal:has(.manuscript) {
+  width: 796px;
+  height: min(840px, calc(100dvh - 32px));
+}
+.modal.ending-modal:has(.ending-locked) {
+  height: min(318px, calc(100dvh - 32px));
+}
+.ending-modal .modal-scroll {
+  padding: 30px clamp(16px, 5vw, 54px) 24px;
+  scrollbar-gutter: stable both-edges;
+}
+@media (max-width: 760px) {
+  /* The close button needs its own row when the text extends into the side gutters. */
+  .modal.ending-modal {
+    padding-top: 54px;
+    height: min(700px, calc(100dvh - 32px));
+  }
+  .ending-modal .modal-scroll {
+    padding: 0 16px 18px;
+  }
+  .ending-modal .close {
+    top: 11px;
+    right: 11px;
+  }
+}
 .context-management-modal .story-notes {
   font-size: var(--fs-ui);
   line-height: 1.6;

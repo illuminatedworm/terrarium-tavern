@@ -210,8 +210,8 @@ export function useStoryTurns(
   const resumeBlocked = computed(() =>
     retryableTurn.value
       ? resumeBlocker(retryableTurn.value, openStory(), {
-          allow_content_edit: allowEdit.value,
-          update_variables: updateVariables.value,
+          allow_content_edit: retryableTurn.value.request.write_ending ? false : allowEdit.value,
+          update_variables: retryableTurn.value.request.write_ending ? false : updateVariables.value,
           regenerate_include_reply: retryIncludeReply.value,
         })
       : null,
@@ -223,6 +223,9 @@ export function useStoryTurns(
   // The automatic send reads the live draft. Keep advisor options out of it
   // from the initial retry choice through commit, including the review step.
   const inputOptionBlocker = computed(() => {
+    if (session.value?.sealed_at) return '故事已完结，不能再填入剧情';
+    const ending = session.value?.snapshot?.story?.ending;
+    if (ending?.draft || ending?.question) return '正在审阅结局，返回故事后可填入';
     if (sendAfterRetry.value || pendingContinuation.value || sendAfterReview.value)
       return '已安排自动接发，暂不可填入';
     return busy.value ? '正文生成中，暂不可填入' : '';
@@ -328,6 +331,7 @@ export function useStoryTurns(
       {
         ...turn.request,
         ...storyTurnOptions(),
+        ...(turn.request.write_ending ? { allow_content_edit: false, update_variables: false } : {}),
         // The rewrite note belongs to starting over; a continuation keeps its own.
         regenerate_note: resume ? turn.request.regenerate_note : retryNote.value.trim(),
         regenerate_include_reply: retryIncludeReply.value,
@@ -364,11 +368,23 @@ export function useStoryTurns(
     });
     if (submitted && mode === 'send') storyComposer.sent(sid, value, oocValue);
   }
+  async function writeEnding(ooc: string) {
+    return submitStoryTurn({
+      ...storyTurnOptions(),
+      mode: 'send',
+      text: '',
+      ooc,
+      write_ending: true,
+      update_variables: false,
+      allow_content_edit: false,
+    });
+  }
   async function submitStoryTurn(
     request: TurnRequest,
     continueWithInput = false,
   ): Promise<TurnRecord | false> {
-    if (!session.value || busy.value || variablePreferenceSaving.value) return false;
+    if (!session.value || session.value.sealed_at || busy.value || variablePreferenceSaving.value)
+      return false;
     if (savingStorySettings.value) {
       notify('请等待当前修改保存完成。');
       return false;
@@ -576,6 +592,7 @@ export function useStoryTurns(
     review,
     trace,
     editing,
+    writeEnding,
     prepareStory,
     restoreTurn,
     clearTurn,

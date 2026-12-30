@@ -49,6 +49,7 @@ from tavern.story.delivery import (
     plain_story_parts,
     project_rejected_kemini_notes,
 )
+from tavern.story.ending import receive as receive_ending
 from tavern.story.lore import LoreReplay, inject_lore, lore_match, retain_lore
 from tavern.story.lore_records import freeze_admissions, publish_input_ready
 from tavern.story.preview import TurnPreview
@@ -90,6 +91,9 @@ class StoryAgent:
         self.output_id = output_id
         self.source_history = history + [user_message]
         self.state = story_state(snapshot)
+        self.epilogue = self.state.get("ending", {}).get("active", False)
+        self.discussion = self.epilogue and request.mode == "send" and not user_message["raw"].strip()
+        self.ending_only = (progress or {}).get("ending_only", False)
         self.exiting = set()
         if not progress and script_mirror and script_mirror.get("loreModified"):
             # Initialization callbacks precede the model. Merge their authored
@@ -199,7 +203,7 @@ class StoryAgent:
 
     async def save_progress(self, *, script_mirror=None):
         if script_mirror is None:
-            script_mirror = await self.script.call("snapshot")
+            script_mirror = await self.script.call("snapshot") if self.script else {}
         # Only publish accepted messages and tool results together with
         # their recoverable state. No other actor mutates this turn draft.
         result = await run_io(
@@ -214,6 +218,7 @@ class StoryAgent:
     def progress_record(self, script_mirror: dict) -> dict:
         return {
             "version": PROGRESS_VERSION,
+            **({"ending_only": True} if self.ending_only else {}),
             "media": self.media.saved(),
             "user": self.user_message,
             "output_id": self.output_id,
@@ -255,9 +260,13 @@ class StoryAgent:
         return "请先单独调用 begin_story"
 
     async def finished_text(self, *, batch_failed=False):
+        if self.epilogue and self.ending_only and not self.must_rollover and not batch_failed:
+            return None
         missing = []
         if self.awaiting_story:
             missing.append("已经开写，仍需交付这一段正文")
+        elif self.request.write_ending:
+            missing.append("请先完成工具调用，再以单独的尾声回复提交稿件或提出场外问题")
         elif self.story is None:
             missing.append("模型已结束，但本轮尚未交付正文。" + self.delivery_instruction())
         if self.must_rollover:
@@ -283,6 +292,10 @@ class StoryAgent:
                 raise ToolError("INVALID_ARGUMENTS", str(error)) from error
         if not text.strip():
             raise ToolError("INVALID_ARGUMENTS", "没有收到非空白正文")
+        if self.epilogue and any(
+            tag in text for tag in ("<场外>", "<筹备>", "<约定>", "<邀请落幕/>", "<交稿/>")
+        ):
+            raise ToolError("INVALID_ARGUMENTS", "尾声协议标签不得夹入正文，请在正文接收后另行发送")
         breaks = []
         if self.story is not None:
             breaks = [*self.story["breaks"], text_length(self.story["content"])]
@@ -545,6 +558,7 @@ class StoryAgent:
             regenerate_reply=self.regenerate_reply,
             story=self.story,
             awaiting_story=self.awaiting_story,
+            write_ending=self.request.write_ending,
             model_view=self.model_view,
         )
         self.must_rollover = result["rollover_required"]
@@ -582,6 +596,7 @@ class StoryAgent:
                         "order": seq * 10,
                         "content": assistant["content"],
                         "is_story": bool(assistant.get("_story_received")),
+                        **({"ending": True} if assistant.get("_ending") else {}),
                     },
                 )
             )
@@ -594,7 +609,7 @@ class StoryAgent:
         compact = self.settings.context_strategy == "openai_compact" and self.settings.compact_auto
         compacted = False
         while True:
-            mirror = await self.script.call("snapshot")
+            mirror = await self.script.call("snapshot") if self.script else {}
             sources = await run_io(self.novel_sources)
             enabled = any(sources)
             if self.novel and enabled != self.session.get("novel_enabled", False):
@@ -618,7 +633,7 @@ class StoryAgent:
             ):
                 await self.rebuild_compaction(provider, compiled)
                 compacted = True
-                mirror = await self.script.call("snapshot")
+                mirror = await self.script.call("snapshot") if self.script else {}
                 await self.save_progress(script_mirror=mirror)
                 sources = await run_io(self.novel_sources)
                 if any(sources) != enabled:
@@ -804,6 +819,7 @@ class StoryAgent:
                 writing = self.awaiting_story and not self.must_rollover
                 direct_preview = (
                     self.direct_story
+                    and not self.request.write_ending
                     and not self.must_rollover
                     and self.story_format == "plain"
                     and (self.story is None or len(self.story["breaks"]) + 1 < MAX_SEGMENTS)
@@ -880,6 +896,11 @@ class StoryAgent:
                         "写正文时夹带工具调用。本段未接收，工具均未执行，继续时请直接重写本段",
                     )
                 delivering = any(c.name == "write_story" for c in calls)
+                if self.request.write_ending and delivering:
+                    self.request_context.routing.clear()
+                    await self.stop_for_user(
+                        "TURN_NOT_READY", "撰写结局时请按尾声补丁直接分篇交稿，不能交付游玩正文"
+                    )
                 if delivering and (
                     not self.direct_story
                     or len(calls) != 1
@@ -958,10 +979,40 @@ class StoryAgent:
                                 {"message": "云端已压缩上下文", "window": self.state["window"]["number"]},
                             )
                         )
+                more = False
+                if self.epilogue and self.model_completed and not self.must_rollover and not calls:
+                    # Never interpret a progress note, staged prose, tool output or
+                    # incomplete stream as a player-facing answer.
+                    _, final = plain_story_parts(assistant)
+                    try:
+                        updated, more = receive_ending(
+                            self.state["ending"],
+                            final,
+                            writing=self.request.write_ending,
+                            story=self.story is not None,
+                            player=self.request.ooc,
+                            discussion=self.discussion,
+                        )
+                    except ValueError as error:
+                        self.request_context.routing.clear()
+                        await self.stop_for_user("TURN_NOT_READY", str(error))
+                    assistant["_ending"] = True
+                    self.state["ending"] = updated
+                    self.model_completed = not more
+                    self.ending_only = not more and self.story is None
                 window_id = self.state["window"]["id"]
                 if commentary:
                     self.append_assistant(commentary, window_id)
                 assistant_seq = self.append_assistant(assistant, window_id)
+                if more:
+                    self.append(
+                        {
+                            "role": "system",
+                            "message_type": "reply_correction",
+                            "content": "已接收本次稿件。请继续撰写其余部分，全部完成时加 <交稿/>。",
+                        },
+                        window_id,
+                    )
                 # The accepted text and the switch back to tools share a checkpoint.
                 # Unexecuted tool batches are persisted before the first side effect.
                 await self.save_progress()
@@ -1066,6 +1117,17 @@ class StoryAgent:
             previous_document = self.document
             legacy_receipt = None
             try:
+                if self.request.write_ending and not (
+                    name.startswith(("read_", "search_"))
+                    or name
+                    in {
+                        "recall_lore",
+                        "find_lore_for_edit",
+                        "new_context",
+                        "write_handoff",
+                    }
+                ):
+                    raise ToolError("PERMISSION_DENIED", "撰写结局只能查阅资料和整理当前工作窗口")
                 if mixed_story:
                     raise ToolError("MIXED_STORY_CALLS", "begin_story 必须单独调用，本批次未执行任何工具")
                 if mixed_rollover:

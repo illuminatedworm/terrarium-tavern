@@ -93,7 +93,7 @@ def session_summaries(store):
     with store.connection() as db:
         return _summaries(
             db.execute(
-                "SELECT s.id,s.title,s.revision,s.persona,s.created,s.channel_origin,s.kemini,"
+                "SELECT s.id,s.title,s.revision,s.persona,s.created,s.sealed_at,s.channel_origin,s.kemini,"
                 f"coalesce(c.name,{SESSION_NAME}) AS name,{SESSION_IMAGE} "
                 "FROM sessions s INDEXED BY sessions_shelf LEFT JOIN cards c ON c.id=s.card "
                 "ORDER BY s.created DESC,s.rowid DESC"

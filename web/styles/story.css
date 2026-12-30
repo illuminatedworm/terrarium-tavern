@@ -209,6 +209,78 @@
   font-size: var(--fs-xs);
 }
 
+.ending-bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 14px 6px 18px;
+  color: var(--text-dialogue);
+  background: linear-gradient(100deg, rgb(var(--accent-rgb) / 0.08), transparent 84%);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--fs-sm);
+}
+.ending-bar.sealed {
+  color: var(--text-story);
+  background: linear-gradient(100deg, rgb(var(--ivory-rgb) / 0.05), transparent 84%);
+}
+.ending-bar span {
+  flex: 1;
+  line-height: 1.55;
+  text-wrap: balance;
+}
+.ending-bar button {
+  flex: none;
+  font-size: inherit;
+  padding: 5px 10px;
+}
+.ending-bar .ending-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: inherit;
+  background: var(--hover-wash);
+}
+.ending-exchange {
+  margin: 0 0 24px 28px;
+  padding: 12px 16px;
+  border-inline-start: 2px solid rgb(var(--accent-rgb) / 0.35);
+  background: linear-gradient(100deg, rgb(var(--accent-rgb) / 0.055), transparent);
+  color: var(--text-story);
+  font-size: var(--fs-base);
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.ending-exchange p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.ending-exchange p + p {
+  margin-top: 12px;
+}
+.ending-exchange b {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  letter-spacing: 0.04em;
+  font-weight: 500;
+}
+.ending-exchange .ending-reply b {
+  color: var(--accent-hover);
+}
+@container story (max-width: 620px) {
+  .ending-bar {
+    gap: 4px;
+    padding-inline: 12px;
+  }
+  .ending-bar button {
+    padding-inline: 7px;
+  }
+  .ending-exchange {
+    margin-left: 0;
+    padding: 10px 12px;
+  }
+}
+
 /* ---------- Reading column ---------- */
 .dialogue-viewport {
   /* The right gutter hosts the history rail and the reading jumps; the left one

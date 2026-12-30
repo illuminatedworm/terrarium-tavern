@@ -483,10 +483,19 @@ def context_fixture(*, compact=False):
     story_state(snapshot)["plot"] = {"text": "完整大纲的尾部_MARKER", "revision": 42}
     records = []
 
-    def compile_current():
+    def compile_current(*, writing=False):
         tools = tool_definitions(session, settings.story_config)
         return compile_window(
-            {}, session, [], snapshot, "继续", settings, tools, input_id="input", continuation=records
+            {},
+            session,
+            [],
+            snapshot,
+            "继续",
+            settings,
+            tools,
+            input_id="input",
+            continuation=records,
+            write_ending=writing,
         )
 
     return SimpleNamespace(
@@ -638,3 +647,129 @@ async def test_context_mode_conversion_preserves_plot_without_writing_or_replann
             assert original["text"] in outlines(compiled["messages"])[-1]
     finally:
         await service.close()
+
+
+async def test_epilogue_discussion_draft_recovery_and_branch_seal(story):
+    from tavern.storage.endings import change
+    from tavern.storage.store import Conflict
+    from tavern.story.ending import EndingEdit
+
+    store, session = story
+    service = runtime(store)
+    sid = session["id"]
+
+    def edit(action, **options):
+        change(store, sid, EndingEdit(expected_revision=session["revision"], action=action, **options))
+        return store.session(sid)
+
+    try:
+        with pytest.raises(ValueError, match="10 轮"):
+            edit("enter")
+        for _ in range(10):
+            ordinary = Model("海边见。")
+            result, session = await turn(service, session, ordinary)
+            assert result["status"] == "committed", result["error"]
+        head = session["head"]
+        assert "尾声专用" not in str(ordinary.requests)
+        session = edit("enter", wishes="留白")
+        chat = Model({"content": "<场外>好，留下一封信。</场外><约定>来信</约定><筹备>记得钟楼</筹备>"})
+        result, session = await turn(service, session, chat, text="", ooc="想看一封信", update_variables=True)
+        assert result["status"] == "committed", result["error"]
+        assert head == session["head"] and len(session["messages"]) == 21
+        assert chat.requests[0]["extra_body"]["tools"] == ordinary.requests[0]["extra_body"]["tools"]
+        assert "尾声专用" in str(chat.requests[0]["messages"])
+        assert session["snapshot"]["story"]["ending"]["wishes"] == "来信"
+        play = Model("明天见。", {"content": "<场外>还有心愿吗？</场外><邀请落幕/>"})
+        result, session = await turn(service, session, play)
+        assert result["status"] == "committed", result["error"]
+        assert "记得钟楼" in str(play.requests[0]["messages"])
+        assert session["snapshot"]["story"]["ending"]["invitation"] == "shown"
+        head = session["head"]
+        writing = dict(text="", write_ending=True)
+        result, session = await turn(
+            service,
+            session,
+            Model({"content": "<历程>在钟楼相约。</历程><继续撰写/>"}, RuntimeError("离线")),
+            **writing,
+        )
+        assert result["status"] == "error" and result["resumable"], result
+        assert session["snapshot"]["story"]["ending"]["draft"] is None
+        resume = Model({"content": "<篇章1>一封信</篇章1><后记>再见。</后记><交稿/>"})
+        result, session = await turn(
+            service, session, resume, resume_turn_id=result["id"], operation_id="resume", **writing
+        )
+        assert result["status"] == "committed", result["error"]
+        result, session = await turn(
+            service, session, Model({"content": "<篇章1>家书</篇章1><交稿/>"}), ooc="改为家书", **writing
+        )
+        assert result["status"] == "committed", result["error"]
+        assert session["head"] == head
+        assert session["snapshot"]["story"]["ending"]["draft"] == {
+            "history": "在钟楼相约。",
+            "chapters": ["家书"],
+            "farewell": "再见。",
+        }
+        session = edit("seal")
+        assert session["sealed_at"]
+        with pytest.raises(Conflict, match="已完结"):
+            edit("leave")
+        with pytest.raises(Conflict, match="已完结"):
+            await turn(service, session, Model("不能续写"))
+        fork = store.fork_session(sid, head, session["revision"])
+        assert not fork["sealed_at"] and fork["snapshot"]["story"]["ending"]["draft"] is None
+        assert fork["snapshot"]["story"]["ending"]["notes"] == "记得钟楼"
+        change(store, fork["id"], EndingEdit(expected_revision=0, action="leave"))
+        fork = store.session(fork["id"])
+        normal = Model("普通续写")
+        result, fork = await turn(service, fork, normal, text="", ooc="继续")
+        assert result["status"] == "committed" and fork["messages"][-1]["raw"] == "普通续写"
+        assert "尾声已撤销" in str(normal.requests)
+        payload, blobs = package(store, sessions=[sid])
+        imported = import_package(store, payload, blobs)["sessions"][0]
+        restored = store.session(imported)
+        assert restored["sealed_at"] == session["sealed_at"]
+        assert restored["snapshot"]["story"]["ending"] == session["snapshot"]["story"]["ending"]
+    finally:
+        await service.close()
+
+
+def test_epilogue_checkpoint_restores_paused_manuscript_without_changing_protocol():
+    from tavern.story.ending import Ending, receive
+
+    ctx = context_fixture(compact=True)
+    ctx.snapshot["story"]["version"] = 4
+    ordinary = ctx.compile()
+    state = ctx.snapshot["story"]
+    assert "尾声专用工具协议补丁" not in str(ordinary["messages"])
+    args = dict(writing=True, story=False, player="最后一封信", discussion=True)
+    partial, more = receive(Ending(active=True).model_dump(), "<历程>回顾尾标</历程><继续撰写/>", **args)
+    assert more and not partial["exchanges"]
+    paused, more = receive(partial, "<场外>是否留白？</场外>", **args)
+    assert paused["question"] and not more
+    with pytest.raises(ValueError, match="至少一篇"):
+        receive(paused, "<后记>再见</后记><交稿/>", **args)
+    state["ending"] = paused
+    first = ctx.compile(writing=True)
+    assert first["_compact_signature"] == ordinary["_compact_signature"]
+    assert first["tools"] == ordinary["tools"]
+    assert "是否留白" in str(first["messages"])
+    ctx.records.extend(first["context_additions"])
+    state["compaction"] = {
+        "version": 1,
+        "origin": response_origin(ctx.settings),
+        "signature": first["_compact_signature"],
+        "covered": hashes(first["_compact_body"]),
+        "items": [{"type": "compaction", "encrypted_content": "opaque-manuscript"}],
+    }
+    after = ctx.compile(writing=True)
+    assert after["compaction_opaque"]
+    frames = [m["content"] for m in after["context_additions"] if m.get("source") == "ending"]
+    assert len(frames) == 1 and "回顾尾标" in frames[0] and "是否留白" in frames[0]
+    ctx.records.extend(after["context_additions"])
+    assert not ctx.compile(writing=True)["context_additions"]
+    args["player"] = "留白"
+    draft, more = receive(paused, "<篇章1>来信</篇章1><后记>保重</后记><交稿/>", **args)
+    assert not draft["question"] and not more
+    assert draft["draft"]["history"] == "回顾尾标" and paused["draft"]["chapters"] == []
+    state["ending"] = Ending().model_dump()
+    assert "尾声已撤销" in str(ctx.compile()["messages"])

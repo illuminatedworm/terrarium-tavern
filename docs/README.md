@@ -31,6 +31,7 @@
 |---|---|
 | 参考文件、联网调查与报告送达 | [资料调查](design/novel-research.md) |
 | 剧情窗口、笔记与恢复 | [剧情架构](design/story.md) |
+| 尾声、共同创作与完结封存 | [故事结局](design/story-ending.md) |
 | 参谋 agent 的剧情快照、咨询记录与偏好提交 | [参谋 agent 设计](design/advisor.md) |
 | 编辑草稿、连续上下文与保存 | [制卡 agent 设计](design/card-author.md) |
 | 制卡工具、引用与续接接口 | [制卡 agent 工具协议](reference/card-author-tools.md) |

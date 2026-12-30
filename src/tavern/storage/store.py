@@ -850,6 +850,7 @@ class Store(MessageAdapters):
                     **dict(source),
                     "id": new_sid,
                     "head": ids[head],
+                    "sealed_at": None,
                     "revision": 0,
                     "created": time.time(),
                     "title": title,
@@ -881,6 +882,9 @@ class Store(MessageAdapters):
                     ).rowcount:
                         raise ValueError("剧情快照引用的角色文档缺失，未创建分支")
                     copied_documents.add(ref)
+                if head == row["id"] and (ending := snapshot.get("story", {}).get("ending")):
+                    # A manuscript is outside the playable timeline, even for a sealed source.
+                    ending.update(draft=None, question=False)
                 remap_snapshot(snapshot, ids)
                 insert_row(
                     db,
@@ -1173,6 +1177,9 @@ class Store(MessageAdapters):
                 (sid,),
             ).fetchone():
                 raise Conflict("请先完成或取消当前回合")
+            from tavern.storage.endings import writable
+
+            writable(db, sid)
             branch = branch_path(db, sid, session["head"])
             remove_injection(db, [m["id"] for m in branch], anchor_id, entry_id)
             db.execute("UPDATE sessions SET revision=revision+1 WHERE id=?", (sid,))
@@ -1196,6 +1203,9 @@ class Store(MessageAdapters):
                 "SELECT 1 FROM context_operations WHERE session=? AND status IN ('queued','running')", (sid,)
             ).fetchone():
                 raise Conflict("请先完成或取消上下文整理")
+            from tavern.storage.endings import writable
+
+            writable(db, sid)
             db.execute(
                 "UPDATE sessions SET card_data=json_set(card_data,'$.permission',?),revision=revision+1 WHERE id=?",
                 (int(enabled), sid),
@@ -1247,6 +1257,10 @@ class Store(MessageAdapters):
                 "SELECT 1 FROM context_operations WHERE session=? AND status IN ('queued','running')", (sid,)
             ).fetchone():
                 raise Conflict("请先完成或取消上下文整理")
+            if set(fields) - {"title"}:
+                from tavern.storage.endings import writable
+
+                writable(db, sid)
             assignments = ",".join(f"{k}=?" for k in fields)
             r = db.execute(
                 f"UPDATE sessions SET {assignments},revision=revision+1 WHERE id=? AND revision=?",
@@ -1421,6 +1435,25 @@ class Store(MessageAdapters):
                 (sid,),
             ).fetchone():
                 raise Conflict("当前会话已有运行中的回合")
+            from tavern.storage.endings import writable
+
+            writable(db, sid)
+            # Admission only needs scalar flags, not a second decoded manuscript
+            # under the SQLite writer lock.
+            ending = db.execute(
+                "SELECT json_extract(snapshot,'$.story.ending.active') AS active,"
+                "json_type(snapshot,'$.story.ending.draft')='object' AS reviewing,"
+                "json_extract(snapshot,'$.story.ending.question') AS question "
+                "FROM messages WHERE session=? AND id=?",
+                (sid, session["head"]),
+            ).fetchone()
+            if request.write_ending:
+                if not ending or not ending["active"] or request.mode != "send" or request.text.strip():
+                    raise Conflict("只能在尾声中通过场外要求撰写结局")
+                if request.update_variables or request.allow_content_edit:
+                    raise Conflict("撰写结局不能修改变量或设定")
+            elif ending and (ending["reviewing"] or ending["question"]):
+                raise Conflict("请先审阅结局或选择「返回故事」")
             if request.replacement_text is not None:
                 target = request.message_id or session["head"]
                 user = db.execute(
@@ -1459,6 +1492,7 @@ class Store(MessageAdapters):
                     "update_variables",
                     "regenerate_include_reply",
                     "replacement_text",
+                    "write_ending",
                 )
                 if any(getattr(previous, field) != getattr(request, field) for field in matching):
                     raise Conflict("续接请求的输入或授权已改变，请重新开始本轮")
@@ -1517,6 +1551,7 @@ class Store(MessageAdapters):
                                             "order": assistant_seq * 10,
                                             "content": message["content"],
                                             "is_story": bool(message.get("_story_received")),
+                                            **({"ending": True} if message.get("_ending") else {}),
                                         }
                                     ),
                                     time.time(),
@@ -1911,6 +1946,9 @@ class Store(MessageAdapters):
                 return
             if turn["status"] not in ("running", "awaiting_review"):
                 raise Conflict("回合已取消或结束")
+            from tavern.storage.endings import writable
+
+            writable(db, turn["session"])
             req = json.loads(turn["request"])
             current = db.execute(
                 "SELECT head,cache_breakpoint_follow FROM sessions WHERE id=?", (turn["session"],)
