@@ -2192,10 +2192,7 @@ async def test_tool_catalog_switches_persist_and_enforce_permissions(story):
             assert names.isdisjoint({"search_lore", "search_read_lore", "search_lore_entries", "read_lore"})
             for tool in catalog:
                 assert tool["enabled"] == (tool["name"] not in {*feature_controlled, *initially_disabled})
-                if tool["name"] == "write_plot":
-                    description = tool["description"].replace(" (锚点)", "").replace(" (冷酷度)", "")
-                    tool = {**tool, "description": description}
-                elif tool["name"] == "new_context":
+                if tool["name"] == "new_context":
                     # Match the exact range label shown to the model in the status line.
                     tool = {**tool, "description": tool["description"].replace(" (原始历史)", "")}
                 assert not re.search(r"[\u4e00-\u9fff]", json.dumps(tool, ensure_ascii=False))

@@ -213,14 +213,13 @@ Archive a note that is no longer relevant. It drops out of normal searches but s
 ## `write_plot`
 
 ```text
-Create or fully replace this branch's author-level outline. Build on <tavern_plot> or your later successful write, preserving its structure and all still-valid material. Keep each anchor (锚点) and its severity (冷酷度) unchanged until fulfilled or the user asks out of character to change it.
-Other plans are revisable possibilities. Keep the outline separate from established events, character knowledge and decisions reserved for the user.
+Create or fully replace the current author-level outline. Build on <tavern_plot> or your latest successful write. Preserve valid material, especially unfulfilled anchors and their impact grades, as required by the plot protocol.
 ```
 
 请求：
 
 ```json
-{"content":"## 核心\n- 守塔人为何藏起旧信？\n## 锚点\n- 【严酷】旧信出自守塔人已故的兄长；七日后补给船靠港，守塔人随船离岛。\n## 各方动向\n- 守塔人：想让旧信永远沉默；若用户追问，会提前出海。\n## 当前阶段\n- 若用户前往港口，守塔人的隐瞒引出冲突。\n## 伏笔\n- 旧信的火漆：远期视选择揭开来历，尚未回收。"}
+{"content":"## 核心\n- 守塔人为何藏起旧信？体验基调是轻松探秘，乐趣在于自己发现线索。\n## 锚点\n- 【一般收益】明早大退潮，通往灯塔岛的石道会露出水面两小时，步行上岛可省下高昂的包船费。\n- 【中性】旧信写于灯塔落成那天。\n## 各方动向\n- 守塔人想瞒住旧信的来历，正准备收起旧相册。\n## 当前阶段\n- 若玩家前往港口，可从码头的潮汐表得知通行时间。\n## 伏笔\n- 旧信上的火漆印也出现在落成典礼的照片里，尚未回收。"}
 ```
 
 成功返回：

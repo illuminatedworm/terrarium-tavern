@@ -497,6 +497,9 @@ def context_fixture(*, compact=False):
 def test_plot_frames_follow_edits_disable_clear_and_do_not_expose_metadata():
     ctx = context_fixture()
     first = ctx.compile()
+    grades = ("重大损失", "一般损失", "中性", "一般收益", "重大收益")
+    protocol = next(m["content"] for m in first["trace"] if m.get("source") == "tool_protocol")
+    assert all(grade in protocol for grade in grades)
     ctx.records.extend(first["context_additions"])
     assert ctx.compile()["messages"] == first["messages"]
     for text in ("新大纲", "完整大纲的尾部_MARKER", ""):
@@ -507,15 +510,18 @@ def test_plot_frames_follow_edits_disable_clear_and_do_not_expose_metadata():
         assert text in additions[0]["content"]
         ctx.records.extend(current["context_additions"])
     assert "本轮结束前成功调用 write_plot" in outlines(current["messages"])[-1]
-    ctx.snapshot["story"]["plot"]["text"] = "暂停后重开大纲"
+    outline = "【一般收益】退潮时可步行登岛，省下包船费。"
+    ctx.snapshot["story"]["plot"]["text"] = outline
     ctx.session["plot_enabled"] = False
     paused = ctx.compile()
     assert "剧情规划已关闭" in outlines(paused["messages"])[-1]
-    assert "暂停后重开大纲" not in str(paused["messages"])
+    assert outline not in str(paused["messages"])
+    paused_protocol = next(m["content"] for m in paused["trace"] if m.get("source") == "tool_protocol")
+    assert not any(grade in paused_protocol for grade in grades)
     ctx.records.extend(paused["context_additions"])
     ctx.session["plot_enabled"] = True
     opened = ctx.compile()
-    assert "暂停后重开大纲" in outlines(opened["messages"])[-1]
+    assert outline in outlines(opened["messages"])[-1]
     for forbidden in ('"revision"', '"checkpoint"', ctx.snapshot["story"]["window"]["id"]):
         assert forbidden not in json.dumps(opened["messages"])
 

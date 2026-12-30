@@ -366,11 +366,9 @@ SPECS = {
     ),
     "write_plot": (
         Plot,
-        "Create or fully replace this branch's author-level outline. Build on <tavern_plot> or your later "
-        "successful write, preserving its structure and all still-valid material. Keep each anchor (锚点) and its "
-        "severity (冷酷度) unchanged until fulfilled or the user asks out of character to change it.\n"
-        "Other plans are revisable possibilities. Keep the outline separate from established events, character "
-        "knowledge and decisions reserved for the user.",
+        "Create or fully replace the current author-level outline. Build on <tavern_plot> or your latest "
+        "successful write. Preserve valid material, especially unfulfilled anchors and their impact grades, "
+        "as required by the plot protocol.",
     ),
     "write_handoff": (
         HandoffWrite,

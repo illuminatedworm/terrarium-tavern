@@ -111,7 +111,7 @@ async function refresh() {
     <div class="scene-block-head">
       <h3>
         剧情规划<FieldHelp
-          tooltip="开启后由模型主导局势：你决定角色言行，结果由模型裁决；大纲中的锚点不因故事内言行改变，只能用场外指令调整。关闭后保留大纲并暂停使用。"
+          tooltip="开启后，你决定角色言行，模型依据人物动机和世界规则裁决结果。故事内的行动可以影响锚点兑现的方式和后果。要改动锚点或等级，可用场外发言或直接编辑大纲。关闭后保留大纲并暂停使用。"
         />
       </h3>
       <input
@@ -135,13 +135,13 @@ async function refresh() {
         <label>
           <span
             >阶段大纲（含未来剧情）<FieldHelp
-              tooltip="你写下或改动的锚点模型会原样保留，其余内容模型仍可随剧情调整。保存空白大纲后，开启状态下的下一回合会重新建纲。"
+              tooltip="每条锚点按对你和角色的影响只标一档（重大损失、一般损失、中性、一般收益、重大收益）。除非你在场外要求调整，模型应保留锚点和等级直到兑现。开启时保存空白大纲，下一回合会重新建纲。"
           /></span>
           <textarea
             v-model="text"
             rows="10"
             :disabled="working || !session.head"
-            placeholder="核心、锚点、各方动向、人物变化、当前阶段、后续方向、伏笔…"
+            placeholder="核心（含体验基调）、锚点、各方动向、人物变化、当前阶段、后续方向、伏笔…"
           />
         </label>
         <p v-if="!session.head" class="plot-note">可以先开启功能；发送第一条消息后即可保存和编辑大纲。</p>
