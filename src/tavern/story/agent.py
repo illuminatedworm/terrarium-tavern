@@ -49,6 +49,7 @@ from tavern.story.delivery import (
     plain_story_parts,
     project_rejected_kemini_notes,
 )
+from tavern.story.ending import prepare_writing
 from tavern.story.ending import receive as receive_ending
 from tavern.story.lore import LoreReplay, inject_lore, lore_match, retain_lore
 from tavern.story.lore_records import freeze_admissions, publish_input_ready
@@ -94,6 +95,9 @@ class StoryAgent:
         self.epilogue = self.state.get("ending", {}).get("active", False)
         self.discussion = self.epilogue and request.mode == "send" and not user_message["raw"].strip()
         self.ending_only = (progress or {}).get("ending_only", False)
+        self.reviewing_ending = request.write_ending and prepare_writing(
+            session["snapshot"]["story"]["ending"], self.state["ending"], progress, player=request.ooc
+        )
         self.exiting = set()
         if not progress and script_mirror and script_mirror.get("loreModified"):
             # Initialization callbacks precede the model. Merge their authored
@@ -686,11 +690,10 @@ class StoryAgent:
         try:
             added = []
             if self.settings.story_config.auto_retrieval and not self.resumed:
-                from tavern.core.ooc import story_of
+                from tavern.core.ooc import model_ooc, story_of
 
-                added = await self.retrieve(
-                    story_of(self.request.text, self.request.ooc), source="auto", ooc=self.request.ooc
-                )
+                ooc = model_ooc(self.request.ooc, write_ending=self.request.write_ending)
+                added = await self.retrieve(story_of(self.request.text, ooc), source="auto", ooc=ooc)
             await run_io(
                 publish_input_ready,
                 self.store,
@@ -712,15 +715,16 @@ class StoryAgent:
                 await self.resume_tools()
                 if self.model_completed:
                     return await self.finished_text()
-                if self.resume_reason:
-                    # Update only the obsolete instruction. The same message
-                    # can also describe outstanding variable or planning work.
+                if self.resume_reason and not self.request.write_ending:
+                    # Only narrative delivery changes protocol. A manuscript
+                    # correction can quote the player's original wishes verbatim.
                     obsolete = (
                         "请先单独调用 begin_story"
                         if self.direct_story
                         else "请单独调用 write_story 交付本段正文原文"
                     )
                     self.resume_reason = self.resume_reason.replace(obsolete, self.delivery_instruction())
+                if self.resume_reason:
                     self.append(
                         {
                             "role": "system",
@@ -992,6 +996,7 @@ class StoryAgent:
                             story=self.story is not None,
                             player=self.request.ooc,
                             discussion=self.discussion,
+                            reviewing=self.reviewing_ending,
                         )
                     except ValueError as error:
                         self.request_context.routing.clear()
@@ -1005,6 +1010,7 @@ class StoryAgent:
                     self.append_assistant(commentary, window_id)
                 assistant_seq = self.append_assistant(assistant, window_id)
                 if more:
+                    self.reviewing_ending = False
                     self.append(
                         {
                             "role": "system",

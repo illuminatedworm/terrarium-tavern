@@ -85,8 +85,9 @@ export function useStoryTurns(
   // Finished turns are reopened without replaying SSE, so recover their input
   // from the persisted request, including replacements awaiting an atomic commit.
   const visiblePendingInput = computed((): PendingInput | null => {
-    if (pendingInput.value) return pendingInput.value;
     const request = activeTurn.value?.request;
+    if (request?.write_ending && !request.ooc) return null;
+    if (pendingInput.value) return pendingInput.value;
     if (!request) return null;
     const text = request.mode === 'regenerate' ? request.replacement_text : request.text;
     return text || request.ooc ? { raw: text || '', ooc: request.ooc } : null;

@@ -397,6 +397,11 @@ def test_all_branches_lore_sources_and_cache_anchors_are_remapped(tmp_path):
     bundle = raw["sessions"][0]
     assert bundle["documents"] == [frozen]
     assert [m["snapshot"]["content"]["document"] for m in bundle["messages"]] == [1, 1]
+    # Exercise the first numbered format independently of the current round trip below.
+    raw["version"] = 29
+    bundle["session"].pop("sealed_at")
+    for record in bundle["messages"]:
+        record["snapshot"]["story"]["version"] = 4
     bundle["messages"][0]["snapshot"]["content"]["document"] = 0
     corrupt = io.BytesIO()
     with zipfile.ZipFile(corrupt, "w") as bad:

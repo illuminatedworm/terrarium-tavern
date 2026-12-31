@@ -362,6 +362,18 @@ async def main(single_viewport=False, report_activity_only=False):
                     await page.locator(".ending-bar button").last.click()
                     await dialog.get_by_role("button", name="撰写结局", exact=True).click()
                     await expect(dialog.locator("article")).to_contain_text("信中写着")
+                    note = dialog.get_by_role("textbox", name="商议修改")
+                    await note.fill("先不改稿，和我道个别吧。")
+                    await dialog.locator(".expectations > summary").click()
+                    await dialog.get_by_label("结局期待").fill("保留旧港来信")
+                    await dialog.get_by_role("button", name="保存期待和额度").click()
+                    await expect(dialog.locator(".unsaved")).to_have_count(0)
+                    await expect(note).to_have_value("先不改稿，和我道个别吧。")
+                    app.state.service.story.provider_factory = lambda: Model(
+                        {"content": "<场外>旧港再会。</场外>"}
+                    )
+                    await dialog.get_by_role("button", name="商议修改", exact=True).click()
+                    await expect(dialog.get_by_text("旧港再会。", exact=True)).to_be_visible()
                     await dialog.get_by_role("button", name="让故事落幕", exact=True).click()
                     await dialog.get_by_role("button", name="确认让故事落幕", exact=True).click()
                     await expect(page.locator(".ending-bar")).to_contain_text("已完结")

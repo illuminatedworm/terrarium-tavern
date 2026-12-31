@@ -1004,7 +1004,10 @@ def read_package(content, store=None):
         raise ValueError("无法读取数据包，请选择完整的个人数据 ZIP") from None
     if not isinstance(package, dict):
         raise ValueError("数据包清单无效")
-    if package.get("version") == 29:
+    # Version 29 introduced package-local document numbers. Later formats
+    # still need them resolved before either preview or import validates cards.
+    version = package.get("version")
+    if type(version) is int and 29 <= version <= PACKAGE_VERSION:
         if not isinstance(package.get("sessions"), list):
             raise ValueError("数据包对话清单无效")
         for bundle in package["sessions"]:

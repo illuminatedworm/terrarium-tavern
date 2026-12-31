@@ -686,21 +686,58 @@ async def test_epilogue_discussion_draft_recovery_and_branch_seal(story):
         assert session["snapshot"]["story"]["ending"]["invitation"] == "shown"
         head = session["head"]
         writing = dict(text="", write_ending=True)
+        unsolicited = Model({"content": "<约定>改成自传</约定><场外>换个写法。</场外>"})
+        result, session = await turn(service, session, unsolicited, operation_id="unsolicited", **writing)
+        assert "请按最新约定撰写结局。" in str(unsolicited.requests[0]["messages"])
+        assert result["status"] == "error" and "玩家的场外发言" in result["error"]
+        assert session["snapshot"]["story"]["ending"]["wishes"] == "来信"
+
+        # Both required sections exist, but the model has not handed in the work.
         result, session = await turn(
             service,
             session,
-            Model({"content": "<历程>在钟楼相约。</历程><继续撰写/>"}, RuntimeError("离线")),
+            Model(
+                {"content": "<历程>在钟楼相约。</历程><篇章1>一封信</篇章1><继续撰写/>"},
+                {"content": "<场外>要后记吗？</场外>"},
+            ),
+            **writing,
+        )
+        assert result["status"] == "committed", result["error"]
+        paused = session["snapshot"]["story"]["ending"]
+        assert paused["question"] and paused["exchanges"][-1] == {"player": "", "reply": "要后记吗？"}
+        with pytest.raises(Conflict, match="完成并审阅"):
+            edit("seal")
+        result, session = await turn(
+            service, session, Model({"content": "<后记>再见。</后记><交稿/>"}), ooc="要", **writing
+        )
+        assert result["status"] == "committed", result["error"]
+
+        # A revision starts in review. A resumed, unfinished replacement must not
+        # inherit the previous manuscript's eligibility to seal.
+        result, session = await turn(
+            service,
+            session,
+            Model({"content": "<篇章1>家书</篇章1><继续撰写/>"}, RuntimeError("离线")),
+            ooc="改为家书",
             **writing,
         )
         assert result["status"] == "error" and result["resumable"], result
-        assert session["snapshot"]["story"]["ending"]["draft"] is None
-        resume = Model({"content": "<篇章1>一封信</篇章1><后记>再见。</后记><交稿/>"})
+        assert session["snapshot"]["story"]["ending"]["draft"]["chapters"] == ["一封信"]
+        resume = Model({"content": "<场外>还保留后记吗？</场外>"})
         result, session = await turn(
-            service, session, resume, resume_turn_id=result["id"], operation_id="resume", **writing
+            service,
+            session,
+            resume,
+            resume_turn_id=result["id"],
+            operation_id="resume",
+            ooc="改为家书",
+            **writing,
         )
         assert result["status"] == "committed", result["error"]
+        with pytest.raises(Conflict, match="完成并审阅"):
+            edit("seal")
         result, session = await turn(
-            service, session, Model({"content": "<篇章1>家书</篇章1><交稿/>"}), ooc="改为家书", **writing
+            service, session, Model({"content": "<后记>再见。</后记><交稿/>"}), ooc="保留后记", **writing
         )
         assert result["status"] == "committed", result["error"]
         assert session["head"] == head
@@ -773,3 +810,36 @@ def test_epilogue_checkpoint_restores_paused_manuscript_without_changing_protoco
     assert draft["draft"]["history"] == "回顾尾标" and paused["draft"]["chapters"] == []
     state["ending"] = Ending().model_dump()
     assert "尾声已撤销" in str(ctx.compile()["messages"])
+
+
+def test_legacy_ending_checkpoint_cannot_authorize_wishes_or_seal_a_question():
+    from tavern.story.ending import Ending, prepare_writing
+
+    original = Ending(active=True, wishes="留白").model_dump()
+    instruction = "请按最新约定撰写结局。"
+    # The old worker stopped after saving the final reply, before local commit.
+    # It treated the default instruction as speech and both sections as delivery.
+    working = {
+        **original,
+        "wishes": "写明结局",
+        "source": "discussion",
+        "draft": {"history": "历程", "chapters": ["上篇"], "farewell": ""},
+        "exchanges": [{"player": instruction, "reply": "下篇写谁？"}],
+    }
+    progress = {
+        "user": {"ooc": instruction},
+        "ending_only": True,
+        "new_trace": [
+            {
+                "message": {
+                    "_ending": True,
+                    "content": "<约定>写明结局</约定><历程>历程</历程><篇章1>上篇</篇章1><继续撰写/>",
+                }
+            },
+            {"message": {"_ending": True, "content": "<场外>下篇写谁？</场外>"}},
+        ],
+    }
+    assert not prepare_writing(original, working, progress, player="")
+    assert working["question"] and working["draft"]["chapters"] == ["上篇"]
+    assert working["wishes"] == "留白" and working["source"] == "player"
+    assert working["exchanges"] == [{"player": "", "reply": "下篇写谁？"}]

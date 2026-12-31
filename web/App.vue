@@ -2612,7 +2612,7 @@ useTimedError(error);
           />
           <EndingPanel
             v-else-if="panel === 'ending' && session"
-            :key="session.id + '-' + session.revision"
+            :key="session.id + '-' + session.head"
             :style="readingStyle"
             :title="session.title || name"
             :rounds="storyRounds.at(-1) || 0"

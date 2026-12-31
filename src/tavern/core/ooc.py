@@ -10,6 +10,11 @@ def ooc_block(ooc: str) -> str:
     return f"<ooc>\n{ooc}\n</ooc>"
 
 
+def model_ooc(ooc: str, *, write_ending: bool) -> str:
+    """A button-only writing instruction must never authorize edits as the player's own words."""
+    return "请按最新约定撰写结局。" if write_ending and not ooc else ooc
+
+
 def with_ooc(text: str, ooc: str) -> str:
     if not ooc:
         return text

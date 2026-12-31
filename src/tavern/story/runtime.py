@@ -215,7 +215,7 @@ class StoryRuntime:
                 # realm, run regexes or copy the entire script mirror for a writing task.
                 mirror = None
                 rules, input_raw = [], request.text
-                from tavern.core.ooc import with_ooc
+                from tavern.core.ooc import model_ooc, with_ooc
 
                 if not request.write_ending:
                     script = await self.runtime.open(
@@ -242,7 +242,7 @@ class StoryRuntime:
                     if progress
                     else with_ooc(
                         await script.call("transform", input_raw, rules, 1, "model", 0) if script else "",
-                        request.ooc,
+                        model_ooc(request.ooc, write_ending=request.write_ending),
                     )
                 )
                 request.text = model_input
@@ -267,6 +267,10 @@ class StoryRuntime:
                         "snapshot": copy.deepcopy(before) if script else {},
                     }
                 )
+                if progress and request.write_ending:
+                    # Older checkpoints copied the button instruction into the player's field.
+                    # Resume already verified the submitted request. Keep the frozen model text.
+                    user["ooc"] = request.ooc
                 if not progress and script:
                     for mid, role, text in ((input_id, "user", input_raw), (output_id, "assistant", "")):
                         mirror["messages"].append(

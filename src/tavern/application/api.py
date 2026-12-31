@@ -37,7 +37,7 @@ from tavern.core.models import (
     TurnRequest,
     TurnReview,
 )
-from tavern.core.ooc import with_ooc
+from tavern.core.ooc import model_ooc, with_ooc
 from tavern.storage import library
 from tavern.storage.store import Conflict, Store, dump
 
@@ -800,10 +800,7 @@ def create_app(data_dir=None):
         ending = s["snapshot"]["story"].get("ending")
         if writing and (not ending or not ending["active"] or s["sealed_at"]):
             raise ValueError("只可在尾声中预览撰写请求")
-        ooc = ooc.strip()
-        if writing:
-            text, ooc = "", ooc or "请按最新约定撰写结局。"
-        text = with_ooc(text, ooc)
+        text = with_ooc("" if writing else text, model_ooc(ooc.strip(), write_ending=writing))
         from tavern.core.message_adapter import bind_adapter
         from tavern.story.context import compile_window, load_trace
         from tavern.story.tools import tool_definitions

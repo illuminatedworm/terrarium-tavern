@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { saveDownload } from '../../lib/download';
 import { notify } from '../../lib/notifications';
 import type { StoryEnding } from '../../lib/types';
@@ -27,6 +27,17 @@ const dirty = computed(
 );
 const note = ref('');
 const confirm = ref('');
+// A same-node refresh can change the agreement or manuscript. Keep unsent
+// edits, but never carry a confirmation over to the refreshed manuscript.
+watch(
+  () => props.ending,
+  (current, previous) => {
+    confirm.value = '';
+    if (wishes.value.trim() === previous?.wishes || wishes.value.trim() === current?.wishes)
+      wishes.value = current?.active ? current.wishes : '';
+    if (extended.value === !!previous?.extended) extended.value = !!current?.extended;
+  },
+);
 const includeHistory = ref(true);
 const includeFarewell = ref(true);
 const includeDates = ref(true);
@@ -246,7 +257,7 @@ async function download() {
             <button class="quiet" @click="confirm = ''">取消</button>
             <button
               class="primary"
-              :disabled="disabled || (dirty && confirm === 'seal')"
+              :disabled="disabled || (confirm === 'seal' && (dirty || !!note.trim()))"
               @click="change(confirm)"
             >
               确认{{ buttons[confirm] }}

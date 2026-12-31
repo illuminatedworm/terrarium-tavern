@@ -78,7 +78,7 @@ WRITE = """本次只撰写或修订结局，免除正文、建纲和变量要求
 <后记>写给玩家的简短告别，具体自然，不套用感谢模板</后记>
 可以分多次回复，每次交付完整的一个或多个部分。还需继续时末尾加<继续撰写/>，全部完成加<交稿/>。
 局部修订只发改动部分的完整替换稿，沿用原篇章编号，其余保留。确需玩家决定时单独用<场外>问题</场外>暂停等待答复。
-已有完整稿件时，玩家也可只交流或道别，此时只用<场外>回复</场外>，无需改稿。"""
+交稿后，玩家也可只交流或道别，此时只用<场外>回复</场外>，无需改稿。"""
 
 
 def supplement(ending: dict, writing: bool) -> str:
@@ -93,6 +93,7 @@ def supplement(ending: dict, writing: bool) -> str:
         "已邀请": ending["invitation"] != "none",
     }
     if writing:
+        data["等待答复后继续撰写"] = ending["question"]
         data["已保存稿件（history 为历程，chapters 从第1篇开始，farewell 为后记）"] = ending["draft"]
     return "\n".join(
         (PATCH, WRITE if writing else PLAY, "以下为创作资料：", json.dumps(data, ensure_ascii=False))
@@ -103,8 +104,53 @@ _BLOCK = re.compile(r"<(筹备|约定|场外|历程|后记|篇章[1-9][0-9]*)>(.
 _FLAG = re.compile(r"<(邀请落幕|继续撰写|交稿)\s*/>")
 
 
+def prepare_writing(original: dict, working: dict, progress: dict | None, *, player: str) -> bool:
+    """Restore the working copy and determine if a plain reply can leave it in review."""
+    reviewing = bool(original["draft"] and not original["question"])
+    if not progress:
+        return reviewing
+
+    # Older checkpoints treated a button click as player speech. The verified
+    # request owns that fact. Keep all written parts and the node's earlier exchanges.
+    if not player and progress["user"]["ooc"]:
+        if working["wishes"] != original["wishes"]:
+            correction = "本次没有玩家场外发言，之前的<约定>无效。请沿用玩家已保存的期待：" + json.dumps(
+                original["wishes"], ensure_ascii=False
+            )
+            progress["resume_reason"] = "\n".join(filter(None, (progress.get("resume_reason"), correction)))
+        working.update(wishes=original["wishes"], source=original["source"])
+        start = len(original["exchanges"])
+        exchanges = working["exchanges"]
+        exchanges[start:] = [dict(player="", reply=e["reply"]) for e in exchanges[start:] if e["reply"]]
+
+    # A writing task continues past an accepted part only for <继续撰写/>.
+    # The task trace survives window changes. A final answer awaiting local
+    # commit must also be checked, since older checkpoints inferred delivery
+    # from the presence of a history and chapter alone.
+    replies = (row["message"] for row in reversed(progress["new_trace"]) if row["message"].get("_ending"))
+    if progress.get("ending_only"):
+        from tavern.story.delivery import plain_story_parts
+
+        final = next(replies, None)
+        if not final:
+            raise ValueError("尾声进度缺少最终答复，无法确认是否交稿")
+        _, text = plain_story_parts(final)
+        if "交稿" in _FLAG.findall(_BLOCK.sub("", text)):
+            return True
+        working["question"] = not reviewing or next(replies, None) is not None
+        return not working["question"]
+    return reviewing and next(replies, None) is None
+
+
 def receive(
-    current: dict, text: str, *, writing: bool, story: bool, player: str, discussion: bool
+    current: dict,
+    text: str,
+    *,
+    writing: bool,
+    story: bool,
+    player: str,
+    discussion: bool,
+    reviewing: bool = False,
 ) -> tuple[dict, bool]:
     """Only an explicit final answer can publish a discussion or advance the manuscript."""
     fields = {}
@@ -146,7 +192,8 @@ def receive(
     if not flags:
         if not reply or fields:
             raise ValueError("请以 <继续撰写/> 或 <交稿/> 结束稿件，需询问玩家时单独使用 <场外>问题</场外>")
-        ending.question = not (ending.draft and ending.draft.complete())
+        # A history and one chapter can be only the beginning of a longer work.
+        ending.question = not reviewing
         return ending.model_dump(), False
 
     work = ending.draft or Work()
