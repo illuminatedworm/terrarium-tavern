@@ -2,7 +2,7 @@
 
 先按任务找使用指南。需要核对数据归属或调用顺序时，再读设计和接口参考。参谋 agent 默认跟随剧情模型，每次新咨询会带入本分支已提交的剧情窗口。
 
-当前源码版本为 **v0.9.5（实验阶段）**。Windows x64 便携包和 Android ARM64 APK 见 [GitHub 发布页](https://github.com/illuminatedworm/terrarium-tavern/releases)。历史里程碑、版本变化与升级注意事项见[版本记录](changelog.md)。
+当前源码版本为 **v0.10.0（实验阶段）**。Windows x64 便携包和 Android ARM64 APK 见 [GitHub 发布页](https://github.com/illuminatedworm/terrarium-tavern/releases)。历史里程碑、版本变化与升级注意事项见[版本记录](changelog.md)。
 
 ## 开始使用
 

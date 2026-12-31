@@ -20,8 +20,9 @@ def editor():
     owner = SimpleNamespace(
         context=SimpleNamespace(view=ModelView()),
         legacy=True,
+        request={},
         reads={},
-        working={},
+        working={"cards": [item]},
         edits=SimpleNamespace(item=lambda working, ref: item),
     )
     return EditorTools(owner), item

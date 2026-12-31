@@ -24,7 +24,7 @@
 ## 角色和标签
 
 - “发送角色”可选 `system`、`developer`、`user`、`assistant`。可调资料在 Google GenAI 默认用 `user`，其他协议通常用 `system`。制卡 agent 的草稿概览、确认资料、交接笔记、引用用户角色、引用本地文件和待保存用户角色默认用 `user`。
-- Anthropic Messages 的剧情消息中，“本轮正文草稿”“回合完成标记”和“回复纠正要求”默认用带标签的 `user`。这些消息可能紧跟助手正文或位于下一次用户输入之前，[Anthropic 不允许在这些位置插入有内容的系统消息](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#limitations)。已有自定义映射优先。如果收尾或续接时遇到相关角色错误，可在当前故事的消息适配中将对应行恢复为“默认”。
+- Anthropic Messages 的剧情消息中，“本轮正文草稿”“回合完成标记”“回复纠正要求”和“尾声专用协议补丁”默认用带标签的 `user`。这些消息可能紧跟助手正文或位于下一次用户输入之前，[Anthropic 不允许在这些位置插入有内容的系统消息](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#limitations)。已有自定义映射优先。如果收尾或续接时遇到相关角色错误，可在当前故事的消息适配中将对应行恢复为“默认”。
 - “标签包裹”只控制程序为该类型添加的外层标签。正文原有标签和工具结果格式不变。没有对应标签的类型无法勾选。
 - 点某行的“默认”会同时恢复该类型在当前协议下的角色和标签。**手动切换接口协议会重置切入协议的可调角色，包括兼容类型。** 标签选项和其他协议保持不变。对话适配页打开时显示本对话所选提供商的实际协议。这里的协议选择器只用于编辑映射，不会更换模型连接。
 - “显示固定类型”可查看主系统规则、工具协议、实际用户输入、模型回复和工具结果等固定项。[场外发言](story-history.md#场外发言)随原用户消息发送，固定用 `<ooc>` 包裹。

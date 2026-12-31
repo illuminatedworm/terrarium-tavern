@@ -32,6 +32,8 @@
 
 桌面 Python 依赖见 [uv.lock](../uv.lock)。Android 从同一份清单选择运行依赖，另从 [Chaquopy 官方仓库](https://chaquo.com/pypi-13.1/)取得适配 Android 的二进制包。各包保留各自许可。随附的来源、版本和许可文件见[依赖许可资产](../docs/development/android.md#依赖许可资产)。
 
+部分 Python 发行包没有单列许可文件。随项目补充的 [Jieba 0.42.1 许可](Jieba-MIT.txt)和 [MarkItDown 0.1.8 许可](MarkItDown-MIT.txt)分别取自对应版本的 [Jieba 上游](https://github.com/fxsjy/jieba/blob/1e20c89b66f56c9301b0feed211733ffaa1bd72a/LICENSE)和 [MarkItDown 上游](https://github.com/microsoft/markitdown/blob/b8f79c57ebc0044be41323d89b2a45d3fda8460e/LICENSE)。Cobble 0.1.4 的作者为 Michael Williamson，发行包元数据和[上游说明](https://github.com/mwilliamson/python-cobble/blob/a4f92a3462303c1402c8c55e3b5a45fa3bc2fa37/README.rst)注明 [BSD-2-Clause](https://opensource.org/license/bsd-2-clause)。FlatBuffers、Magika 和 SudachiPy 对应的 [Apache-2.0 全文](SudachiDict-Apache-2.0.txt)也随包提供。
+
 ## Office 文档解析
 
 桌面制卡 agent 使用 [Microsoft MarkItDown](https://github.com/microsoft/markitdown)（MIT）提供的 DOCX/XLSX 转换器。所选格式依赖包括 Mammoth（BSD-2-Clause）、lxml（BSD-3-Clause）、pandas（BSD-3-Clause）和 openpyxl（MIT），其余传递依赖沿用各自许可证，版本以 `uv.lock` 为准。Android 使用 mammoth、markdownify 和 openpyxl 的独立解析路径，不打包 MarkItDown；实际裁剪及覆盖版本见 [Android 开发](../docs/development/android.md#固定来源与适配)。
@@ -51,7 +53,7 @@ Gemini 原生接入使用 Google 官方 [python-genai](https://github.com/google
 
 交互图形使用 [json-render](https://github.com/vercel-labs/json-render) 的 `@json-render/core` 和 `@json-render/vue`，版本 0.22.0，采用 **Apache-2.0**。本项目注册自己的矢量画布与控件，不修改上游源码；许可原文见 [json-render-Apache-2.0.txt](json-render-Apache-2.0.txt)，依赖版本由 npm 锁文件固定。
 
-Vue、lodash、jQuery、Zod、YAML、JSON5、fast-json-patch、Acorn、DOMPurify、marked、mathjs 和 klona 通过 npm 安装。各依赖附带的许可文件以及构建产物中保留的声明继续适用；准确版本见 [package-lock.json](../package-lock.json)。
+Vue、lodash、jQuery、Zod、YAML、JSON5、fast-json-patch、Acorn、DOMPurify、marked、mathjs 和 klona 通过 npm 安装。构建时按 [package-lock.json](../package-lock.json) 汇集前端运行依赖的许可与署名，随应用保存在 `tavern/static/licenses/Frontend.txt` 中。构建产物中保留的声明继续适用。
 
 剧情 Markdown 的东亚字符范围源于 [Unicode Character Database 17.0.0](https://www.unicode.org/Public/17.0.0/ucd/)，采用 [Unicode License V3](Unicode-3.0.txt)。字符边界规则参考 [CommonMark 提案 #839](https://github.com/commonmark/commonmark-spec/pull/839)，在剧情使用的 Marked 分词器中应用。
 

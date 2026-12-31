@@ -1,6 +1,11 @@
 import { effectScope, nextTick, reactive } from 'vue';
 import { expect, it } from 'vitest';
-import { createSessionController, createStoryComposer, StaleView, useSessionOptions } from '../../web/lib/sessionController';
+import {
+  createSessionController,
+  createStoryComposer,
+  StaleView,
+  useSessionOptions,
+} from '../../web/lib/sessionController';
 
 it('merges advisor preferences without discarding unsaved identity or a newer local edit', async () => {
   const story = reactive({

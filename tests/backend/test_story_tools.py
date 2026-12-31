@@ -776,8 +776,10 @@ def test_old_seed_clone_default_can_be_repaired_without_binding_its_invalid_voic
     args = SpeechArguments(text="我在这里。", speaker="向导")
     owner = SimpleNamespace(session=current, history=[], settings=document.shared)
     draft = MediaDraft(owner)
-    with pytest.raises(ToolError, match="配音设置"):
+    with pytest.raises(ToolError, match="声线暂不可用") as invalid:
         draft.execute("generate_speech", args)
+    assert invalid.value.result["error"]["code"] == "INVALID_ARGUMENTS"
+    assert "跳过该角色的配音" in invalid.value.result["error"]["next_action"]
     assert not draft.plans
     frozen = {
         **args.model_dump(),

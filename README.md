@@ -12,7 +12,7 @@
 [![Vue](https://img.shields.io/badge/Vue-3-4FC08D?style=flat-square&logo=vuedotjs&logoColor=white)](web)
 [![FastAPI](https://img.shields.io/badge/FastAPI-SQLite-009688?style=flat-square&logo=fastapi&logoColor=white)](src/tavern)
 [![License](https://img.shields.io/badge/license-Non--Commercial%201.1-8A2BE2?style=flat-square)](LICENSE/PROJECT_LICENSE.md)
-[![Version](https://img.shields.io/badge/version-0.9.5-4C8C72?style=flat-square)](docs/changelog.md)
+[![Version](https://img.shields.io/badge/version-0.10.0-4C8C72?style=flat-square)](docs/changelog.md)
 [![Status](https://img.shields.io/badge/status-experimental-F59E0B?style=flat-square)](#当前局限)
 
 [快速开始](#快速开始) · [上手指南](#上手指南) · [文档导航](docs/README.md)
@@ -49,7 +49,7 @@ Terrarium Tavern 是本地优先的角色扮演应用，兼容 SillyTavern 的�
 
 **数据默认保存在本机**。生成和咨询会把所需的剧情、角色资料等发给你选择的模型服务。联网查询、配音和生图也会按配置访问外部服务。
 
-> 当前源码版本为 **v0.9.5（实验阶段）**。历史变化见[版本记录](docs/changelog.md)。
+> 当前源码版本为 **v0.10.0（实验阶段）**。历史变化见[版本记录](docs/changelog.md)。
 
 ## 主要功能
 

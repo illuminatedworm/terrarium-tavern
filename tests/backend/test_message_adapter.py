@@ -104,7 +104,7 @@ def test_configurable_message_defaults_follow_protocol_across_lanes(api):
     for lane in ("story", "card_author", "advisor"):
         user_defaults = set()
         if api == "anthropic" and lane == "story":
-            user_defaults = {"roleplay_draft", "turn_commit", "reply_correction"}
+            user_defaults = {"roleplay_draft", "turn_commit", "reply_correction", "ending"}
         elif lane == "card_author":
             user_defaults = {
                 "editor_overview",
@@ -598,8 +598,10 @@ async def test_story_tool_continuation_refreshes_adapter_and_commits_without_rev
         assert store.turn(turn["id"])["status"] == "committed", store.turn(turn["id"])["error"]
         assert store.session(session["id"])["revision"] == 1
         statuses = [
-            [m for m in request["messages"] if "上下文窗口：" in m.get("content", "")] for request in requests
+            [m for m in request["messages"] if "当前用户输入引用 H2" in m.get("content", "")]
+            for request in requests
         ]
+        assert len(statuses[0]) == len(statuses[1]) == 1
         assert statuses[0][0]["role"] == "system"
         assert all(
             m["role"] == "user" and m["content"].startswith("<tavern_context_status>") for m in statuses[1]
